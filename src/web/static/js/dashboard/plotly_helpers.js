@@ -25,6 +25,14 @@ export function themeVars() {
     muted: cssVar("--text-muted", isTerminal ? "#8B97AA" : "#5C5C5C"),
     call: cssVar("--accent-call", isTerminal ? "#10B981" : "#0F6E4F"),
     put: cssVar("--accent-put", isTerminal ? "#F25555" : "#A82020"),
+    callBg: cssVar(
+      "--accent-call-bg",
+      isTerminal ? "rgba(16, 185, 129, 0.14)" : "rgba(15, 110, 79, 0.11)"
+    ),
+    putBg: cssVar(
+      "--accent-put-bg",
+      isTerminal ? "rgba(239, 68, 68, 0.14)" : "rgba(168, 32, 32, 0.11)"
+    ),
     legBuy: cssVar("--corridor-leg-buy", isTerminal ? "#F59E0B" : "#B45309"),
     legSell: cssVar("--corridor-leg-sell", isTerminal ? "#FB923C" : "#EA580C"),
     anomaly: cssVar("--accent-anomaly", isTerminal ? "#FB923C" : "#B83B0A"),

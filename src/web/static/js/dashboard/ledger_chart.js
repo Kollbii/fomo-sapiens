@@ -412,22 +412,31 @@ function syncLedgerTimelineForCurrentWidth(el, explicitRange) {
       })
     );
   }
-  if (
-    nextStyleKey !== ctx.lastStyleKey &&
-    typeof window.Plotly.restyle === "function" &&
-    el.data.length >= 2
-  ) {
+  if (nextStyleKey !== ctx.lastStyleKey && typeof window.Plotly.restyle === "function") {
+    var scatterIndices = [];
+    var scatterModes = [];
+    var scatterSizes = [];
+    for (var si = 0; si < el.data.length; si++) {
+      var tr = el.data[si];
+      if (tr && tr.type === "scatter") {
+        scatterIndices.push(si);
+        scatterModes.push(spec.traceMode);
+        scatterSizes.push(si === 0 ? spec.primaryMarkerSize : spec.secondaryMarkerSize);
+      }
+    }
     ctx.lastStyleKey = nextStyleKey;
-    tasks.push(
-      window.Plotly.restyle(
-        el,
-        {
-          mode: [spec.traceMode, spec.traceMode],
-          "marker.size": [spec.primaryMarkerSize, spec.secondaryMarkerSize],
-        },
-        [0, 1]
-      )
-    );
+    if (scatterIndices.length > 0) {
+      tasks.push(
+        window.Plotly.restyle(
+          el,
+          {
+            mode: scatterModes,
+            "marker.size": scatterSizes,
+          },
+          scatterIndices
+        )
+      );
+    }
   }
   var finish = function () {
     ctx.updating = false;
@@ -439,37 +448,78 @@ function syncLedgerTimelineForCurrentWidth(el, explicitRange) {
   }
 }
 
+function dispatchLedgerChartFilter(kind, value) {
+  if (typeof document === "undefined" || typeof document.dispatchEvent !== "function") return;
+  if (typeof window !== "undefined" && typeof window.CustomEvent === "function") {
+    document.dispatchEvent(
+      new window.CustomEvent("ibkr:ledger-chart-filter", {
+        detail: { kind: kind, value: value },
+      })
+    );
+  } else if (typeof CustomEvent === "function") {
+    document.dispatchEvent(
+      new CustomEvent("ibkr:ledger-chart-filter", {
+        detail: { kind: kind, value: value },
+      })
+    );
+  }
+}
+
+function attachLedgerPlotHandlers(el) {
+  if (!el || el._ledgerClickAttached || typeof el.on !== "function") return;
+  el._ledgerClickAttached = true;
+  el.on("plotly_click", function (evData) {
+    var ctx = el._ledgerClickCtx;
+    if (!ctx || !evData || !Array.isArray(evData.points) || !evData.points.length) return;
+    var pt = evData.points[0];
+    var raw =
+      pt && pt.customdata !== undefined && pt.customdata !== null
+        ? pt.customdata
+        : pt && pt.y !== undefined && pt.y !== null
+          ? pt.y
+          : "";
+    var val = Array.isArray(raw) ? String(raw[0] || "") : String(raw || "");
+    if (!val) return;
+    dispatchLedgerChartFilter(ctx.kind, val);
+  });
+}
+
+function scheduleLedgerTimelineSync(el, explicitRange) {
+  if (!el) return;
+  if (el._ledgerSyncRaf) {
+    window.cancelAnimationFrame(el._ledgerSyncRaf);
+  }
+  el._ledgerSyncRaf = window.requestAnimationFrame(function () {
+    el._ledgerSyncRaf = 0;
+    syncLedgerTimelineForCurrentWidth(el, explicitRange);
+  });
+}
+
 function attachLedgerTimelineHandlers(el) {
-  if (!el || el._ledgerHandlersAttached) return;
-  el._ledgerHandlersAttached = true;
+  attachLedgerPlotHandlers(el);
+  if (!el) return;
 
-  function scheduleSync(explicitRange) {
-    if (el._ledgerSyncRaf) {
-      window.cancelAnimationFrame(el._ledgerSyncRaf);
+  if (!el._ledgerResizeAttached) {
+    el._ledgerResizeAttached = true;
+    if (typeof window.ResizeObserver !== "undefined") {
+      el._ledgerResizeObserver = new window.ResizeObserver(function () {
+        scheduleLedgerTimelineSync(el, undefined);
+      });
+      el._ledgerResizeObserver.observe(el);
+    } else {
+      window.addEventListener("resize", function () {
+        scheduleLedgerTimelineSync(el, undefined);
+      });
     }
-    el._ledgerSyncRaf = window.requestAnimationFrame(function () {
-      el._ledgerSyncRaf = 0;
-      syncLedgerTimelineForCurrentWidth(el, explicitRange);
-    });
   }
 
-  if (typeof window.ResizeObserver !== "undefined") {
-    el._ledgerResizeObserver = new window.ResizeObserver(function () {
-      scheduleSync(undefined);
-    });
-    el._ledgerResizeObserver.observe(el);
-  } else {
-    window.addEventListener("resize", function () {
-      scheduleSync(undefined);
-    });
-  }
-
-  if (typeof el.on === "function") {
+  if (!el._ledgerRelayoutAttached && typeof el.on === "function") {
+    el._ledgerRelayoutAttached = true;
     el.on("plotly_relayout", function (evData) {
       var ctx = el._ledgerTimelineCtx;
       if (!ctx || ctx.updating || !evData) return;
       if (evData["xaxis.autorange"] === true) {
-        scheduleSync(null);
+        scheduleLedgerTimelineSync(el, null);
         return;
       }
       var r0 =
@@ -485,7 +535,7 @@ function attachLedgerTimelineHandlers(el) {
             ? evData["xaxis.range"][1]
             : undefined;
       if (r0 !== undefined && r1 !== undefined) {
-        scheduleSync([r0, r1]);
+        scheduleLedgerTimelineSync(el, [r0, r1]);
       }
     });
   }
@@ -494,9 +544,12 @@ function attachLedgerTimelineHandlers(el) {
 export function renderLedgerEmptyPlaceholder(message) {
   if (!dom.ledgerChartEl) return;
   dom.ledgerChartEl._ledgerTimelineCtx = null;
+  dom.ledgerChartEl._ledgerClickCtx = null;
   if (typeof window.Plotly !== "undefined" && dom.ledgerChartEl.data) {
     window.Plotly.purge(dom.ledgerChartEl);
   }
+  dom.ledgerChartEl._ledgerClickAttached = false;
+  dom.ledgerChartEl._ledgerRelayoutAttached = false;
   dom.ledgerChartEl.classList.add("is-idle");
   dom.ledgerChartEl.innerHTML =
     '<div class="ledger-empty-state">' +
@@ -550,22 +603,76 @@ export function renderLedgerChart(report, theme) {
       return;
     }
 
-    var sortedOpen = valued.slice().sort(function (a, b) {
-      return Number(a.unrealized_pnl_ex_fee) - Number(b.unrealized_pnl_ex_fee);
-    });
+    var openChartMode = state.ledgerOpenChartMode === "ticker_dte" ? "ticker_dte" : "position";
     var yLabels = [];
     var xVals = [];
     var barColors = [];
     var hovers = [];
-    for (var i = 0; i < sortedOpen.length; i++) {
-      var op = sortedOpen[i];
-      var mtm = Number(op.unrealized_pnl_ex_fee);
-      var lbl = buildOpenPositionChartLabel(op);
-      yLabels.push(lbl);
-      xVals.push(mtm);
-      barColors.push(mtm >= 0 ? t.call : t.put);
-      hovers.push(
-        "<b>" +
+    var clickKeys = [];
+
+    if (openChartMode === "ticker_dte") {
+      var byTicker = {};
+      var tickerList = [];
+      for (var ti = 0; ti < valued.length; ti++) {
+        var top = valued[ti];
+        var sym = String(top.underlying || top.symbol || "").toUpperCase();
+        if (!byTicker[sym]) {
+          byTicker[sym] = {
+            underlying: sym,
+            pnl: 0,
+            fees: 0,
+            count: 0,
+            minDte: null,
+          };
+          tickerList.push(byTicker[sym]);
+        }
+        var grp = byTicker[sym];
+        grp.pnl += Number(top.unrealized_pnl_ex_fee || 0);
+        grp.fees += Number(top.fees || 0);
+        grp.count += 1;
+        if (top.dte !== null && top.dte !== undefined && !Number.isNaN(Number(top.dte))) {
+          var dteNum = Number(top.dte);
+          grp.minDte = grp.minDte === null ? dteNum : Math.min(grp.minDte, dteNum);
+        }
+      }
+      tickerList.sort(function (a, b) {
+        return a.pnl - b.pnl;
+      });
+      for (var gi = 0; gi < tickerList.length; gi++) {
+        var g = tickerList[gi];
+        var dtePart = g.minDte !== null ? g.minDte + "d \u2022 " : "";
+        yLabels.push(g.underlying + " (" + dtePart + g.count + " pos)");
+        xVals.push(g.pnl);
+        barColors.push(g.pnl >= 0 ? t.call : t.put);
+        clickKeys.push(g.underlying);
+        hovers.push(
+          "<b>" +
+            escapeHtml(g.underlying) +
+            "</b><br>Open Positions: " +
+            g.count +
+            "<br>Nearest Expiry DTE: " +
+            (g.minDte !== null ? g.minDte + "d" : "\u2014") +
+            "<br>Total Unrealized MTM: " +
+            fmtSignedMoney(g.pnl) +
+            "<br>Fees: " +
+            fmtMoney(g.fees)
+        );
+      }
+      el._ledgerClickCtx = { kind: "ticker" };
+    } else {
+      var sortedOpen = valued.slice().sort(function (a, b) {
+        return Number(a.unrealized_pnl_ex_fee) - Number(b.unrealized_pnl_ex_fee);
+      });
+      for (var i = 0; i < sortedOpen.length; i++) {
+        var op = sortedOpen[i];
+        var mtm = Number(op.unrealized_pnl_ex_fee);
+        var lbl = buildOpenPositionChartLabel(op);
+        yLabels.push(lbl);
+        xVals.push(mtm);
+        barColors.push(mtm >= 0 ? t.call : t.put);
+        clickKeys.push(op.underlying || op.symbol);
+        var hoverStr =
+          "<b>" +
           escapeHtml(op.symbol) +
           "</b><br>Strategy: " +
           escapeHtml(formatStrategyLabel(op.strategy_type)) +
@@ -578,10 +685,21 @@ export function renderLedgerChart(report, theme) {
           "): " +
           fmtMoney(op.mark_price) +
           "<br>Unrealized MTM: " +
-          fmtSignedMoney(mtm) +
-          "<br>Fees: " +
-          fmtMoney(op.fees)
-      );
+          fmtSignedMoney(mtm);
+        if (op.dte !== null && op.dte !== undefined && !Number.isNaN(Number(op.dte))) {
+          hoverStr += "<br>DTE: " + Number(op.dte) + "d";
+        }
+        if (
+          op.profit_captured_pct !== null &&
+          op.profit_captured_pct !== undefined &&
+          !Number.isNaN(Number(op.profit_captured_pct))
+        ) {
+          hoverStr += "<br>Credit Captured: " + fmtNum(op.profit_captured_pct, 1) + "%";
+        }
+        hoverStr += "<br>Fees: " + fmtMoney(op.fees);
+        hovers.push(hoverStr);
+      }
+      el._ledgerClickCtx = null;
     }
 
     el._ledgerTimelineCtx = null;
@@ -609,10 +727,11 @@ export function renderLedgerChart(report, theme) {
         {
           type: "bar",
           orientation: "h",
-          name: "Unrealized MTM",
+          name: openChartMode === "ticker_dte" ? "Unrealized MTM by Ticker" : "Unrealized MTM",
           y: yLabels,
           x: xVals,
           marker: { color: barColors },
+          customdata: clickKeys,
           text: hovers,
           hovertemplate: "%{text}<extra></extra>",
         },
@@ -620,6 +739,7 @@ export function renderLedgerChart(report, theme) {
       openLayout,
       { responsive: true, displayModeBar: false }
     );
+    attachLedgerPlotHandlers(el);
     schedulePlotlyResize(el);
     window.setTimeout(function () {
       schedulePlotlyResize(el);
@@ -643,6 +763,7 @@ export function renderLedgerChart(report, theme) {
     // Reverse sorted descending array so highest profit sits at the top of horizontal bars.
     var ascRows = rows.slice().reverse();
     var gLabels = [];
+    var gFilterKeys = [];
     var pnlVals = [];
     var pnlColors = [];
     var premVals = [];
@@ -659,30 +780,41 @@ export function renderLedgerChart(report, theme) {
           ? fmtNum(br.win_rate_pct, 1) + "%"
           : "\u2014";
       gLabels.push(br.label);
+      gFilterKeys.push(br.key || br.label);
       pnlVals.push(totalPnl);
       pnlColors.push(totalPnl >= 0 ? t.call : t.put);
       premVals.push(netPrem);
 
-      var hoverCore =
+      pnlHovers.push(
         "<b>" +
-        escapeHtml(br.label) +
-        "</b><br>Trades: " +
-        br.trade_count +
-        " \u2022 Rolls: " +
-        br.roll_count +
-        " \u2022 Win: " +
-        wrTxt +
-        "<br>Realized P&L (Ex-Fee): " +
-        fmtSignedMoney(totalPnl) +
-        "<br>Net Premium: " +
-        fmtSignedMoney(netPrem) +
-        "<br>Fees: " +
-        fmtMoney(br.fees);
-      pnlHovers.push(hoverCore);
-      premHovers.push(hoverCore);
+          escapeHtml(br.label) +
+          "</b><br>Realized P&L (Ex-Fee): " +
+          fmtSignedMoney(totalPnl) +
+          "<br>Trades: " +
+          br.trade_count +
+          " \u2022 Rolls: " +
+          br.roll_count +
+          " \u2022 Win: " +
+          wrTxt +
+          "<br>Fees: " +
+          fmtMoney(br.fees)
+      );
+      premHovers.push(
+        "<b>" +
+          escapeHtml(br.label) +
+          "</b><br>Net Option Premium: " +
+          fmtSignedMoney(netPrem) +
+          "<br>Trades: " +
+          br.trade_count +
+          "<br>Fees: " +
+          fmtMoney(br.fees)
+      );
     }
 
     el._ledgerTimelineCtx = null;
+    el._ledgerClickCtx = {
+      kind: report.group_by === "strategy" ? "strategy" : "ticker",
+    };
     if (!el.data) el.innerHTML = "";
     el.classList.remove("is-idle");
     var barLayout = baseLayout(t, "USD ($)", "");
@@ -712,6 +844,7 @@ export function renderLedgerChart(report, theme) {
           y: gLabels,
           x: pnlVals,
           marker: { color: pnlColors },
+          customdata: gFilterKeys,
           text: pnlHovers,
           hovertemplate: "%{text}<extra></extra>",
         },
@@ -722,6 +855,7 @@ export function renderLedgerChart(report, theme) {
           y: gLabels,
           x: premVals,
           marker: { color: t.dtePalette[0], opacity: 0.72 },
+          customdata: gFilterKeys,
           text: premHovers,
           hovertemplate: "%{text}<extra></extra>",
         },
@@ -729,6 +863,7 @@ export function renderLedgerChart(report, theme) {
       barLayout,
       { responsive: true, displayModeBar: false }
     );
+    attachLedgerPlotHandlers(el);
     schedulePlotlyResize(el);
     window.setTimeout(function () {
       schedulePlotlyResize(el);
@@ -736,7 +871,7 @@ export function renderLedgerChart(report, theme) {
     return;
   }
 
-  // Case 3: Cumulative Ex-Fee Realized P&L + Net Option Premium curve (campaigns / executions)
+  // Case 3: Cumulative Ex-Fee Realized P&L / Daily P&L / Drawdown (campaigns / executions)
   var pts = report.chart_points || [];
   if (!pts.length) {
     renderLedgerEmptyPlaceholder(
@@ -750,29 +885,74 @@ export function renderLedgerChart(report, theme) {
     return;
   }
 
+  var chartMode =
+    state.ledgerChartMode === "daily" || state.ledgerChartMode === "drawdown"
+      ? state.ledgerChartMode
+      : "equity";
+  var showPremium = state.ledgerShowPremium !== false;
+  var showAfterFee = Boolean(state.ledgerShowAfterFee);
+
   var dates = [];
   var cumPnl = [];
   var cumPrem = [];
-  var pnlPointHover = [];
-  var premPointHover = [];
+  var cumAfterFee = [];
+  var dayPnl = [];
+  var dayColors = [];
+  var drawdowns = [];
+
+  var equityCustom = [];
+  var premCustom = [];
+  var afterFeeCustom = [];
+  var dailyCustom = [];
+  var ddCustom = [];
+
   for (var c = 0; c < pts.length; c++) {
     var pt = pts[c];
+    var ptRealized = Number(pt.cumulative_realized_ex_fee || 0);
+    var ptPrem = Number(pt.cumulative_premium_ex_fee || 0);
+    var ptDayPnl = Number(pt.period_pnl_ex_fee || 0);
+    var ptDayPrem = Number(pt.period_premium_ex_fee || 0);
+    var ptFees = Number(pt.fees || 0);
+    var ptCumFees = pt.cumulative_fees !== undefined ? Number(pt.cumulative_fees || 0) : 0;
+    var ptAfterFee =
+      pt.cumulative_after_fee !== undefined
+        ? Number(pt.cumulative_after_fee || 0)
+        : ptRealized - ptCumFees;
+    var ptDd = pt.drawdown_ex_fee !== undefined ? Number(pt.drawdown_ex_fee || 0) : 0;
+
     dates.push(pt.date);
-    cumPnl.push(pt.cumulative_realized_ex_fee);
-    cumPrem.push(pt.cumulative_premium_ex_fee);
-    var detailHover =
-      "<b>" +
-      escapeHtml(pt.date) +
-      "</b><br>Cumul. Realized (Ex-Fee): " +
-      fmtSignedMoney(pt.cumulative_realized_ex_fee) +
-      "<br>Cumul. Net Premium: " +
-      fmtSignedMoney(pt.cumulative_premium_ex_fee) +
-      "<br>Day P&L: " +
-      fmtSignedMoney(pt.period_pnl_ex_fee) +
-      " \u2022 Fees: " +
-      fmtMoney(pt.fees);
-    pnlPointHover.push(detailHover);
-    premPointHover.push(detailHover);
+    cumPnl.push(ptRealized);
+    cumPrem.push(ptPrem);
+    cumAfterFee.push(ptAfterFee);
+    dayPnl.push(ptDayPnl);
+    dayColors.push(ptDayPnl >= 0 ? t.call : t.put);
+    drawdowns.push(ptDd);
+
+    equityCustom.push([
+      fmtSignedMoney(ptRealized),
+      fmtSignedMoney(ptDayPnl),
+      ptFees > 1e-6 && !showAfterFee ? " \u2022 Fees: " + fmtMoney(ptFees) : "",
+    ]);
+    premCustom.push([
+      fmtSignedMoney(ptPrem),
+      fmtSignedMoney(ptDayPrem),
+    ]);
+    afterFeeCustom.push([
+      fmtSignedMoney(ptAfterFee),
+      fmtMoney(ptCumFees),
+      fmtMoney(ptFees),
+    ]);
+    dailyCustom.push([
+      fmtSignedMoney(ptDayPnl),
+      fmtSignedMoney(ptDayPrem),
+      fmtMoney(ptFees),
+      fmtSignedMoney(ptRealized),
+    ]);
+    ddCustom.push([
+      fmtSignedMoney(ptDd),
+      fmtSignedMoney(ptRealized),
+      fmtMoney(ptCumFees),
+    ]);
   }
 
   var finalPnl = cumPnl[cumPnl.length - 1] || 0;
@@ -784,9 +964,17 @@ export function renderLedgerChart(report, theme) {
   var primaryMarkerSize = axisSpec ? axisSpec.primaryMarkerSize : 6;
   var secondaryMarkerSize = axisSpec ? axisSpec.secondaryMarkerSize : 5;
 
+  el._ledgerClickCtx = null;
   if (!el.data) el.innerHTML = "";
   el.classList.remove("is-idle");
-  var lineLayout = baseLayout(t, "Activity Date (" + report.window + ")", "Cumulative USD ($)");
+
+  var yAxisLabel =
+    chartMode === "daily"
+      ? "Daily P&L ($)"
+      : chartMode === "drawdown"
+        ? "Drawdown ($)"
+        : "Cumulative USD ($)";
+  var lineLayout = baseLayout(t, "Activity Date (" + report.window + ")", yAxisLabel);
   lineLayout.margin = { t: 40, r: 24, b: 56, l: 62 };
   lineLayout.yaxis.tickprefix = "$";
   lineLayout.xaxis.type = "date";
@@ -819,37 +1007,80 @@ export function renderLedgerChart(report, theme) {
       line: { color: t.muted, width: 1.5, dash: "dot" },
     },
   ];
-  window.Plotly.react(
-    el,
-    [
-      {
+
+  var traces = [];
+  if (chartMode === "daily") {
+    traces.push({
+      type: "bar",
+      name: "Daily P&L (Ex-Fee)",
+      x: dates,
+      y: dayPnl,
+      marker: { color: dayColors },
+      customdata: dailyCustom,
+      hovertemplate:
+        "<b>Day P&L:</b> %{customdata[0]} (Premium %{customdata[1]} \u2022 Fees %{customdata[2]} \u2022 Cumul. %{customdata[3]})<extra></extra>",
+    });
+  } else if (chartMode === "drawdown") {
+    traces.push({
+      type: "scatter",
+      mode: traceMode,
+      name: "Drawdown (Ex-Fee)",
+      x: dates,
+      y: drawdowns,
+      line: { color: t.put, width: 2 },
+      marker: { color: t.put, size: primaryMarkerSize },
+      fill: "tozeroy",
+      fillcolor: t.putBg,
+      customdata: ddCustom,
+      hovertemplate:
+        "<b>Drawdown (Ex-Fee):</b> %{customdata[0]} (Cumul. %{customdata[1]} \u2022 Cumul. Fees %{customdata[2]})<extra></extra>",
+    });
+  } else {
+    traces.push({
+      type: "scatter",
+      mode: traceMode,
+      name: "Realized (Ex-Fee)",
+      x: dates,
+      y: cumPnl,
+      line: { color: lineColor, width: 2.5 },
+      marker: { color: lineColor, size: primaryMarkerSize },
+      fill: "tozeroy",
+      fillcolor: finalPnl >= 0 ? t.callBg : t.putBg,
+      customdata: equityCustom,
+      hovertemplate:
+        "<b>Realized (Ex-Fee):</b> %{customdata[0]} (Day %{customdata[1]}%{customdata[2]})<extra></extra>",
+    });
+    if (showPremium) {
+      traces.push({
         type: "scatter",
         mode: traceMode,
-        name: "Cumul. Realized P&L (Ex-Fee)",
-        x: dates,
-        y: cumPnl,
-        line: { color: lineColor, width: 2.5 },
-        marker: { color: lineColor, size: primaryMarkerSize },
-        fill: "tozeroy",
-        fillcolor: finalPnl >= 0 ? "rgba(16, 185, 129, 0.12)" : "rgba(239, 68, 68, 0.12)",
-        text: pnlPointHover,
-        hovertemplate: "%{text}<extra></extra>",
-      },
-      {
-        type: "scatter",
-        mode: traceMode,
-        name: "Cumul. Net Option Premium",
+        name: "Net Option Premium",
         x: dates,
         y: cumPrem,
         line: { color: t.dtePalette[0], width: 2, dash: "dot" },
         marker: { color: t.dtePalette[0], size: secondaryMarkerSize },
-        text: premPointHover,
-        hovertemplate: "%{text}<extra></extra>",
-      },
-    ],
-    lineLayout,
-    { responsive: true, displayModeBar: false }
-  );
+        customdata: premCustom,
+        hovertemplate:
+          "<b>Net Premium:</b> %{customdata[0]} (Day %{customdata[1]})<extra></extra>",
+      });
+    }
+    if (showAfterFee) {
+      traces.push({
+        type: "scatter",
+        mode: traceMode,
+        name: "After-Fee Realized",
+        x: dates,
+        y: cumAfterFee,
+        line: { color: t.warn, width: 2, dash: "dash" },
+        marker: { color: t.warn, size: secondaryMarkerSize },
+        customdata: afterFeeCustom,
+        hovertemplate:
+          "<b>After-Fee P&L:</b> %{customdata[0]} (Cumul. Fees %{customdata[1]} / Day %{customdata[2]})<extra></extra>",
+      });
+    }
+  }
+
+  window.Plotly.react(el, traces, lineLayout, { responsive: true, displayModeBar: false });
   el._ledgerTimelineCtx = {
     dates: dates,
     lastKey: buildLedgerAxisKey(axisSpec),

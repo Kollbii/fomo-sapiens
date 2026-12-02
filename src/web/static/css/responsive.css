@@ -74,11 +74,14 @@
     display: none;
   }
   .ledger-chart-pane {
-    height: 320px;
-    min-height: 280px;
+    height: auto;
+    min-height: 320px;
   }
   .chart-canvas--ledger {
     min-height: 280px;
+  }
+  .ledger-timeline-head {
+    display: none;
   }
   .ledger-timeline-step {
     grid-template-columns: 1fr 1fr;

@@ -322,7 +322,7 @@ def test_ledger_html_surface_and_offline_empty_state(
                 assert r_html.status_code == 200
                 html = r_html.text
 
-                assert 'href="/static/css/ledger.css?v=20261202b"' in html
+                assert 'href="/static/css/ledger.css?v=20261202c"' in html
                 assert 'data-workspace-tab="portfolio"' in html
                 assert 'id="trade-ledger-card"' in html
                 assert 'data-panel-id="trade_ledger"' in html
@@ -341,29 +341,41 @@ def test_ledger_html_surface_and_offline_empty_state(
                     "ledger-kpi-strip",
                     "ledger-split",
                     "ledger-split-splitter",
+                    "ledger-chart-toolbar",
+                    "ledger-chart-mode-group",
+                    "ledger-chart-toggles",
+                    "ledger-chart-show-premium",
+                    "ledger-chart-show-after-fee",
+                    "ledger-open-chart-mode-group",
                     "chart-ledger",
+                    "ledger-table-toolbar",
+                    "ledger-search-input",
+                    "ledger-status-filter",
+                    "ledger-expand-all-btn",
+                    "ledger-export-csv-btn",
                     "ledger-table-container",
+                    "ledger-table-head",
                     "ledger-table-body",
                 ):
                     assert f'id="{element_id}"' in html
 
-                r_js = await client.get("/static/js/dashboard/ledger.js")
-                assert r_js.status_code == 200
-                assert "&bull;" not in r_js.text
-                assert "&mdash;" not in r_js.text
-                r_js_chart = await client.get("/static/js/dashboard/ledger_chart.js")
-                assert r_js_chart.status_code == 200
-                assert "&bull;" not in r_js_chart.text
-                assert "&mdash;" not in r_js_chart.text
-                for js_hook in (
-                    "computeLedgerDateAxisSpec",
-                    "syncLedgerTimelineForCurrentWidth",
-                    "attachLedgerTimelineHandlers",
-                    'lineLayout.xaxis.type = "date"',
-                    "ResizeObserver",
-                    "plotly_relayout",
-                ):
-                    assert js_hook in r_js_chart.text
+                for mod_name in ("ledger.js", "ledger_chart.js", "ledger_tables.js", "events.js"):
+                    r_mod = await client.get(f"/static/js/dashboard/{mod_name}")
+                    assert r_mod.status_code == 200
+                    assert "&bull;" not in r_mod.text
+                    assert "&mdash;" not in r_mod.text
+                    assert "&amp;" not in r_mod.text
+                    if mod_name == "ledger_chart.js":
+                        for js_hook in (
+                            "computeLedgerDateAxisSpec",
+                            "syncLedgerTimelineForCurrentWidth",
+                            "attachLedgerTimelineHandlers",
+                            'lineLayout.xaxis.type = "date"',
+                            "ResizeObserver",
+                            "plotly_relayout",
+                            "ibkr:ledger-chart-filter",
+                        ):
+                            assert js_hook in r_mod.text
 
                 r_status = await client.get("/api/status")
                 assert r_status.status_code == 200
@@ -457,8 +469,24 @@ def test_ledger_import_and_dashboard_queries(
             # ALL includes AVGO (September) while 1M / 1W exclude September
             assert d_all["kpis"]["realized_pnl_ex_fee"] > d_1m["kpis"]["realized_pnl_ex_fee"]
             assert d_1m["kpis"]["realized_pnl_ex_fee"] >= d_1w["kpis"]["realized_pnl_ex_fee"]
+            for kpi_key in (
+                "profit_factor",
+                "expectancy_ex_fee",
+                "max_drawdown_ex_fee",
+                "fee_drag_pct",
+                "expiring_soon_count",
+                "avg_credit_captured_pct",
+            ):
+                assert kpi_key in d_all["kpis"]
             assert len(d_all["campaigns"]) >= 3
             assert len(d_all["chart_points"]) >= 1
+            for pt_key in (
+                "period_premium_ex_fee",
+                "cumulative_fees",
+                "cumulative_after_fee",
+                "drawdown_ex_fee",
+            ):
+                assert pt_key in d_all["chart_points"][0]
 
             # NVDA closed covered-call roll campaign preserves roll steps & fees
             nvda_campaigns = [
@@ -513,6 +541,8 @@ def test_ledger_import_and_dashboard_queries(
             assert len(open_pos) == 1
             assert open_pos[0]["underlying"] == "NVDA"
             assert open_pos[0]["mark_source"] == "FLEX_MARK"
+            assert "dte" in open_pos[0]
+            assert "profit_captured_pct" in open_pos[0]
 
             # 6. Validation errors on query parameters
             assert (await client.get("/api/ledger?ticker=BAD$SYM")).status_code == 422

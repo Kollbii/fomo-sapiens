@@ -37,6 +37,8 @@ var VALID_WINDOWS = ["1W", "1M", "3M", "YTD", "1Y", "ALL"];
 var VALID_VIEWS = ["realized", "open_mtm"];
 var VALID_GROUPS = ["campaigns", "strategy", "ticker", "executions"];
 var VALID_SYNC_MODES = ["auto", "monthly", "full"];
+var VALID_CHART_MODES = ["equity", "daily", "drawdown"];
+var VALID_OPEN_CHART_MODES = ["position", "ticker_dte"];
 
 export function restoreLedgerPreferences() {
   var parsed = loadUiSettings().ledgerPrefs || readJsonPref(LEDGER_PREFS_KEY, null);
@@ -53,6 +55,18 @@ export function restoreLedgerPreferences() {
     if (VALID_SYNC_MODES.indexOf(parsed.syncMode) !== -1) {
       state.ledgerSyncMode = parsed.syncMode;
     }
+    if (VALID_CHART_MODES.indexOf(parsed.chartMode) !== -1) {
+      state.ledgerChartMode = parsed.chartMode;
+    }
+    if (typeof parsed.showPremium === "boolean") {
+      state.ledgerShowPremium = parsed.showPremium;
+    }
+    if (typeof parsed.showAfterFee === "boolean") {
+      state.ledgerShowAfterFee = parsed.showAfterFee;
+    }
+    if (VALID_OPEN_CHART_MODES.indexOf(parsed.openChartMode) !== -1) {
+      state.ledgerOpenChartMode = parsed.openChartMode;
+    }
   }
   syncLedgerControlStates(null);
 }
@@ -65,6 +79,10 @@ export function saveLedgerPreferences() {
     ticker: state.ledgerTicker,
     includeStockGain: state.ledgerIncludeStockGain,
     syncMode: state.ledgerSyncMode,
+    chartMode: state.ledgerChartMode,
+    showPremium: state.ledgerShowPremium,
+    showAfterFee: state.ledgerShowAfterFee,
+    openChartMode: state.ledgerOpenChartMode,
   };
   writeJsonPref(LEDGER_PREFS_KEY, payload);
   updateUiSettings({ ledgerPrefs: payload });
@@ -116,6 +134,63 @@ export function syncLedgerControlStates(report) {
 
   if (dom.ledgerMtmBtn) {
     dom.ledgerMtmBtn.classList.toggle("btn-primary", isOpenMtm);
+  }
+
+  var activeGroup = (report && report.group_by) || state.ledgerGroupBy || "campaigns";
+  var isTimelineRealized =
+    !isOpenMtm && (activeGroup === "campaigns" || activeGroup === "executions");
+  var isCampaignsRealized = !isOpenMtm && activeGroup === "campaigns";
+
+  if (dom.ledgerChartToolbar) {
+    dom.ledgerChartToolbar.hidden = !isOpenMtm && !isTimelineRealized;
+  }
+  if (dom.ledgerChartModeGroup) {
+    dom.ledgerChartModeGroup.hidden = !isTimelineRealized;
+    var cmBtns = dom.ledgerChartModeGroup.querySelectorAll("[data-ledger-chart-mode]");
+    for (var cmIdx = 0; cmIdx < cmBtns.length; cmIdx++) {
+      var cmb = cmBtns[cmIdx];
+      var cmMatch = cmb.getAttribute("data-ledger-chart-mode") === state.ledgerChartMode;
+      cmb.classList.toggle("active", cmMatch);
+      cmb.setAttribute("aria-pressed", cmMatch ? "true" : "false");
+    }
+  }
+  if (dom.ledgerChartToggles) {
+    dom.ledgerChartToggles.hidden = !isTimelineRealized;
+  }
+  if (dom.ledgerChartShowPremium) {
+    dom.ledgerChartShowPremium.checked = state.ledgerShowPremium !== false;
+    dom.ledgerChartShowPremium.disabled = state.ledgerChartMode !== "equity";
+  }
+  if (dom.ledgerChartShowAfterFee) {
+    dom.ledgerChartShowAfterFee.checked = Boolean(state.ledgerShowAfterFee);
+    dom.ledgerChartShowAfterFee.disabled = state.ledgerChartMode !== "equity";
+  }
+  if (dom.ledgerOpenChartModeGroup) {
+    dom.ledgerOpenChartModeGroup.hidden = !isOpenMtm;
+    var ocmBtns = dom.ledgerOpenChartModeGroup.querySelectorAll("[data-ledger-open-chart-mode]");
+    for (var ocmIdx = 0; ocmIdx < ocmBtns.length; ocmIdx++) {
+      var ocmb = ocmBtns[ocmIdx];
+      var ocmMatch = ocmb.getAttribute("data-ledger-open-chart-mode") === state.ledgerOpenChartMode;
+      ocmb.classList.toggle("active", ocmMatch);
+      ocmb.setAttribute("aria-pressed", ocmMatch ? "true" : "false");
+    }
+  }
+
+  if (dom.ledgerStatusFilter) {
+    dom.ledgerStatusFilter.hidden = !isCampaignsRealized;
+    var sfBtns = dom.ledgerStatusFilter.querySelectorAll("[data-ledger-status]");
+    for (var sfIdx = 0; sfIdx < sfBtns.length; sfIdx++) {
+      var sfb = sfBtns[sfIdx];
+      var sfMatch = sfb.getAttribute("data-ledger-status") === state.ledgerStatusFilter;
+      sfb.classList.toggle("active", sfMatch);
+      sfb.setAttribute("aria-pressed", sfMatch ? "true" : "false");
+    }
+  }
+  if (dom.ledgerExpandAllBtn) {
+    dom.ledgerExpandAllBtn.hidden = !isCampaignsRealized;
+  }
+  if (dom.ledgerSearchInput && dom.ledgerSearchInput.value !== (state.ledgerSearchQuery || "")) {
+    dom.ledgerSearchInput.value = state.ledgerSearchQuery || "";
   }
 
   if (dom.ledgerTickerFilter) {
@@ -261,6 +336,28 @@ function renderLedgerKpis(report) {
           ? "Click Refresh Open MTM for live marks"
           : "No open positions";
 
+    var avgCapVal = kpis.avg_credit_captured_pct;
+    var avgCapText =
+      avgCapVal !== null && avgCapVal !== undefined ? fmtNum(avgCapVal, 1) + "%" : "\u2014";
+    var tpReadyCount = Number(kpis.tp50_ready_count || 0);
+    var avgCapCardMod =
+      avgCapVal !== null && avgCapVal !== undefined && Number(avgCapVal) >= 50
+        ? "ledger-kpi-card--positive"
+        : "";
+    var avgCapValMod =
+      avgCapVal !== null && avgCapVal !== undefined ? kpiToneClass(avgCapVal) : "";
+
+    var expSoonCount = Number(kpis.expiring_soon_count || 0);
+    var expCardMod = expSoonCount > 0 ? "ledger-kpi-card--warn" : "";
+    var expValMod = expSoonCount > 0 ? "is-negative" : "";
+    var expSub = kpis.next_expiry
+      ? "Next: " +
+        kpis.next_expiry +
+        (kpis.next_expiry_dte !== null && kpis.next_expiry_dte !== undefined
+          ? " (" + kpis.next_expiry_dte + "d)"
+          : "")
+      : "No near expiries";
+
     dom.ledgerKpiStrip.innerHTML =
       buildKpiCardHtml(
         "Total Unrealized MTM",
@@ -270,11 +367,25 @@ function renderLedgerKpis(report) {
         kpiToneClass(mtmVal)
       ) +
       buildKpiCardHtml(
+        "Avg Credit Captured",
+        avgCapText,
+        ">=50% TP Ready: " + tpReadyCount + " short opt(s)",
+        avgCapCardMod,
+        avgCapValMod
+      ) +
+      buildKpiCardHtml(
         "Open Positions",
         String(positions.length),
-        optCount + " OPT / " + stkCount + " STK \u2022 " + kpis.open_count + " open groups",
+        optCount + " OPT / " + stkCount + " STK \u2022 " + Number(kpis.open_count || 0) + " open groups",
         "",
         ""
+      ) +
+      buildKpiCardHtml(
+        "Expiring Soon (<=7d)",
+        String(expSoonCount),
+        expSub,
+        expCardMod,
+        expValMod
       ) +
       buildKpiCardHtml(
         "Open Cost Basis",
@@ -310,6 +421,11 @@ function renderLedgerKpis(report) {
         ? "ledger-kpi-card--negative"
         : "";
 
+  var feeDragSub =
+    kpis.fee_drag_pct !== null && kpis.fee_drag_pct !== undefined
+      ? "Fee Drag: " + fmtNum(kpis.fee_drag_pct, 1) + "% of wins"
+      : "Fee Drag: \u2014";
+
   var premVal = Number(kpis.net_premium_ex_fee || 0);
   var premCardMod =
     premVal > 1e-6
@@ -322,6 +438,38 @@ function renderLedgerKpis(report) {
     kpis.win_rate_pct !== null && kpis.win_rate_pct !== undefined
       ? fmtNum(kpis.win_rate_pct, 1) + "%"
       : "\u2014";
+  var expStr =
+    kpis.expectancy_ex_fee !== null && kpis.expectancy_ex_fee !== undefined
+      ? fmtSignedMoney(kpis.expectancy_ex_fee)
+      : "\u2014";
+  var avgWinStr =
+    kpis.avg_win_ex_fee !== null && kpis.avg_win_ex_fee !== undefined
+      ? fmtSignedMoney(kpis.avg_win_ex_fee)
+      : "\u2014";
+  var avgLossStr =
+    kpis.avg_loss_ex_fee !== null && kpis.avg_loss_ex_fee !== undefined
+      ? fmtSignedMoney(kpis.avg_loss_ex_fee)
+      : "\u2014";
+  var winExpectancySub =
+    "Expectancy: " + expStr + " \u2022 Avg W/L: " + avgWinStr + " / " + avgLossStr;
+
+  var pfVal = kpis.profit_factor;
+  var pfText =
+    pfVal !== null && pfVal !== undefined
+      ? fmtNum(pfVal, 2)
+      : Number(kpis.closed_count || 0) > 0 &&
+          kpis.avg_win_ex_fee !== null &&
+          kpis.avg_win_ex_fee !== undefined
+        ? "\u221E"
+        : "\u2014";
+  var pfCardMod =
+    pfVal !== null && pfVal !== undefined
+      ? Number(pfVal) >= 1.5
+        ? "ledger-kpi-card--positive"
+        : Number(pfVal) < 1.0
+          ? "ledger-kpi-card--negative"
+          : ""
+      : "";
   var activitySub =
     Number(kpis.closed_count || 0) +
     " closed \u2022 " +
@@ -329,6 +477,21 @@ function renderLedgerKpis(report) {
     " open \u2022 " +
     Number(kpis.roll_count || 0) +
     " rolls";
+
+  var ddVal =
+    kpis.max_drawdown_ex_fee !== null && kpis.max_drawdown_ex_fee !== undefined
+      ? Number(kpis.max_drawdown_ex_fee)
+      : 0;
+  var ddCardMod = ddVal < -1e-6 ? "ledger-kpi-card--negative" : "";
+  var bestStr =
+    kpis.best_campaign_pnl !== null && kpis.best_campaign_pnl !== undefined
+      ? fmtSignedMoney(kpis.best_campaign_pnl)
+      : "\u2014";
+  var worstStr =
+    kpis.worst_campaign_pnl !== null && kpis.worst_campaign_pnl !== undefined
+      ? fmtSignedMoney(kpis.worst_campaign_pnl)
+      : "\u2014";
+  var ddSub = "Best " + bestStr + " / Worst " + worstStr;
 
   dom.ledgerKpiStrip.innerHTML =
     buildKpiCardHtml(
@@ -339,9 +502,9 @@ function renderLedgerKpis(report) {
       kpiToneClass(headlinePnl)
     ) +
     buildKpiCardHtml(
-      "Total Fees Paid",
+      "Total Fees & Drag",
       fmtMoney(kpis.fees),
-      "Sidecar fees (excluded from P&L above)",
+      feeDragSub,
       "ledger-kpi-card--fees",
       ""
     ) +
@@ -353,11 +516,25 @@ function renderLedgerKpis(report) {
       kpiToneClass(premVal)
     ) +
     buildKpiCardHtml(
-      "Win Rate & Activity",
+      "Win Rate & Expectancy",
       winRateText,
-      activitySub,
+      winExpectancySub,
       "",
       ""
+    ) +
+    buildKpiCardHtml(
+      "Profit Factor",
+      pfText,
+      activitySub,
+      pfCardMod,
+      ""
+    ) +
+    buildKpiCardHtml(
+      "Max Drawdown & Range",
+      fmtSignedMoney(ddVal),
+      ddSub,
+      ddCardMod,
+      kpiToneClass(ddVal)
     );
 }
 
@@ -590,6 +767,7 @@ registerPanelLifecycle("trade_ledger", {
 
 export {
   computeLedgerDateAxisSpec,
+  formatStrategyLabel,
   renderLedgerChart,
   renderLedgerEmptyPlaceholder,
 } from "./ledger_chart.js";
@@ -598,12 +776,21 @@ export {
   MAX_LEDGER_SPLIT_PCT,
   MIN_LEDGER_SPLIT_PCT,
   applyLedgerSplitPct,
+  buildVisibleLedgerCsv,
   clampLedgerSplitPct,
   clearLedgerSplitPref,
   computeLedgerSplitPct,
+  exportVisibleLedgerCsv,
+  filterBreakdowns,
+  filterCampaigns,
+  filterExecutions,
+  filterOpenPositions,
   initLedgerSplitter,
   readLedgerSplitPref,
   renderLedgerTable,
+  sortLedgerByColumn,
+  sortRows,
+  toggleAllCampaignsExpand,
   toggleCampaignExpand,
   triggerLedgerReplay,
   writeLedgerSplitPref,

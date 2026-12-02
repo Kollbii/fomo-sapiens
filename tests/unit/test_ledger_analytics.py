@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any, Literal
 
 import polars as pl
@@ -25,6 +25,10 @@ from src.analytics.ledger.classifier import (
     format_legs_strike_summary,
     format_step_summary,
     format_utc_iso,
+)
+from src.analytics.ledger.engine import (
+    _compute_dte,
+    _compute_profit_captured_pct,
 )
 from src.storage.ledger_schema import (
     LEDGER_EXECUTION_COLUMNS,
@@ -3434,3 +3438,384 @@ def test_stock_step_fees_reconcile_open_and_close_fees_in_window() -> None:
     assert amd_1w.fees == pytest.approx(0.75)
     assert sum(s.fees for s in amd_1w.steps) == pytest.approx(amd_1w.fees)
     assert "open +" not in amd_1w.steps[0].summary
+
+
+def test_open_position_dte_and_profit_captured_lot_and_unmatched() -> None:
+    """`dte` and `profit_captured_pct` populate for lot-backed & unmatched OPT/STK rows."""
+    as_of_d = date(2026, 11, 12)
+    assert _compute_dte("20261119", as_of_d) == 7
+    assert _compute_dte("2026-11-27", as_of_d) == 15
+    assert _compute_dte("20261101", as_of_d) == 0
+    assert _compute_dte(None, as_of_d) is None
+    assert _compute_dte("invalid", as_of_d) is None
+    assert _compute_dte("20261345", as_of_d) is None
+
+    assert _compute_profit_captured_pct("OPT", -1.0, -200.0, 120.0) == 60.0
+    assert _compute_profit_captured_pct("OPT", 1.0, 200.0, 50.0) == 25.0
+    assert _compute_profit_captured_pct("STK", 10.0, 1000.0, -150.0) == -15.0
+    assert _compute_profit_captured_pct("OPT", -1.0, -200.0, None) is None
+    assert _compute_profit_captured_pct("STK", 10.0, 0.0, 10.0) is None
+
+    execs = _exec_df(
+        [
+            # Lot-backed short put (expiring in 5d, credit $400, mark $1.60 -> +$240 = 60.0%)
+            {
+                "exec_id": "lot-sp-1",
+                "underlying": "NVDA",
+                "expiry": "20261117",
+                "strike": 130.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 4.00,
+                "commission": 0.65,
+                "open_close": "O",
+                "executed_at": _ts(5),
+                "conid": 9001,
+            },
+            # Lot-backed long call (past expiry -> 0 DTE, debit $200, mark $2.50 -> +$50 = 25.0%)
+            {
+                "exec_id": "lot-lc-1",
+                "underlying": "AMD",
+                "expiry": "20261110",
+                "strike": 150.0,
+                "right": "C",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 2.00,
+                "commission": 0.65,
+                "open_close": "O",
+                "executed_at": _ts(10),
+                "conid": 9002,
+            },
+            # Lot-backed stock (100 shares @ $100 = $10000 basis, mark $110 -> +$1000 = 10.0%)
+            {
+                "exec_id": "lot-stk-1",
+                "underlying": "MSFT",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 100.0,
+                "price": 100.0,
+                "commission": 1.00,
+                "open_close": "O",
+                "executed_at": _ts(8),
+                "conid": 9003,
+            },
+        ]
+    )
+    positions = _pos_df(
+        [
+            # Unmatched short call (expiring in 20d, credit $300, mark $1.80 -> +$120 = 40.0%)
+            {
+                "conid": 9004,
+                "underlying": "META",
+                "asset_class": "OPT",
+                "expiry": "20261202",
+                "strike": 600.0,
+                "right": "C",
+                "position": -1.0,
+                "avg_cost": 3.00,
+                "mark_price": 1.80,
+                "updated_at": _ts(1),
+            },
+            # Unmatched stock (50 shares @ $200 = $10000 basis, mark $190 -> -$500 = -5.0%)
+            {
+                "conid": 9005,
+                "underlying": "ORCL",
+                "asset_class": "STK",
+                "position": 50.0,
+                "avg_cost": 200.0,
+                "mark_price": 190.0,
+                "updated_at": _ts(1),
+            },
+        ]
+    )
+
+    rep = build_ledger_report(
+        execs,
+        positions,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        live_marks={9001: 1.60, 9002: 2.50, 9003: 110.0},
+        as_of=AS_OF,
+    )
+    by_key = {p.position_key: p for p in rep.open_positions}
+
+    nvda_sp = by_key["OPT:NVDA:20261117:130:P"]
+    assert nvda_sp.dte == 5
+    assert nvda_sp.profit_captured_pct == 60.0
+
+    amd_lc = by_key["OPT:AMD:20261110:150:C"]
+    assert amd_lc.dte == 0
+    assert amd_lc.profit_captured_pct == 25.0
+
+    msft_stk = by_key["STK:MSFT"]
+    assert msft_stk.dte is None
+    assert msft_stk.profit_captured_pct == 10.0
+
+    meta_sc = by_key["OPT:META:20261202:600:C"]
+    assert meta_sc.dte == 20
+    assert meta_sc.profit_captured_pct == 40.0
+
+    orcl_stk = by_key["STK:ORCL"]
+    assert orcl_stk.dte is None
+    assert orcl_stk.profit_captured_pct == -5.0
+
+
+def test_chart_points_and_pro_kpis_realized_and_open_mtm() -> None:
+    """Chart series (fees, after-fee, drawdown) and Pro KPIs compute accurately."""
+    # Day 1 (-12d): NVDA short put opens (+$300 credit, $1 fee) -> no realized pnl yet
+    # Day 2 (-10d): NVDA closes for $100 (+$200 realized, $1 fee) -> cum_pnl=200, peak=200, dd=0
+    # Day 3 (-7d): AMD short put opens (+$200, $1 fee) & closes for $500 (-$300 realized, $1 fee)
+    #              -> cum_pnl=-100, peak=200, dd=-300
+    # Day 4 (-3d): META short put opens (+$500, $2 fee) & closes for $100 (+$400 realized, $2 fee)
+    #              -> cum_pnl=300, peak=300, dd=0
+    # Plus two open short puts for open_mtm KPIs:
+    # - TSLA 20261117 (dte=5, <=7d), credit $400, mark $1.20 -> pnl=+$280 (70.0% >= 50%)
+    # - AAPL 20261127 (dte=15, >7d), credit $600, mark $4.20 -> pnl=+$180 (30.0% < 50%)
+    execs = _exec_df(
+        [
+            {
+                "exec_id": "nvda-o",
+                "underlying": "NVDA",
+                "expiry": "20261120",
+                "strike": 120.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 3.00,
+                "commission": 1.0,
+                "open_close": "O",
+                "executed_at": _ts(12),
+            },
+            {
+                "exec_id": "nvda-c",
+                "underlying": "NVDA",
+                "expiry": "20261120",
+                "strike": 120.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 1.00,
+                "commission": 1.0,
+                "open_close": "C",
+                "executed_at": _ts(10),
+            },
+            {
+                "exec_id": "amd-o",
+                "underlying": "AMD",
+                "expiry": "20261120",
+                "strike": 140.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 2.00,
+                "commission": 1.0,
+                "open_close": "O",
+                "executed_at": _ts(7),
+            },
+            {
+                "exec_id": "amd-c",
+                "underlying": "AMD",
+                "expiry": "20261120",
+                "strike": 140.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 5.00,
+                "commission": 1.0,
+                "open_close": "C",
+                "executed_at": _ts(7, hours_offset=2),
+            },
+            {
+                "exec_id": "meta-o",
+                "underlying": "META",
+                "expiry": "20261120",
+                "strike": 550.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 5.00,
+                "commission": 2.0,
+                "open_close": "O",
+                "executed_at": _ts(3),
+            },
+            {
+                "exec_id": "meta-c",
+                "underlying": "META",
+                "expiry": "20261120",
+                "strike": 550.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 1.00,
+                "commission": 2.0,
+                "open_close": "C",
+                "executed_at": _ts(3, hours_offset=2),
+            },
+            {
+                "exec_id": "tsla-o",
+                "underlying": "TSLA",
+                "expiry": "20261117",
+                "strike": 250.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 4.00,
+                "commission": 1.0,
+                "open_close": "O",
+                "executed_at": _ts(2),
+                "conid": 7001,
+            },
+            {
+                "exec_id": "aapl-o",
+                "underlying": "AAPL",
+                "expiry": "20261127",
+                "strike": 220.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 6.00,
+                "commission": 1.0,
+                "open_close": "O",
+                "executed_at": _ts(1),
+                "conid": 7002,
+            },
+        ]
+    )
+
+    rep_realized = build_ledger_report(execs, _empty_positions(), window="ALL", as_of=AS_OF)
+    pts = rep_realized.chart_points
+    assert len(pts) == 6
+    # Day 1 (-12d = 2026-10-31): +300 prem, 0 pnl, 1 fee
+    assert pts[0].period_premium_ex_fee == pytest.approx(300.0)
+    assert pts[0].cumulative_fees == pytest.approx(1.0)
+    assert pts[0].cumulative_after_fee == pytest.approx(-1.0)
+    assert pts[0].drawdown_ex_fee == pytest.approx(0.0)
+    # Day 2 (-10d = 2026-11-02): -100 prem, +200 pnl, 1 fee -> cum_pnl=200, cum_fees=2
+    assert pts[1].period_premium_ex_fee == pytest.approx(-100.0)
+    assert pts[1].cumulative_fees == pytest.approx(2.0)
+    assert pts[1].cumulative_after_fee == pytest.approx(198.0)
+    assert pts[1].drawdown_ex_fee == pytest.approx(0.0)
+    # Day 3 (-7d = 2026-11-05): -300 prem, -300 pnl, 2 fee -> cum_pnl=-100, cum_fees=4, dd=-300
+    assert pts[2].period_premium_ex_fee == pytest.approx(-300.0)
+    assert pts[2].cumulative_fees == pytest.approx(4.0)
+    assert pts[2].cumulative_after_fee == pytest.approx(-104.0)
+    assert pts[2].drawdown_ex_fee == pytest.approx(-300.0)
+    # Day 4 (-3d = 2026-11-09): +400 prem, +400 pnl, 4 fee -> cum_pnl=300, cum_fees=8, dd=0
+    assert pts[3].period_premium_ex_fee == pytest.approx(400.0)
+    assert pts[3].cumulative_fees == pytest.approx(8.0)
+    assert pts[3].cumulative_after_fee == pytest.approx(292.0)
+    assert pts[3].drawdown_ex_fee == pytest.approx(0.0)
+
+    k_real = rep_realized.kpis
+    # Closed campaigns: +200, -300, +400 -> gross_wins=600, gross_losses=-300
+    assert k_real.profit_factor == pytest.approx(2.0)
+    assert k_real.avg_win_ex_fee == pytest.approx(300.0)
+    assert k_real.avg_loss_ex_fee == pytest.approx(-300.0)
+    assert k_real.expectancy_ex_fee == pytest.approx(100.0)
+    assert k_real.max_drawdown_ex_fee == pytest.approx(-300.0)
+    assert k_real.best_campaign_pnl == pytest.approx(400.0)
+    assert k_real.worst_campaign_pnl == pytest.approx(-300.0)
+    # Total fees across 5 campaigns in window: 2 + 2 + 4 + 1 + 1 = 10 -> 10 / 600 * 100 = 1.7%
+    assert k_real.fee_drag_pct == pytest.approx(1.7)
+    assert k_real.expiring_soon_count == 0
+    assert k_real.next_expiry is None
+    assert k_real.next_expiry_dte is None
+    assert k_real.avg_credit_captured_pct is None
+    assert k_real.tp50_ready_count == 0
+
+    rep_mtm = build_ledger_report(
+        execs,
+        _empty_positions(),
+        window="ALL",
+        view="open_mtm",
+        live_marks={7001: 1.20, 7002: 4.20},
+        as_of=AS_OF,
+    )
+    k_mtm = rep_mtm.kpis
+    assert k_mtm.expiring_soon_count == 1
+    assert k_mtm.next_expiry == "20261117"
+    assert k_mtm.next_expiry_dte == 5
+    # Short credit sum = 400 + 600 = 1000, MTM sum = 280 + 180 = 460 -> 46.0%
+    assert k_mtm.avg_credit_captured_pct == pytest.approx(46.0)
+    assert k_mtm.tp50_ready_count == 1
+
+
+def test_pro_kpis_zero_loss_and_no_win_fee_drag_edge_cases() -> None:
+    """Zero-loss yields profit_factor=None; zero-win loss uses abs(total_pnl) for fee_drag."""
+    win_only = _exec_df(
+        [
+            {
+                "exec_id": "w-o",
+                "underlying": "NVDA",
+                "expiry": "20261120",
+                "strike": 120.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 2.00,
+                "commission": 1.0,
+                "open_close": "O",
+                "executed_at": _ts(5),
+            },
+            {
+                "exec_id": "w-c",
+                "underlying": "NVDA",
+                "expiry": "20261120",
+                "strike": 120.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 1.00,
+                "commission": 1.0,
+                "open_close": "C",
+                "executed_at": _ts(2),
+            },
+        ]
+    )
+    rep_win = build_ledger_report(win_only, _empty_positions(), window="ALL", as_of=AS_OF)
+    assert rep_win.kpis.profit_factor is None
+    assert rep_win.kpis.avg_win_ex_fee == pytest.approx(100.0)
+    assert rep_win.kpis.avg_loss_ex_fee is None
+    assert rep_win.kpis.expectancy_ex_fee == pytest.approx(100.0)
+    assert rep_win.kpis.fee_drag_pct == pytest.approx(2.0)
+
+    loss_only = _exec_df(
+        [
+            {
+                "exec_id": "l-o",
+                "underlying": "AMD",
+                "expiry": "20261120",
+                "strike": 140.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 1.00,
+                "commission": 1.0,
+                "open_close": "O",
+                "executed_at": _ts(5),
+            },
+            {
+                "exec_id": "l-c",
+                "underlying": "AMD",
+                "expiry": "20261120",
+                "strike": 140.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 3.00,
+                "commission": 1.0,
+                "open_close": "C",
+                "executed_at": _ts(2),
+            },
+        ]
+    )
+    rep_loss = build_ledger_report(loss_only, _empty_positions(), window="ALL", as_of=AS_OF)
+    assert rep_loss.kpis.profit_factor == pytest.approx(0.0)
+    assert rep_loss.kpis.avg_win_ex_fee is None
+    assert rep_loss.kpis.avg_loss_ex_fee == pytest.approx(-200.0)
+    assert rep_loss.kpis.expectancy_ex_fee == pytest.approx(-200.0)
+    assert rep_loss.kpis.max_drawdown_ex_fee == pytest.approx(-200.0)
+    assert rep_loss.kpis.fee_drag_pct == pytest.approx(1.0)

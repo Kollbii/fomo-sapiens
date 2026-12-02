@@ -86,9 +86,9 @@
         <span class="ledger-kpi-sub">After Fees: &mdash;</span>
       </div>
       <div class="ledger-kpi-card ledger-kpi-card--fees">
-        <span class="ledger-kpi-label">Total Fees Paid</span>
+        <span class="ledger-kpi-label">Total Fees &amp; Drag</span>
         <strong class="ledger-kpi-value">&mdash;</strong>
-        <span class="ledger-kpi-sub">Commissions &amp; fees</span>
+        <span class="ledger-kpi-sub">Fee Drag: &mdash;</span>
       </div>
       <div class="ledger-kpi-card">
         <span class="ledger-kpi-label">Net Option Premium</span>
@@ -96,14 +96,45 @@
         <span class="ledger-kpi-sub">Credits minus debits</span>
       </div>
       <div class="ledger-kpi-card">
-        <span class="ledger-kpi-label">Win Rate &amp; Activity</span>
+        <span class="ledger-kpi-label">Win Rate &amp; Expectancy</span>
+        <strong class="ledger-kpi-value">&mdash;</strong>
+        <span class="ledger-kpi-sub">Expectancy: &mdash; &bull; Avg W/L: &mdash;</span>
+      </div>
+      <div class="ledger-kpi-card">
+        <span class="ledger-kpi-label">Profit Factor</span>
         <strong class="ledger-kpi-value">&mdash;</strong>
         <span class="ledger-kpi-sub">0 closed &bull; 0 open &bull; 0 rolls</span>
+      </div>
+      <div class="ledger-kpi-card">
+        <span class="ledger-kpi-label">Max Drawdown &amp; Range</span>
+        <strong class="ledger-kpi-value">&mdash;</strong>
+        <span class="ledger-kpi-sub">Best &mdash; / Worst &mdash;</span>
       </div>
     </div>
 
     <div id="ledger-split" class="ledger-split">
       <section class="ledger-chart-pane" aria-label="Trade Ledger Performance Chart">
+        <div id="ledger-chart-toolbar" class="ledger-chart-toolbar">
+          <div id="ledger-chart-mode-group" class="ledger-seg-group" role="group" aria-label="Realized Chart Mode">
+            <button type="button" class="ledger-seg-btn active" data-ledger-chart-mode="equity" aria-pressed="true">Equity</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-chart-mode="daily" aria-pressed="false">Daily P&amp;L</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-chart-mode="drawdown" aria-pressed="false">Drawdown</button>
+          </div>
+          <div id="ledger-chart-toggles" class="ledger-chart-toggles">
+            <label class="ledger-chart-toggle">
+              <input id="ledger-chart-show-premium" type="checkbox" checked />
+              <span>Net Premium</span>
+            </label>
+            <label class="ledger-chart-toggle">
+              <input id="ledger-chart-show-after-fee" type="checkbox" />
+              <span>After-Fee</span>
+            </label>
+          </div>
+          <div id="ledger-open-chart-mode-group" class="ledger-seg-group" role="group" aria-label="Open MTM Chart Mode" hidden>
+            <button type="button" class="ledger-seg-btn active" data-ledger-open-chart-mode="position" aria-pressed="true">Unrealized MTM</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-open-chart-mode="ticker_dte" aria-pressed="false">By Ticker / DTE</button>
+          </div>
+        </div>
         <div
           id="chart-ledger"
           class="chart-canvas chart-canvas--ledger is-idle"
@@ -123,14 +154,34 @@
         aria-label="Resize Trade Ledger Chart and Detail Table panels"
         aria-valuemin="22"
         aria-valuemax="62"
-        aria-valuenow="34"
+        aria-valuenow="40"
         tabindex="0"
-        title="Drag to resize panels (double-click to reset to 34/66 split)"
+        title="Drag to resize panels (double-click to reset to 40/60 split)"
       >
         <span class="ledger-split-splitter__grip" aria-hidden="true"></span>
       </div>
 
       <section class="ledger-table-pane" aria-label="Trade Ledger Detail Table">
+        <div id="ledger-table-toolbar" class="ledger-table-toolbar">
+          <input
+            id="ledger-search-input"
+            class="input-control ledger-search-input"
+            type="search"
+            placeholder="Filter ticker, strategy, strike..."
+            aria-label="Search ledger rows"
+          />
+          <div id="ledger-status-filter" class="ledger-seg-group" role="group" aria-label="Filter campaigns by status">
+            <button type="button" class="ledger-seg-btn active" data-ledger-status="ALL" aria-pressed="true">All</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-status="OPEN" aria-pressed="false">Open</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-status="CLOSED" aria-pressed="false">Closed</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-status="ASSIGNED" aria-pressed="false">Assigned</button>
+            <button type="button" class="ledger-seg-btn" data-ledger-status="EXPIRED" aria-pressed="false">Expired</button>
+          </div>
+          <div class="ledger-table-actions">
+            <button id="ledger-expand-all-btn" type="button" class="btn btn-xs" title="Expand or collapse all roll chain timelines">Expand All</button>
+            <button id="ledger-export-csv-btn" type="button" class="btn btn-xs" title="Export currently visible ledger rows to CSV">Export CSV</button>
+          </div>
+        </div>
         <div id="ledger-table-container" class="ledger-table-wrap">
           <table class="ledger-table">
             <thead id="ledger-table-head">

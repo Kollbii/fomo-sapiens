@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 import polars as pl
@@ -391,6 +391,38 @@ def _resolve_mark(
     return None, "NONE"
 
 
+def _compute_dte(expiry: str | None, as_of_date: date) -> int | None:
+    if not expiry:
+        return None
+    text = expiry.strip()
+    if len(text) == 8 and text.isdigit():
+        fmt = "%Y%m%d"
+    elif len(text) == 10 and text[4] == "-" and text[7] == "-":
+        fmt = "%Y-%m-%d"
+    else:
+        return None
+    try:
+        exp_date = datetime.strptime(text, fmt).date()
+    except ValueError:
+        return None
+    return max(0, (exp_date - as_of_date).days)
+
+
+def _compute_profit_captured_pct(
+    asset_class: LedgerAssetClass,
+    quantity: float,
+    cost_basis_ex_fee: float,
+    unrealized_pnl_ex_fee: float | None,
+) -> float | None:
+    if unrealized_pnl_ex_fee is None:
+        return None
+    if asset_class == "OPT" and quantity < -_EPS and cost_basis_ex_fee < -_EPS:
+        return round((unrealized_pnl_ex_fee / abs(cost_basis_ex_fee)) * 100.0, 1)
+    if cost_basis_ex_fee > _EPS:
+        return round((unrealized_pnl_ex_fee / cost_basis_ex_fee) * 100.0, 1)
+    return None
+
+
 def _append_open_opt_lot_views(
     open_views: list[LedgerOpenPositionView],
     matched_opt_keys: set[_OptPosKey],
@@ -402,6 +434,7 @@ def _append_open_opt_lot_views(
     gw_opt_snapshot_ts: str,
     live_marks: dict[int, float] | None,
     latest_opt_exec_at: Mapping[_OptPosKey, str] | None,
+    as_of_date: date,
 ) -> None:
     opt_groups: dict[_OptPosKey, list[OptLot]] = defaultdict(list)
     for lot in open_opt_lots_all:
@@ -507,6 +540,10 @@ def _append_open_opt_lot_views(
                 campaign_id=campaign_id,
                 conid=conid,
                 opened_at=min(lot.opened_at for lot in lots),
+                dte=_compute_dte(first.expiry, as_of_date),
+                profit_captured_pct=_compute_profit_captured_pct(
+                    "OPT", net_qty, cost_basis, unrealized
+                ),
             )
         )
 
@@ -519,6 +556,7 @@ def _append_unmatched_opt_position_views(
     pos_stk_map: Mapping[_StkPosKey, NormalizedPosition],
     live_marks: dict[int, float] | None,
     latest_opt_exec_at: Mapping[_OptPosKey, str] | None,
+    as_of_date: date,
 ) -> None:
     for key, pos_row in sorted(pos_opt_map.items()):
         if key in matched_opt_keys:
@@ -579,6 +617,10 @@ def _append_unmatched_opt_position_views(
                 campaign_id=None,
                 conid=pos_row.conid,
                 opened_at=_opt_str(pos_row.updated_at),
+                dte=_compute_dte(pos_row.expiry, as_of_date),
+                profit_captured_pct=_compute_profit_captured_pct(
+                    "OPT", pos_row.position, cost_basis, unrealized
+                ),
             )
         )
 
@@ -662,6 +704,10 @@ def _append_open_stk_views(
                 campaign_id=cc_cid if stk_strategy == "COVERED_CALL" else None,
                 conid=conid,
                 opened_at=min(sl.executed_at for sl in stk_lots),
+                dte=None,
+                profit_captured_pct=_compute_profit_captured_pct(
+                    "STK", net_shares, cost_basis, unrealized
+                ),
             )
         )
 
@@ -705,6 +751,10 @@ def _append_open_stk_views(
                 campaign_id=cc_cid if pos_stk_strategy == "COVERED_CALL" else None,
                 conid=pos_row.conid,
                 opened_at=_opt_str(pos_row.updated_at),
+                dte=None,
+                profit_captured_pct=_compute_profit_captured_pct(
+                    "STK", pos_row.position, cost_basis, unrealized
+                ),
             )
         )
 
@@ -720,7 +770,9 @@ def _build_open_positions(
     live_marks: dict[int, float] | None,
     latest_opt_exec_at: dict[_OptPosKey, str] | None = None,
     latest_stk_exec_at: dict[_StkPosKey, str] | None = None,
+    as_of_date: date | None = None,
 ) -> list[LedgerOpenPositionView]:
+    resolved_as_of_date = as_of_date if as_of_date is not None else datetime.now(UTC).date()
     pos_opt_map: dict[_OptPosKey, NormalizedPosition] = {}
     pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {}
     for pos in positions_list:
@@ -769,6 +821,7 @@ def _build_open_positions(
         gw_opt_snapshot_ts=gw_opt_snapshot_ts,
         live_marks=live_marks,
         latest_opt_exec_at=latest_opt_exec_at,
+        as_of_date=resolved_as_of_date,
     )
     _append_unmatched_opt_position_views(
         open_views,
@@ -777,6 +830,7 @@ def _build_open_positions(
         pos_stk_map=pos_stk_map,
         live_marks=live_marks,
         latest_opt_exec_at=latest_opt_exec_at,
+        as_of_date=resolved_as_of_date,
     )
     if include_stock_gain:
         _append_open_stk_views(
@@ -1185,6 +1239,8 @@ def _build_ledger_chart_points(
     multi_year = len({d[:4] for d in all_dates}) > 1
     cum_pnl = 0.0
     cum_prem = 0.0
+    cum_fees = 0.0
+    peak_pnl = 0.0
     chart_points: list[LedgerChartPoint] = []
     for d in all_dates:
         p_pnl = daily_pnl.get(d, 0.0)
@@ -1192,6 +1248,9 @@ def _build_ledger_chart_points(
         p_fee = daily_fees.get(d, 0.0)
         cum_pnl += p_pnl
         cum_prem += p_prem
+        cum_fees += p_fee
+        peak_pnl = max(peak_pnl, cum_pnl)
+        drawdown_ex_fee = min(0.0, cum_pnl - peak_pnl)
         chart_points.append(
             LedgerChartPoint(
                 date=d,
@@ -1199,7 +1258,11 @@ def _build_ledger_chart_points(
                 cumulative_realized_ex_fee=cum_pnl,
                 cumulative_premium_ex_fee=cum_prem,
                 period_pnl_ex_fee=p_pnl,
+                period_premium_ex_fee=p_prem,
                 fees=p_fee,
+                cumulative_fees=cum_fees,
+                cumulative_after_fee=cum_pnl - cum_fees,
+                drawdown_ex_fee=drawdown_ex_fee,
             )
         )
     return chart_points
@@ -1212,19 +1275,42 @@ def _build_ledger_kpis(
     campaign_open_contracts_map: Mapping[str, float],
     open_positions_built: Sequence[LedgerOpenPositionView],
     view: LedgerView,
+    chart_points: Sequence[LedgerChartPoint] = (),
 ) -> LedgerKPIs:
     realized_total = sum(c.realized_pnl_ex_fee for c in window_campaigns)
     stock_total = sum(c.stock_realized_pnl_ex_fee for c in window_campaigns)
+    total_pnl = realized_total + stock_total
     net_premium_total = sum(c.net_premium_ex_fee for c in window_campaigns)
     fees_total = sum(c.fees for c in window_campaigns)
     roll_total = sum(c.roll_count for c in window_campaigns)
 
     closed_camps = [c for c in window_campaigns if c.status != "OPEN"]
     closed_count = len(closed_camps)
-    win_camps = sum(
-        1 for c in closed_camps if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) > _EPS
+    closed_pnls = [c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee for c in closed_camps]
+    wins = [p for p in closed_pnls if p > _EPS]
+    losses = [p for p in closed_pnls if p < -_EPS]
+    win_rate_pct = (100.0 * len(wins) / closed_count) if closed_count > 0 else None
+
+    gross_wins = sum(wins)
+    gross_losses = sum(losses)
+    profit_factor = round(gross_wins / abs(gross_losses), 2) if gross_losses < -_EPS else None
+    avg_win_ex_fee = round(sum(wins) / len(wins), 2) if wins else None
+    avg_loss_ex_fee = round(sum(losses) / len(losses), 2) if losses else None
+    expectancy_ex_fee = round(sum(closed_pnls) / len(closed_pnls), 2) if closed_pnls else None
+    best_campaign_pnl = round(max(closed_pnls), 2) if closed_pnls else None
+    worst_campaign_pnl = round(min(closed_pnls), 2) if closed_pnls else None
+    max_drawdown_ex_fee = min((pt.drawdown_ex_fee for pt in chart_points), default=0.0)
+    fee_drag_pct = (
+        round((fees_total / gross_wins) * 100.0, 1)
+        if gross_wins > _EPS
+        else (round((fees_total / abs(total_pnl)) * 100.0, 1) if abs(total_pnl) > _EPS else None)
     )
-    win_rate_pct = (100.0 * win_camps / closed_count) if closed_count > 0 else None
+
+    expiring_soon_count = 0
+    next_expiry: str | None = None
+    next_expiry_dte: int | None = None
+    avg_credit_captured_pct: float | None = None
+    tp50_ready_count = 0
 
     if view == "open_mtm":
         open_camp_ids = {
@@ -1240,6 +1326,35 @@ def _build_ledger_kpis(
             if op.unrealized_pnl_ex_fee is not None
         ]
         unrealized_mtm: float | None = sum(valid_mtms) if valid_mtms else None
+
+        opt_with_dte = [
+            op for op in open_positions_built if op.asset_class == "OPT" and op.dte is not None
+        ]
+        expiring_soon_count = sum(1 for op in opt_with_dte if (op.dte or 0) <= 7)
+        if opt_with_dte:
+            earliest = min(opt_with_dte, key=lambda op: (op.dte or 0, op.expiry or ""))
+            next_expiry = earliest.expiry
+            next_expiry_dte = earliest.dte
+
+        marked_shorts = [
+            op
+            for op in open_positions_built
+            if op.asset_class == "OPT"
+            and op.quantity < -_EPS
+            and op.cost_basis_ex_fee < -_EPS
+            and op.profit_captured_pct is not None
+            and op.unrealized_pnl_ex_fee is not None
+        ]
+        short_credit_sum = sum(abs(op.cost_basis_ex_fee) for op in marked_shorts)
+        short_mtm_sum = sum(
+            op.unrealized_pnl_ex_fee for op in marked_shorts if op.unrealized_pnl_ex_fee is not None
+        )
+        avg_credit_captured_pct = (
+            round((short_mtm_sum / short_credit_sum) * 100.0, 1)
+            if short_credit_sum > _EPS
+            else None
+        )
+        tp50_ready_count = sum(1 for op in marked_shorts if (op.profit_captured_pct or 0.0) >= 50.0)
     else:
         open_count = sum(1 for c in window_campaigns if c.status == "OPEN")
         unrealized_mtm = None
@@ -1247,7 +1362,7 @@ def _build_ledger_kpis(
     return LedgerKPIs(
         realized_pnl_ex_fee=realized_total,
         stock_pnl_ex_fee=stock_total,
-        total_pnl_ex_fee=realized_total + stock_total,
+        total_pnl_ex_fee=total_pnl,
         net_premium_ex_fee=net_premium_total,
         fees=fees_total,
         win_rate_pct=win_rate_pct,
@@ -1255,6 +1370,19 @@ def _build_ledger_kpis(
         open_count=open_count,
         roll_count=roll_total,
         unrealized_mtm_ex_fee=unrealized_mtm,
+        profit_factor=profit_factor,
+        avg_win_ex_fee=avg_win_ex_fee,
+        avg_loss_ex_fee=avg_loss_ex_fee,
+        expectancy_ex_fee=expectancy_ex_fee,
+        max_drawdown_ex_fee=max_drawdown_ex_fee,
+        best_campaign_pnl=best_campaign_pnl,
+        worst_campaign_pnl=worst_campaign_pnl,
+        fee_drag_pct=fee_drag_pct,
+        expiring_soon_count=expiring_soon_count,
+        next_expiry=next_expiry,
+        next_expiry_dte=next_expiry_dte,
+        avg_credit_captured_pct=avg_credit_captured_pct,
+        tp50_ready_count=tp50_ready_count,
     )
 
 
@@ -1403,6 +1531,7 @@ def build_ledger_report(
             live_marks=live_marks,
             latest_opt_exec_at=latest_opt_exec_at,
             latest_stk_exec_at=latest_stk_exec_at,
+            as_of_date=as_of_utc.date(),
         )
         mtm_acc: dict[str, list[float]] = defaultdict(list)
         for op in open_positions_built:
@@ -1474,6 +1603,7 @@ def build_ledger_report(
         campaign_open_contracts_map=campaign_open_contracts_map,
         open_positions_built=open_positions_built,
         view=view,
+        chart_points=chart_points,
     )
 
     return LedgerAnalyticsReport(
