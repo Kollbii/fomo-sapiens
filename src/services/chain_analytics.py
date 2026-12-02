@@ -16,11 +16,18 @@ from src.analytics.anomalies import scan_anomalies
 from src.analytics.bsm_fallback import BSMFallbackEngine
 from src.analytics.strategies import (
     PRESET_STRATEGIES,
+    ChainVolContext,
     PresetStrategyKind,
+    ScreenerRankBy,
+    ScreenerSearchResult,
+    StrategyCandidateFilters,
     StrategyEvaluationResponse,
     StrategyFilterError,
+    search_best_strategy_candidate,
 )
 from src.analytics.strategies import evaluate_strategy as evaluate_strategy_engine
+from src.analytics.strategies.chain import prepare_rows
+from src.analytics.strategies.engine import PopGrid
 from src.analytics.term_greeks import build_multi_dte_profiles
 from src.analytics.walls import compute_walls
 from src.broker.corridor import CorridorLegRef, CorridorSelection, select_wall_corridor
@@ -455,6 +462,48 @@ class ChainAnalyticsService:
                 outcomes.append(StrategyCandidateOutcome(kind=kind, evaluation=evaluation))
         return outcomes
 
+    def search_screener_candidates(
+        self,
+        symbol: str,
+        enriched: pl.DataFrame,
+        kinds: Sequence[PresetStrategyKind],
+        *,
+        dte_min: int | None = None,
+        dte_max: int | None = None,
+        filters: StrategyCandidateFilters | None = None,
+        rank_by: ScreenerRankBy = "desk_score",
+    ) -> dict[PresetStrategyKind, ScreenerSearchResult]:
+        """Search all expiries in the DTE window for each preset honoring `filters` & `rank_by`."""
+        scoped_df, explicit_filter = self.isolate_dashboard_dte(
+            enriched,
+            dte_min=dte_min,
+            dte_max=dte_max,
+        )
+        if explicit_filter and scoped_df.height == 0:
+            raise InvalidRequestError(f"No contracts found in requested DTE range for {symbol}")
+        walls = compute_walls(scoped_df, top_n=self.settings.analytics.top_walls_count)
+        prepared = prepare_rows(scoped_df)
+        eff_filters = filters or StrategyCandidateFilters()
+        rf = self.settings.analytics.risk_free_rate
+        horizon_cache: dict[str, tuple[float, PopGrid | None]] = {}
+        vol_ctx_cache: dict[str, ChainVolContext] = {}
+        row_iv_cache: dict[tuple[str, float, str], float | None] = {}
+        return {
+            kind: search_best_strategy_candidate(
+                scoped_df,
+                kind,
+                filters=eff_filters,
+                rank_by=rank_by,
+                walls_report=walls,
+                risk_free_rate=rf,
+                prepared_chain=prepared,
+                horizon_cache=horizon_cache,
+                vol_ctx_cache=vol_ctx_cache,
+                row_iv_cache=row_iv_cache,
+            )
+            for kind in kinds
+        }
+
     def suggest_strategies(
         self,
         payload: StrategySuggestRequest,
@@ -531,6 +580,7 @@ class ChainAnalyticsService:
                 risk_free_rate=self.settings.analytics.risk_free_rate,
                 min_net_credit_dollars=min_credit,
                 min_ror_pct=min_ror,
+                stock_shares=(payload.stock_shares if payload.stock_shares > 0 else None),
             )
         except ValueError as exc:
             raise InvalidRequestError(str(exc)) from exc

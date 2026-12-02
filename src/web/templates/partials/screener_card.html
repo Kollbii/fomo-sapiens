@@ -2,7 +2,7 @@
   <header class="panel-header panel-header--screener">
     <div class="panel-title-stack">
       <h2 class="panel-title">Best Option Screener</h2>
-      <span class="panel-meta">WATCHLIST-WIDE STRATEGY RANKING FROM CACHED SNAPSHOTS</span>
+      <span class="panel-meta">WATCHLIST-WIDE MULTI-EXPIRY STRATEGY RANKING FROM CACHED SNAPSHOTS</span>
     </div>
     <div class="panel-controls screener-head-actions">
       <span id="screener-live-badge" class="badge badge--muted" hidden></span>
@@ -11,70 +11,181 @@
   </header>
 
   <div class="panel-body screener-body">
+    <div class="screener-quickbar">
+      <div class="screener-presets" role="group" aria-label="Desk presets">
+        <span class="screener-quickbar-label">Desk Presets</span>
+        <button type="button" class="pill-btn screener-preset-btn active" data-screener-preset="all" title="Unfiltered search ranked by Composite Desk Score">All (Unfiltered)</button>
+        <button type="button" class="pill-btn screener-preset-btn" data-screener-preset="high_prob_credit" title="High-probability credit structures (POP >= 65%, EV > 0, Credit/Width >= 25%, slip <= 25%)">High-Prob Credit</button>
+        <button type="button" class="pill-btn screener-preset-btn" data-screener-preset="csp" title="Cash-Secured Puts: short |delta| 0.15-0.35, 30-60d, Ann. RoR >= 18%, OI >= 50">Cash-Secured Puts</button>
+        <button type="button" class="pill-btn screener-preset-btn" data-screener-preset="covered_calls" title="Buy-Write Covered Calls: short |delta| 0.20-0.38, 30-60d, OI >= 50">Covered Calls</button>
+        <button type="button" class="pill-btn screener-preset-btn" data-screener-preset="tight_spreads" title="Liquid defined spreads: slip <= 12%, OI >= 200, Vol >= 10, positive natural fill">Tight Spreads</button>
+        <button type="button" class="pill-btn screener-preset-btn" data-screener-preset="high_theta" title="Positive-carry strategies sorted by daily Theta / Max Risk % (POP >= 55%)">High Theta</button>
+      </div>
+      <div class="screener-bias-pills" role="group" aria-label="Quick bias filter">
+        <span class="screener-quickbar-label">Bias / Type</span>
+        <button type="button" class="pill-btn screener-bias-btn active" data-screener-bias="all" aria-pressed="true">All</button>
+        <button type="button" class="pill-btn screener-bias-btn" data-screener-bias="credit" aria-pressed="false">Credit</button>
+        <button type="button" class="pill-btn screener-bias-btn" data-screener-bias="debit" aria-pressed="false">Debit</button>
+        <button type="button" class="pill-btn screener-bias-btn" data-screener-bias="bullish" aria-pressed="false">Bullish</button>
+        <button type="button" class="pill-btn screener-bias-btn" data-screener-bias="bearish" aria-pressed="false">Bearish</button>
+        <button type="button" class="pill-btn screener-bias-btn" data-screener-bias="neutral" aria-pressed="false">Neutral</button>
+      </div>
+    </div>
+
     <form id="screener-form" class="screener-controls" autocomplete="off">
-      <label class="screener-field">
-        <span class="field-label">Mode</span>
-        <select id="screener-mode" class="select-control" aria-label="Screener mode">
-          <option value="best" selected>Best per ticker</option>
-          <option value="selected">Selected strategy</option>
-          <option value="all">All combinations</option>
-        </select>
-      </label>
-      <label class="screener-field">
-        <span class="field-label">Strategy</span>
-        <select id="screener-strategy" class="select-control" aria-label="Screener strategy" disabled>
-          <option value="BULL_PUT_SPREAD" selected>Bull Put</option>
-          <option value="BEAR_CALL_SPREAD">Bear Call</option>
-          <option value="BULL_CALL_SPREAD">Bull Call</option>
-          <option value="BEAR_PUT_SPREAD">Bear Put</option>
-          <option value="DIAGONAL_SPREAD">Diagonal</option>
-          <option value="IRON_CONDOR">Iron Condor</option>
-        </select>
-      </label>
-      <label class="screener-field">
-        <span class="field-label">DTE</span>
-        <select id="screener-dte" class="select-control" aria-label="Screener DTE window">
-          <option value="60">30&ndash;60d</option>
-          <option value="90">30&ndash;90d</option>
-          <option value="120" selected>30&ndash;120d</option>
-          <option value="0:29">0&ndash;29d (Short)</option>
-          <option value="0:120">0&ndash;120d (All)</option>
-        </select>
-      </label>
-      <label class="screener-field screener-field--num">
-        <span class="field-label">Min credit $</span>
-        <input id="screener-min-credit" class="input-control" type="number" min="0" step="any" inputmode="decimal" placeholder="off" title="Minimum net credit in dollars (credit strategies only)" />
-      </label>
-      <label class="screener-field screener-field--num">
-        <span class="field-label">Min RoR %</span>
-        <input id="screener-min-ror" class="input-control" type="number" min="0" max="1000" step="any" inputmode="decimal" placeholder="off" />
-      </label>
-      <label class="screener-field screener-field--num">
-        <span class="field-label">Min POP %</span>
-        <input id="screener-min-pop" class="input-control" type="number" min="0" max="100" step="any" inputmode="decimal" placeholder="off" />
-      </label>
-      <button type="submit" id="screener-recalc-btn" class="btn btn-primary">Recalculate</button>
-      <label class="screener-check screener-check--network" title="Stream live quotes from IBKR Gateway for the top rows of the current sort (display only)">
-        <input id="screener-live" type="checkbox" />
-        <span class="scope-dot scope-dot--network" aria-hidden="true"></span>
-        <span>Live</span>
-      </label>
-      <label class="screener-check">
-        <input id="screener-show-status" type="checkbox" checked />
-        <span>Show status rows</span>
-      </label>
-      <button type="button" id="screener-reset-filters" class="btn btn-xs" title="Clear every header filter">Reset filters</button>
-      <div class="screener-columns-wrap">
+      <div class="screener-controls-row">
+        <label class="screener-field">
+          <span class="field-label">Mode</span>
+          <select id="screener-mode" class="select-control" aria-label="Screener mode">
+            <option value="best" selected>Best per ticker</option>
+            <option value="selected">Selected strategy</option>
+            <option value="all">All combinations</option>
+          </select>
+        </label>
+        <label class="screener-field">
+          <span class="field-label">Strategy</span>
+          <select id="screener-strategy" class="select-control" aria-label="Screener strategy" disabled>
+            <option value="BULL_PUT_SPREAD" selected>Bull Put</option>
+            <option value="BEAR_CALL_SPREAD">Bear Call</option>
+            <option value="BULL_CALL_SPREAD">Bull Call</option>
+            <option value="BEAR_PUT_SPREAD">Bear Put</option>
+            <option value="DIAGONAL_SPREAD">Diagonal</option>
+            <option value="IRON_CONDOR">Iron Condor</option>
+            <option value="SHORT_PUT">Short Put</option>
+            <option value="COVERED_CALL">Covered Call</option>
+          </select>
+        </label>
+        <label class="screener-field">
+          <span class="field-label">DTE</span>
+          <select id="screener-dte" class="select-control" aria-label="Screener DTE window">
+            <option value="60">30&ndash;60d</option>
+            <option value="90">30&ndash;90d</option>
+            <option value="120" selected>30&ndash;120d</option>
+            <option value="0:29">0&ndash;29d (Short)</option>
+            <option value="0:120">0&ndash;120d (All)</option>
+          </select>
+        </label>
+        <label class="screener-field">
+          <span class="field-label">Rank By</span>
+          <select id="screener-rank-by" class="select-control" aria-label="Ranking objective">
+            <option value="desk_score" selected>Desk Score</option>
+            <option value="annualized_ror">Ann. RoR %</option>
+            <option value="ev_risk">EV / Risk %</option>
+            <option value="ror">RoR %</option>
+            <option value="pop">POP %</option>
+            <option value="theta_risk">Theta / Risk %</option>
+          </select>
+        </label>
         <button
           type="button"
-          id="screener-columns-btn"
-          class="btn btn-xs screener-columns-btn"
-          aria-haspopup="true"
+          id="screener-filters-toggle"
+          class="btn btn-xs"
           aria-expanded="false"
-          aria-controls="screener-columns-menu"
-          title="Show or hide columns"
-        ><span aria-hidden="true">&#9638;</span><span>Columns</span></button>
-        <div id="screener-columns-menu" class="screener-columns-menu" role="group" aria-label="Screener columns" hidden></div>
+          aria-controls="screener-advanced-filters"
+          title="Expand professional risk, Greek, return, and liquidity constraints"
+        >
+          <span>Filters</span>
+          <span id="screener-filters-badge" class="screener-filter-badge" hidden>0</span>
+        </button>
+        <button type="submit" id="screener-recalc-btn" class="btn btn-primary">Recalculate</button>
+        <label class="screener-check screener-check--network" title="Stream live quotes from IBKR Gateway for the top rows of the current sort (display only)">
+          <input id="screener-live" type="checkbox" />
+          <span class="scope-dot scope-dot--network" aria-hidden="true"></span>
+          <span>Live</span>
+        </label>
+        <label class="screener-check">
+          <input id="screener-show-status" type="checkbox" checked />
+          <span>Show status rows</span>
+        </label>
+        <button type="button" id="screener-reset-filters" class="btn btn-xs" title="Clear every column header filter and bias filter">Reset filters</button>
+        <div class="screener-columns-wrap">
+          <button
+            type="button"
+            id="screener-columns-btn"
+            class="btn btn-xs screener-columns-btn"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-controls="screener-columns-menu"
+            title="Show or hide columns"
+          ><span aria-hidden="true">&#9638;</span><span>Columns</span></button>
+          <div id="screener-columns-menu" class="screener-columns-menu" role="group" aria-label="Screener columns" hidden></div>
+        </div>
+      </div>
+
+      <div id="screener-advanced-filters" class="screener-pro-tray" hidden>
+        <fieldset class="screener-filter-group">
+          <legend class="screener-filter-group-title">Geometry &amp; Risk</legend>
+          <div class="screener-filter-grid">
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Max width $</span>
+              <input id="screener-max-width" class="input-control" type="number" min="0" step="any" inputmode="decimal" placeholder="off" title="Maximum spread width in dollars ($/share)" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Max risk $</span>
+              <input id="screener-max-risk" class="input-control" type="number" min="0" step="any" inputmode="decimal" placeholder="off" title="Maximum capital at risk per spread in dollars" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Short |&Delta;| min</span>
+              <input id="screener-delta-min" class="input-control" type="number" min="0" max="1" step="0.01" inputmode="decimal" placeholder="off" title="Minimum absolute delta of short legs (0 to 1)" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Short |&Delta;| max</span>
+              <input id="screener-delta-max" class="input-control" type="number" min="0" max="1" step="0.01" inputmode="decimal" placeholder="off" title="Maximum absolute delta of short legs (0 to 1)" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min credit $</span>
+              <input id="screener-min-credit" class="input-control" type="number" min="0" step="any" inputmode="decimal" placeholder="off" title="Minimum net credit in dollars (credit strategies only)" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min Cr/Width %</span>
+              <input id="screener-min-cr-width" class="input-control" type="number" min="0" max="100" step="any" inputmode="decimal" placeholder="off" title="Minimum credit collected as percentage of spread width" />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="screener-filter-group">
+          <legend class="screener-filter-group-title">Return &amp; Probability</legend>
+          <div class="screener-filter-grid">
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min RoR %</span>
+              <input id="screener-min-ror" class="input-control" type="number" min="0" max="1000" step="any" inputmode="decimal" placeholder="off" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min Ann. RoR %</span>
+              <input id="screener-min-ann-ror" class="input-control" type="number" min="0" max="10000" step="any" inputmode="decimal" placeholder="off" title="Minimum annualized Return on Risk %" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min POP %</span>
+              <input id="screener-min-pop" class="input-control" type="number" min="0" max="100" step="any" inputmode="decimal" placeholder="off" />
+            </label>
+            <label class="screener-check screener-check--tray" title="Require nearest break-even to sit outside the 1-sigma expected move">
+              <input id="screener-outside-1sigma" type="checkbox" />
+              <span>Outside 1&sigma;</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="screener-filter-group">
+          <legend class="screener-filter-group-title">Execution &amp; Liquidity</legend>
+          <div class="screener-filter-grid">
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Max slip %</span>
+              <input id="screener-max-slippage" class="input-control" type="number" min="0" max="100" step="any" inputmode="decimal" placeholder="off" title="Maximum mid-to-natural bid/ask slippage percentage" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min leg OI</span>
+              <input id="screener-min-oi" class="input-control" type="number" min="0" step="1" inputmode="numeric" placeholder="off" title="Minimum open interest across all legs" />
+            </label>
+            <label class="screener-field screener-field--num">
+              <span class="field-label">Min leg Vol</span>
+              <input id="screener-min-vol" class="input-control" type="number" min="0" step="1" inputmode="numeric" placeholder="off" title="Minimum daily volume across all legs" />
+            </label>
+            <label class="screener-check screener-check--tray" title="Require credit strategies to still yield a net credit even if filled at natural bid/ask">
+              <input id="screener-pos-natural" type="checkbox" />
+              <span>Positive natural</span>
+            </label>
+          </div>
+        </fieldset>
       </div>
     </form>
 

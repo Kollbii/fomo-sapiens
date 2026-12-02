@@ -559,7 +559,7 @@ def test_single_ticker_allocation_stops_at_the_88_option_line_cap(
     defs = dict([*tiles, one_more, four_more, no_new])
     order = list(defs)
     env = _Env(tmp_path, monkeypatch, tickers=["DDD"], half_width=12, rows=order, defs=defs)
-    stream = env.open(order)
+    stream = env.open(order, rank_by="ror")
     frame = run_coro(anext(stream))
 
     status = {r.row_id: r.live_status for r in frame.rows}
@@ -667,7 +667,7 @@ def test_repick_switches_to_a_strictly_higher_ror_neighbour_and_keeps_legs_on_ti
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _Env(tmp_path, monkeypatch, rows=[_BULL_PUT])
-    stream = env.open([_BULL_PUT])
+    stream = env.open([_BULL_PUT], rank_by="ror")
 
     first = run_coro(anext(stream))  # linear mids: every window combination ties at 25% RoR
     row = first.rows[0]
@@ -738,7 +738,7 @@ def test_reallocate_applies_only_the_line_diff_on_the_next_tick(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _Env(tmp_path, monkeypatch)
-    stream = env.open(["AAA:BULL_PUT_SPREAD", "BBB:BULL_PUT_SPREAD"])
+    stream = env.open(["AAA:BULL_PUT_SPREAD", "BBB:BULL_PUT_SPREAD"], rank_by="ror")
     first = run_coro(anext(stream))
     assert first.lines_used == 10 and first.version == 0
 
@@ -812,7 +812,7 @@ def test_reallocation_recentres_windows_on_adjusted_legs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _Env(tmp_path, monkeypatch, rows=[_BULL_PUT])
-    stream = env.open([_BULL_PUT])
+    stream = env.open([_BULL_PUT], rank_by="ror")
     run_coro(anext(stream))
     env.ib.set_mid("AAA", _E1, 105.0, "P", 5.5)
     assert _strikes(run_coro(anext(stream)), _BULL_PUT) == (105.0, 100.0)

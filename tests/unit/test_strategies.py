@@ -558,6 +558,8 @@ def test_preset_strategies_order_literals_and_every_preset_builds() -> None:
         "IRON_CONDOR",
         "BEAR_CALL_SPREAD",
         "BEAR_PUT_SPREAD",
+        "SHORT_PUT",
+        "COVERED_CALL",
     )
     assert get_args(PresetStrategyKind) == PRESET_STRATEGIES
     assert set(get_args(StrategyKind)) == {*PRESET_STRATEGIES, "CUSTOM"}

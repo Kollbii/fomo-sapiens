@@ -105,6 +105,7 @@ export var state = {
   corridorStreamEpoch: 0,
   corridorStopPromise: null,
   strategyKind: "BULL_PUT_SPREAD",
+  strategyStockShares: 0,
   strategyLegs: [],
   strategyEvaluation: null,
   strategyEvaluationDirty: false,

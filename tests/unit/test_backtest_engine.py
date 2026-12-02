@@ -20,12 +20,13 @@ from src.analytics.backtest import (
     FLAG_SYNTHETIC_STOCK_ENTRY,
     FLAG_TRACKED_LEG_USED,
     BacktestConfig,
+    BacktestStrategyKind,
     BrokerFillAnchor,
     resolve_broker_leg_prices,
     run_single_trade_replay,
     run_systematic_backtest,
 )
-from src.analytics.strategies.models import PresetStrategyKind, StrategyLegInput
+from src.analytics.strategies.models import StrategyLegInput
 from src.core.exceptions import BacktestValidationError, InvalidTickerError
 from src.storage.backtest_store import NO_USABLE_DAILY_SNAPSHOT, DailyChainBar
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight, SnapshotMeta, SpotSource
@@ -75,7 +76,7 @@ def _bar(
     "preset",
     ["BULL_PUT_SPREAD", "BULL_CALL_SPREAD", "DIAGONAL_SPREAD", "IRON_CONDOR"],
 )
-def test_all_four_presets_simulate_end_to_end(preset: PresetStrategyKind) -> None:
+def test_all_four_presets_simulate_end_to_end(preset: BacktestStrategyKind) -> None:
     d0 = datetime(2026, 11, 6, 20, 0, tzinfo=UTC)  # Friday
     d1 = datetime(2026, 11, 13, 20, 0, tzinfo=UTC)  # Next Friday
     exp_front = "2026-12-18"  # ~42 DTE from Nov 6

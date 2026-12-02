@@ -26,6 +26,7 @@ class StrategySuggestRequest(BaseModel):
     days_forward: int = Field(default=0, ge=0, le=365)
     iv_shift: float = Field(default=0.0, ge=-0.80, le=2.00)
     qty_multiplier: int = Field(default=1, ge=1, le=100)
+    stock_shares: int = Field(default=0, ge=0, le=10000)
     min_net_credit_dollars: float | None = Field(default=None, ge=0.0)
     min_ror_pct: float | None = Field(default=None, ge=0.0, le=1000.0)
 
@@ -51,6 +52,7 @@ class StrategyEvaluateRequest(BaseModel):
     days_forward: int = Field(default=0, ge=0, le=365)
     iv_shift: float = Field(default=0.0, ge=-0.80, le=2.00)
     qty_multiplier: int = Field(default=1, ge=1, le=100)
+    stock_shares: int = Field(default=0, ge=0, le=10000)
     min_net_credit_dollars: float | None = Field(default=None, ge=0.0)
     min_ror_pct: float | None = Field(default=None, ge=0.0, le=1000.0)
 

@@ -44,15 +44,18 @@ from typing import Any, Final
 import polars as pl
 
 from src.analytics.strategies import (
+    DeskScoreBreakdown,
     EvaluatedLeg,
     PositionGreeks,
     PresetStrategyKind,
     RepickKeepReason,
+    ScreenerRankBy,
     StrategyCandidateFilters,
     StrategyLegInput,
     StrategyPricing,
     StrategyRepickResult,
     StrategyRiskMetrics,
+    compute_desk_score,
     repick_strategy_legs,
     repick_window_strikes,
 )
@@ -102,6 +105,7 @@ from src.services.screener import (
     format_legs_label,
     leg_inputs,
     min_leg_open_interest,
+    min_leg_volume,
 )
 
 logger = logging.getLogger(__name__)
@@ -262,6 +266,8 @@ class _RepickJob:
     legs: tuple[StrategyLegInput, ...]
     windows: tuple[tuple[float, ...], ...]
     filters: StrategyCandidateFilters
+    rank_by: ScreenerRankBy
+    stock_shares: int
     signature: tuple[Any, ...]
 
 
@@ -300,6 +306,8 @@ def _run_repicks(
                 filters=job.filters,
                 qty_multiplier=1,
                 risk_free_rate=risk_free_rate,
+                rank_by=job.rank_by,
+                stock_shares=job.stock_shares,
             )
         except Exception:
             logger.exception("live screener: re-pick failed for %s", job.row_id)
@@ -737,6 +745,8 @@ class ScreenerLiveService:
                     legs=state.legs,
                     windows=windows,
                     filters=candidate_filters_for(state.slot.kind, stream.params),
+                    rank_by=stream.params.rank_by,
+                    stock_shares=state.slot.row.stock_shares,
                     signature=signature,
                 )
             )
@@ -970,6 +980,16 @@ def _live_row(
     keep_reason: RepickKeepReason | None = None,
     passes_filters: bool | None = None,
 ) -> ScreenerLiveRow:
+    desk_score: DeskScoreBreakdown | None = None
+    if values.pricing is not None and values.risk is not None and values.net_greeks is not None:
+        desk_score = compute_desk_score(
+            values.pricing,
+            values.risk,
+            values.legs,
+            values.net_greeks,
+            primary_call_wall=slot.row.primary_call_wall,
+            primary_put_wall=slot.row.primary_put_wall,
+        )
     return ScreenerLiveRow(
         row_id=slot.row.row_id,
         ticker=slot.row.ticker,
@@ -985,4 +1005,7 @@ def _live_row(
         risk=values.risk,
         net_greeks=values.net_greeks,
         min_leg_open_interest=min_leg_open_interest(values.legs),
+        min_leg_volume=min_leg_volume(values.legs),
+        desk_score=desk_score,
+        stock_shares=slot.row.stock_shares,
     )

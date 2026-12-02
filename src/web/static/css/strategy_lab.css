@@ -229,3 +229,12 @@
   min-height: 290px;
 }
 
+
+.strategy-stock-row {
+  background: var(--bg-table-stripe);
+  font-weight: 600;
+}
+
+.strategy-stock-row .is-pos {
+  color: var(--accent-call);
+}

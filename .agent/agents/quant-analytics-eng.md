@@ -14,6 +14,7 @@ owns:
   - src/analytics/
   - tests/unit/test_bsm_and_analytics.py
   - tests/unit/test_strategies.py
+  - tests/unit/test_screener_search.py
   - tests/unit/test_ledger_analytics.py
   - tests/unit/test_backtest_pricing.py
   - tests/unit/test_backtest_engine.py

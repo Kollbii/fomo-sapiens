@@ -94,6 +94,16 @@ function nearestStrikeFromList(strikes, targetStrike) {
 
 export function setActiveStrategyPresetUI(kind) {
   state.strategyKind = kind;
+  if (kind === "COVERED_CALL") {
+    var qty = dom.strategyQtyInput
+      ? Math.max(1, Math.min(100, parseInt(dom.strategyQtyInput.value, 10) || 1))
+      : 1;
+    if (!state.strategyStockShares || state.strategyStockShares <= 0) {
+      state.strategyStockShares = 100 * qty;
+    }
+  } else if (kind !== "CUSTOM") {
+    state.strategyStockShares = 0;
+  }
   if (!dom.strategyPresetPills) return;
   var btns = dom.strategyPresetPills.querySelectorAll("[data-strategy-preset]");
   for (var i = 0; i < btns.length; i++) {
@@ -328,6 +338,9 @@ export function resetStrategyEvaluationUI(keepChainLegs, options) {
   state.strategyEvaluation = null;
   state.strategyEvaluationDirty = false;
   state.strategyPendingEvaluate = null;
+  if (!keepChainLegs) {
+    state.strategyStockShares = state.strategyKind === "COVERED_CALL" ? 100 : 0;
+  }
   if (dom.strategyDaysSlider) dom.strategyDaysSlider.value = "0";
   if (dom.strategyIvSlider) dom.strategyIvSlider.value = "0";
   renderStrategySlidersMax(120);
@@ -419,7 +432,7 @@ export function renderStrategyLegsTable() {
   if (!tbody) return;
   tbody.innerHTML = "";
   syncStrategyActionButtons();
-  if (!state.strategyLegs.length) {
+  if (!state.strategyLegs.length && !(state.strategyStockShares > 0)) {
     var emptyTr = document.createElement("tr");
     var emptyTd = document.createElement("td");
     emptyTd.colSpan = 9;
@@ -429,6 +442,44 @@ export function renderStrategyLegsTable() {
     emptyTr.appendChild(emptyTd);
     tbody.appendChild(emptyTr);
     return;
+  }
+
+  if (state.strategyStockShares > 0) {
+    var stockTr = document.createElement("tr");
+    stockTr.className = "strategy-stock-row";
+    var spotVal =
+      state.chainData && state.chainData.meta ? Number(state.chainData.meta.underlying_price || 0) : 0;
+    var stockCells = [
+      ["is-pos", "BUY"],
+      ["", "STK"],
+      ["", "Underlying"],
+      ["num", spotVal > 0 ? "$" + fmtNum(spotVal, 2) : "@ Spot"],
+      ["num", "+" + state.strategyStockShares + " shs"],
+      ["num", "—"],
+      ["num", spotVal > 0 ? fmtMoney(spotVal) : "—"],
+      ["num", "Δ +" + state.strategyStockShares + " • Equity"],
+    ];
+    for (var sIdx = 0; sIdx < stockCells.length; sIdx++) {
+      var std = document.createElement("td");
+      if (stockCells[sIdx][0]) std.className = stockCells[sIdx][0];
+      std.textContent = stockCells[sIdx][1];
+      stockTr.appendChild(std);
+    }
+    var tdRm = document.createElement("td");
+    var rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn strategy-leg-del-btn";
+    rmBtn.textContent = "\u00D7";
+    rmBtn.title = "Remove underlying stock shares";
+    rmBtn.addEventListener("click", function () {
+      state.strategyStockShares = 0;
+      setActiveStrategyPresetUI("CUSTOM");
+      markStrategyEvaluationDirty();
+      renderStrategyLegsTable();
+    });
+    tdRm.appendChild(rmBtn);
+    stockTr.appendChild(tdRm);
+    tbody.appendChild(stockTr);
   }
 
   var exps = strategySortedExpiries(state.chainData);
@@ -666,6 +717,7 @@ function renderStrategyEvaluation(ev) {
   if (!ev) return;
   state.strategyEvaluation = ev;
   state.strategyEvaluationDirty = false;
+  state.strategyStockShares = Number(ev.stock_shares || 0);
   setActiveStrategyPresetUI(ev.strategy_kind);
   state.strategyLegs = ev.legs.map(function (l) {
     var perLegQty = ev.qty_multiplier > 0 ? Math.max(1, Math.round(l.qty / ev.qty_multiplier)) : l.qty;
@@ -1081,6 +1133,10 @@ export async function evaluateStrategyRequest(options) {
     days_forward: opts.daysForward,
     iv_shift: opts.ivShift,
     qty_multiplier: opts.qty,
+    stock_shares:
+      state.strategyKind === "COVERED_CALL"
+        ? 100 * opts.qty
+        : Math.max(0, Number(state.strategyStockShares || 0)),
   };
   if (state.strategyKind && state.strategyKind !== "CUSTOM") {
     evalBody.dte_min = dteWin.min;

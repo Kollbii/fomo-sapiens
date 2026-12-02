@@ -7,17 +7,35 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from src.analytics.strategies import (
+    ChainVolContext,
+    DeskScoreBreakdown,
     EvaluatedLeg,
     PositionGreeks,
     PresetStrategyKind,
     RepickKeepReason,
+    ScreenerRankBy,
     StrategyPricing,
     StrategyRiskMetrics,
 )
 
 ScreenerMode = Literal["selected", "best", "all"]
 ScreenerRowStatus = Literal["ok", "filtered", "not_buildable", "no_data"]
-ScreenerFilterName = Literal["min_net_credit_dollars", "min_ror_pct", "min_pop_pct"]
+ScreenerFilterName = Literal[
+    "min_net_credit_dollars",
+    "min_ror_pct",
+    "min_pop_pct",
+    "max_spread_width_dollars",
+    "max_risk_dollars",
+    "min_credit_to_width_pct",
+    "min_annualized_ror_pct",
+    "short_delta_min",
+    "short_delta_max",
+    "max_slippage_pct",
+    "min_leg_open_interest",
+    "min_leg_volume",
+    "require_positive_natural",
+    "require_outside_1sigma",
+]
 
 
 class ScreenerRunRequest(BaseModel):
@@ -27,11 +45,23 @@ class ScreenerRunRequest(BaseModel):
 
     mode: ScreenerMode = "best"
     strategy_kind: PresetStrategyKind | None = None
+    rank_by: ScreenerRankBy = "desk_score"
     dte_min: int | None = Field(default=None, ge=0, le=120)
     dte_max: int | None = Field(default=None, ge=1, le=120)
     min_net_credit_dollars: float | None = Field(default=None, ge=0.0)
     min_ror_pct: float | None = Field(default=None, ge=0.0, le=1000.0)
     min_pop_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    max_spread_width_dollars: float | None = Field(default=None, ge=0.0)
+    max_risk_dollars: float | None = Field(default=None, ge=0.0)
+    min_credit_to_width_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    min_annualized_ror_pct: float | None = Field(default=None, ge=0.0)
+    short_delta_min: float | None = Field(default=None, ge=0.0, le=1.0)
+    short_delta_max: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_slippage_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    min_leg_open_interest: int | None = Field(default=None, ge=0)
+    min_leg_volume: int | None = Field(default=None, ge=0)
+    require_positive_natural: bool = False
+    require_outside_1sigma: bool = False
 
     @model_validator(mode="after")
     def _validate_mode_and_dte(self) -> ScreenerRunRequest:
@@ -39,6 +69,12 @@ class ScreenerRunRequest(BaseModel):
             raise ValueError("dte_min must be <= dte_max")
         if self.mode == "selected" and self.strategy_kind is None:
             raise ValueError("strategy_kind is required when mode is 'selected'")
+        if (
+            self.short_delta_min is not None
+            and self.short_delta_max is not None
+            and self.short_delta_min > self.short_delta_max
+        ):
+            raise ValueError("short_delta_min must be <= short_delta_max")
         return self
 
 
@@ -49,11 +85,23 @@ class ScreenerParams(BaseModel):
 
     mode: ScreenerMode
     strategy_kind: PresetStrategyKind | None = None
+    rank_by: ScreenerRankBy = "desk_score"
     dte_min: int
     dte_max: int
     min_net_credit_dollars: float | None = None
     min_ror_pct: float | None = None
     min_pop_pct: float | None = None
+    max_spread_width_dollars: float | None = None
+    max_risk_dollars: float | None = None
+    min_credit_to_width_pct: float | None = None
+    min_annualized_ror_pct: float | None = None
+    short_delta_min: float | None = None
+    short_delta_max: float | None = None
+    max_slippage_pct: float | None = None
+    min_leg_open_interest: int | None = None
+    min_leg_volume: int | None = None
+    require_positive_natural: bool = False
+    require_outside_1sigma: bool = False
     qty_multiplier: int = 1
     days_forward: int = 0
     iv_shift: float = 0.0
@@ -86,6 +134,11 @@ class ScreenerRow(BaseModel):
     risk: StrategyRiskMetrics | None = None
     net_greeks: PositionGreeks | None = None
     min_leg_open_interest: int | None = None
+    min_leg_volume: int | None = None
+    desk_score: DeskScoreBreakdown | None = None
+    vol_context: ChainVolContext | None = None
+    stock_shares: int = 0
+    held_shares: float = 0.0
     rationale: list[str] = Field(default_factory=list)
     primary_call_wall: float | None = None
     primary_put_wall: float | None = None
@@ -198,6 +251,9 @@ class ScreenerLiveRow(BaseModel):
     risk: StrategyRiskMetrics | None = None
     net_greeks: PositionGreeks | None = None
     min_leg_open_interest: int | None = None
+    min_leg_volume: int | None = None
+    desk_score: DeskScoreBreakdown | None = None
+    stock_shares: int = 0
 
 
 class ScreenerLiveFrame(BaseModel):

@@ -15,7 +15,13 @@ from typing import Any, Literal
 
 import polars as pl
 
-from src.analytics.strategies import PresetStrategyKind, StrategyEvaluationResponse
+from src.analytics.strategies import (
+    PresetStrategyKind,
+    ScreenerRankBy,
+    ScreenerSearchResult,
+    StrategyCandidateFilters,
+    StrategyEvaluationResponse,
+)
 from src.broker.client import IBKRBrokerClient
 from src.broker.corridor import (
     CORRIDOR_MAX_CONTRACTS,
@@ -171,6 +177,7 @@ class AnalyzerService:
             self.repo,
             settings=self.settings,
             clock=self.fetcher.clock,
+            held_shares_provider=self._load_held_stock_shares,
         )
         self.live_legs = LiveLegQuoteService(
             self.broker_client,
@@ -532,6 +539,45 @@ class AnalyzerService:
             min_net_credit_dollars=min_net_credit_dollars,
             min_ror_pct=min_ror_pct,
         )
+
+    def search_screener_candidates(
+        self,
+        symbol: str,
+        enriched: pl.DataFrame,
+        kinds: Sequence[PresetStrategyKind],
+        *,
+        dte_min: int | None = None,
+        dte_max: int | None = None,
+        filters: StrategyCandidateFilters | None = None,
+        rank_by: ScreenerRankBy = "desk_score",
+    ) -> dict[PresetStrategyKind, ScreenerSearchResult]:
+        return self.chain_analytics.search_screener_candidates(
+            symbol,
+            enriched,
+            kinds,
+            dte_min=dte_min,
+            dte_max=dte_max,
+            filters=filters,
+            rank_by=rank_by,
+        )
+
+    def _load_held_stock_shares(self) -> dict[str, float]:
+        """Read-only map of held open `STK` shares per ticker from the local ledger archive."""
+        try:
+            pos_df = self.ledger.repo.load_positions()
+        except Exception:
+            return {}
+        if pos_df.is_empty():
+            return {}
+        held: dict[str, float] = {}
+        for row in pos_df.iter_rows(named=True):
+            if str(row.get("asset_class") or "").upper() != "STK":
+                continue
+            sym = str(row.get("underlying") or "").strip().upper()
+            qty = float(row.get("position") or 0.0)
+            if sym and qty > 0.0:
+                held[sym] = held.get(sym, 0.0) + qty
+        return held
 
     def suggest_strategies(self, payload: StrategySuggestRequest) -> StrategySuggestResponse:
         return self.chain_analytics.suggest_strategies(

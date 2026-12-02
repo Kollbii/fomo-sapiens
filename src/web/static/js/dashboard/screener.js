@@ -1,6 +1,12 @@
 /* IBKR Options Analyzer dashboard — Best Option screener card: controls, sortable/filterable table,
    row expansion, "Open in Strategy Lab" and the optional live (SSE) stream. */
 
+import {
+  DESK_PRESETS,
+  RANK_TO_COLUMN,
+  buildScreenerColumns,
+  matchesBiasFilter,
+} from "./screener_presets.js";
 import { SCREENER_PREFS_KEY, dom, state } from "./state.js";
 import {
   PRESET_STRATEGY_LABELS,
@@ -64,7 +70,9 @@ var OVERLAY_FIELDS = [
   "pricing",
   "risk",
   "net_greeks",
+  "desk_score",
   "min_leg_open_interest",
+  "min_leg_volume",
 ];
 
 // ------------------------------------------------------------------ Module state
@@ -131,245 +139,46 @@ function asOfParts(r) {
   return r.snapshot_ts_utc ? snapshotEtParts(r.snapshot_ts_utc) : null;
 }
 
-var COLUMNS = [
-  {
-    key: "ticker",
-    label: "Ticker",
-    type: "text",
-    def: true,
-    left: true,
-    sort: function (r) {
-      return r.ticker;
-    },
-    text: function (r) {
-      return r.ticker;
-    },
-  },
-  {
-    key: "strategy",
-    label: "Strategy",
-    type: "text",
-    def: true,
-    left: true,
-    sort: function (r) {
-      return r.strategy_kind ? formatStrategyShortLabel(r.strategy_kind) : null;
-    },
-    text: function (r) {
-      return formatStrategyShortLabel(r.strategy_kind);
-    },
-  },
-  {
-    key: "expiry",
-    label: "Expiry (DTE)",
-    type: "expiry",
-    def: true,
-    left: true,
-    sort: function (r) {
-      return numOrNull(r.short_dte);
-    },
-    text: function (r) {
-      if (!r.short_expiry) return DASH;
-      var t = r.short_expiry + " (" + r.short_dte + "d)";
-      if (r.long_expiry && r.long_expiry !== r.short_expiry) {
-        t += " / " + r.long_expiry + " (" + r.long_dte + "d)";
-      }
-      return t;
-    },
-  },
-  {
-    key: "legs",
-    label: "Legs",
-    type: "none",
-    def: true,
-    left: true,
-    sort: function (r) {
-      return r.legs_label || null;
-    },
-    text: function (r) {
-      return r.legs_label || DASH;
-    },
-  },
-  {
-    key: "credit",
-    label: "Credit/Debit",
-    type: "num",
-    def: true,
-    sort: creditValue,
-    text: function (r) {
-      var v = creditValue(r);
-      if (v === null) return DASH;
-      return (v >= 0 ? "+" : "-") + fmtMoney(Math.abs(v)) + (v >= 0 ? " CR" : " DB");
-    },
-  },
-  {
-    key: "max_profit",
-    label: "Max profit",
-    type: "num",
-    def: true,
-    sort: function (r) {
-      return r.risk ? numOrNull(r.risk.max_profit) : null;
-    },
-    text: function (r) {
-      return r.risk ? fmtMoney(r.risk.max_profit) : DASH;
-    },
-  },
-  {
-    key: "max_loss",
-    label: "Max loss",
-    type: "num",
-    def: true,
-    sort: function (r) {
-      return r.risk && !r.risk.max_loss_unbounded ? numOrNull(r.risk.max_loss) : null;
-    },
-    text: function (r) {
-      if (!r.risk) return DASH;
-      return r.risk.max_loss_unbounded ? "Unlimited" : fmtMoney(r.risk.max_loss);
-    },
-  },
-  {
-    key: "ror",
-    label: "RoR %",
-    type: "num",
-    def: true,
-    sort: function (r) {
-      return r.risk ? numOrNull(r.risk.return_on_risk_pct) : null;
-    },
-    text: function (r) {
-      return r.risk ? pctText(r.risk.return_on_risk_pct) : DASH;
-    },
-  },
-  {
-    key: "pop",
-    label: "POP %",
-    type: "num",
-    def: true,
-    sort: function (r) {
-      return r.risk ? numOrNull(r.risk.prob_of_profit_pct) : null;
-    },
-    text: function (r) {
-      return r.risk ? pctText(r.risk.prob_of_profit_pct) : DASH;
-    },
-  },
-  {
-    key: "evr",
-    label: "EV/risk %",
-    type: "num",
-    def: true,
-    sort: function (r) {
-      return r.risk ? numOrNull(r.risk.expected_return_on_risk_pct) : null;
-    },
-    text: function (r) {
-      return r.risk ? pctText(r.risk.expected_return_on_risk_pct) : DASH;
-    },
-  },
-  {
-    key: "be",
-    label: "Break-even(s)",
-    type: "num",
-    def: true,
-    sort: firstBreakeven,
-    text: function (r) {
-      if (!r.risk || !r.risk.breakevens || !r.risk.breakevens.length) return DASH;
-      return r.risk.breakevens
-        .map(function (b) {
-          return fmtNum(b, 2);
-        })
-        .join(" / ");
-    },
-  },
-  {
-    key: "spot",
-    label: "Spot",
-    type: "num",
-    def: true,
-    sort: function (r) {
-      return numOrNull(r.underlying_price);
-    },
-    text: function (r) {
-      return numOrNull(r.underlying_price) === null ? DASH : fmtMoney(r.underlying_price);
-    },
-  },
-  {
-    key: "asof",
-    label: "Data as of (ET)",
-    type: "none",
-    def: true,
-    sort: function (r) {
-      var t = r.snapshot_ts_utc ? Date.parse(r.snapshot_ts_utc) : NaN;
-      return Number.isNaN(t) ? null : t;
-    },
-    text: function (r) {
-      var p = asOfParts(r);
-      if (!p) return DASH;
-      return r.is_today_et ? p.time : p.dayShort + " " + p.time;
-    },
-  },
-  {
-    key: "dist_be",
-    label: "Dist. to BE %",
-    type: "num",
-    def: false,
-    sort: function (r) {
-      return r.risk ? numOrNull(r.risk.nearest_breakeven_distance_pct) : null;
-    },
-    text: function (r) {
-      return r.risk ? pctText(r.risk.nearest_breakeven_distance_pct) : DASH;
-    },
-  },
-  {
-    key: "greeks",
-    label: "Net Greeks (Δ / Θ / Vega)",
-    type: "num",
-    def: false,
-    sort: function (r) {
-      return r.net_greeks ? numOrNull(r.net_greeks.delta_shares) : null;
-    },
-    text: function (r) {
-      var g = r.net_greeks;
-      if (!g) return DASH;
-      return (
-        "Δ " +
-        fmtNum(g.delta_shares, 1) +
-        " · Θ " +
-        signedMoney(g.theta_daily_dollars) +
-        "/d · V " +
-        signedMoney(g.vega_per_1pct_dollars)
-      );
-    },
-  },
-  {
-    key: "liquidity",
-    label: "Liquidity (slip $ / min OI)",
-    type: "num",
-    def: false,
-    sort: function (r) {
-      return r.pricing ? numOrNull(r.pricing.slippage_dollars) : null;
-    },
-    text: function (r) {
-      if (!r.pricing) return DASH;
-      var oi = numOrNull(r.min_leg_open_interest);
-      return fmtMoney(r.pricing.slippage_dollars) + " · OI " + (oi === null ? DASH : fmtInt(oi));
-    },
-  },
-  {
-    key: "em",
-    label: "Exp. move 1σ",
-    type: "num",
-    def: false,
-    sort: function (r) {
-      return r.risk ? numOrNull(r.risk.expected_move_1sigma_pct) : null;
-    },
-    text: function (r) {
-      var k = r.risk;
-      if (!k || numOrNull(k.expected_move_1sigma_pct) === null) return DASH;
-      var t = "±" + fmtNum(k.expected_move_1sigma_pct, 1) + "%";
-      if (numOrNull(k.expected_move_1sigma_low) !== null && numOrNull(k.expected_move_1sigma_high) !== null) {
-        t += " ($" + fmtNum(k.expected_move_1sigma_low, 2) + "–$" + fmtNum(k.expected_move_1sigma_high, 2) + ")";
-      }
-      return t;
-    },
-  },
+var VALID_RANK_BY = {
+  desk_score: true,
+  annualized_ror: true,
+  ev_risk: true,
+  ror: true,
+  pop: true,
+  theta_risk: true,
+};
+
+var VALID_BIAS = {
+  all: true,
+  credit: true,
+  debit: true,
+  bullish: true,
+  bearish: true,
+  neutral: true,
+};
+
+var NUM_FILTER_KEYS = [
+  "minCredit",
+  "minRor",
+  "minPop",
+  "maxWidth",
+  "maxRisk",
+  "deltaMin",
+  "deltaMax",
+  "minCrWidth",
+  "minAnnRor",
+  "maxSlippage",
+  "minOi",
+  "minVol",
 ];
+
+var COLUMNS = buildScreenerColumns({
+  numOrNull: numOrNull,
+  signedMoney: signedMoney,
+  pctText: pctText,
+  creditValue: creditValue,
+  firstBreakeven: firstBreakeven,
+});
 
 var COLUMN_BY_KEY = {};
 COLUMNS.forEach(function (c) {
@@ -386,13 +195,28 @@ function defaultPrefs() {
     mode: "best",
     strategy: "BULL_PUT_SPREAD",
     dte: "120",
+    rankBy: "desk_score",
+    bias: "all",
+    preset: "all",
+    filtersOpen: false,
     minCredit: "",
     minRor: "",
     minPop: "",
+    maxWidth: "",
+    maxRisk: "",
+    deltaMin: "",
+    deltaMax: "",
+    minCrWidth: "",
+    minAnnRor: "",
+    maxSlippage: "",
+    minOi: "",
+    minVol: "",
+    posNatural: false,
+    outside1Sigma: false,
     live: false,
     showStatus: true,
     columns: cols,
-    sort: { key: "ror", dir: "desc" },
+    sort: { key: "score", dir: "desc" },
     filters: {},
   };
 }
@@ -404,9 +228,15 @@ function readPrefs() {
   if (p.mode === "best" || p.mode === "selected" || p.mode === "all") prefs.mode = p.mode;
   if (typeof p.strategy === "string" && PRESET_STRATEGY_LABELS[p.strategy]) prefs.strategy = p.strategy;
   if (typeof p.dte === "string" && /^(\d+|\d+:\d+)$/.test(p.dte)) prefs.dte = p.dte;
-  ["minCredit", "minRor", "minPop"].forEach(function (k) {
+  if (typeof p.rankBy === "string" && VALID_RANK_BY[p.rankBy]) prefs.rankBy = p.rankBy;
+  if (typeof p.bias === "string" && VALID_BIAS[p.bias]) prefs.bias = p.bias;
+  if (typeof p.preset === "string") prefs.preset = p.preset;
+  if (typeof p.filtersOpen === "boolean") prefs.filtersOpen = p.filtersOpen;
+  NUM_FILTER_KEYS.forEach(function (k) {
     if (typeof p[k] === "string" && (p[k] === "" || !Number.isNaN(Number(p[k])))) prefs[k] = p[k];
   });
+  if (typeof p.posNatural === "boolean") prefs.posNatural = p.posNatural;
+  if (typeof p.outside1Sigma === "boolean") prefs.outside1Sigma = p.outside1Sigma;
   if (typeof p.live === "boolean") prefs.live = p.live;
   if (typeof p.showStatus === "boolean") prefs.showStatus = p.showStatus;
   if (p.columns && typeof p.columns === "object") {
@@ -504,6 +334,7 @@ function filterNum(str) {
 }
 
 function passesFilters(eff) {
+  if (!matchesBiasFilter(eff, S.prefs.bias)) return false;
   var cols = visibleColumns();
   for (var i = 0; i < cols.length; i++) {
     var c = cols[i];
@@ -693,12 +524,39 @@ function fillCell(td, col, eff, base) {
   var text = col.text(eff);
   if (col.key === "ticker") {
     td.appendChild(h("span", "screener-ticker", text));
+    if (eff.held_shares && eff.held_shares >= 100) {
+      var held = h("span", "screener-tag is-held", "HELD ≥100");
+      held.title = "Trade Ledger holds " + fmtInt(eff.held_shares) + " shares";
+      td.appendChild(held);
+    }
     liveTags(base).forEach(function (t) {
       var tag = h("span", "screener-tag " + t.cls, t.text);
       var ov = S.overlay[base.row_id];
       if (t.text === "live" && ov && ov.keep_reason) tag.title = "Kept: " + ov.keep_reason;
       td.appendChild(tag);
     });
+    return;
+  }
+  if (col.key === "score") {
+    var ds = eff.desk_score;
+    if (!ds) {
+      td.textContent = DASH;
+      return;
+    }
+    var cls = ds.total >= 70 ? "is-high" : ds.total >= 45 ? "is-mid" : "is-low";
+    var pill = h("span", "screener-score-pill " + cls, fmtNum(ds.total, 1));
+    td.title =
+      "EV " +
+      ds.ev_score +
+      " · Yield " +
+      ds.yield_score +
+      " · POP " +
+      ds.pop_score +
+      " · Liq " +
+      ds.liquidity_score +
+      " · Cushion " +
+      ds.cushion_score;
+    td.appendChild(pill);
     return;
   }
   if (col.key === "asof") {
@@ -715,7 +573,13 @@ function fillCell(td, col, eff, base) {
   if (col.key === "credit") {
     var v = creditValue(eff);
     if (v !== null) td.classList.add(v >= 0 ? "is-credit" : "is-debit");
-  } else if (col.key === "ror" || col.key === "evr") {
+  } else if (
+    col.key === "ror" ||
+    col.key === "ann_ror" ||
+    col.key === "nat_ror" ||
+    col.key === "evr" ||
+    col.key === "theta_risk"
+  ) {
     var n = col.sort(eff);
     if (n !== null) td.classList.add(n >= 0 ? "is-pos" : "is-neg");
   } else if (col.key === "max_loss" && eff.risk && eff.risk.max_loss_unbounded) {
@@ -798,12 +662,40 @@ function metricsList(eff) {
         (numOrNull(pr.slippage_pct) === null ? "" : " (" + fmtNum(pr.slippage_pct, 1) + "%)")
     );
   }
+  if (eff.desk_score) {
+    var ds = eff.desk_score;
+    add(
+      "Desk Score",
+      fmtNum(ds.total, 1) +
+        " (EV " +
+        ds.ev_score +
+        " · Yld " +
+        ds.yield_score +
+        " · POP " +
+        ds.pop_score +
+        " · Liq " +
+        ds.liquidity_score +
+        " · Cush " +
+        ds.cushion_score +
+        ")"
+    );
+  }
   if (rk) {
     add("Max profit", fmtMoney(rk.max_profit));
     add("Max loss", rk.max_loss_unbounded ? "Unlimited" : fmtMoney(rk.max_loss));
-    add("RoR", pctText(rk.return_on_risk_pct));
+    add("RoR / Ann. RoR", pctText(rk.return_on_risk_pct) + " / " + pctText(rk.annualized_ror_pct));
+    add("Natural RoR", pctText(rk.natural_ror_pct));
+    if (numOrNull(rk.spread_width_dollars) !== null || numOrNull(rk.credit_to_width_pct) !== null) {
+      add(
+        "Width / Cr/Width",
+        (numOrNull(rk.spread_width_dollars) !== null ? "$" + fmtNum(rk.spread_width_dollars, 2) : DASH) +
+          " / " +
+          pctText(rk.credit_to_width_pct)
+      );
+    }
     add("POP", pctText(rk.prob_of_profit_pct));
     add("EV/risk", pctText(rk.expected_return_on_risk_pct));
+    add("Theta / Risk", pctText(rk.theta_to_risk_pct, 2));
     add(
       "Break-even(s)",
       rk.breakevens && rk.breakevens.length
@@ -828,12 +720,26 @@ function metricsList(eff) {
             ")"
     );
   }
+  if (eff.vol_context) {
+    add(
+      "ATM IV / 25Δ Skew",
+      pctText(eff.vol_context.atm_iv_pct) + " / " + pctText(eff.vol_context.skew_25d_pct)
+    );
+  }
   if (gr) {
     add("Net Δ / Γ (shares)", fmtNum(gr.delta_shares, 1) + " / " + fmtNum(gr.gamma_shares, 2));
     add("Net Θ / day", signedMoney(gr.theta_daily_dollars));
     add("Net Vega / 1% IV", signedMoney(gr.vega_per_1pct_dollars));
   }
-  add("Min leg OI", numOrNull(eff.min_leg_open_interest) === null ? DASH : fmtInt(eff.min_leg_open_interest));
+  add("Min leg OI / Vol", (numOrNull(eff.min_leg_open_interest) === null ? DASH : fmtInt(eff.min_leg_open_interest)) + " / " + (numOrNull(eff.min_leg_volume) === null ? DASH : fmtInt(eff.min_leg_volume)));
+  if ((eff.stock_shares && eff.stock_shares > 0) || (eff.held_shares && eff.held_shares > 0)) {
+    add(
+      "Stock / Ledger Held",
+      (eff.stock_shares ? "+" + fmtInt(eff.stock_shares) + " shs" : DASH) +
+        " / " +
+        (eff.held_shares ? fmtInt(eff.held_shares) + " held" : "0 held")
+    );
+  }
   add("Spot", numOrNull(eff.underlying_price) === null ? DASH : fmtMoney(eff.underlying_price));
   if (numOrNull(eff.primary_call_wall) !== null || numOrNull(eff.primary_put_wall) !== null) {
     add(
@@ -924,7 +830,8 @@ function buildRowNodes(base) {
     eff.is_today_et,
     expanded,
   ];
-  if (expanded) sigParts.push(JSON.stringify([eff.legs, eff.pricing, eff.risk, eff.net_greeks, eff.rationale]));
+  // sigParts includes every rendered field & filter/badge state so live frames refresh smoothly.
+  if (expanded) sigParts.push(JSON.stringify([eff.legs, eff.pricing, eff.risk, eff.net_greeks, eff.desk_score, eff.vol_context, eff.held_shares, eff.rationale]));
   var tr = h("tr", "screener-row");
   tr.dataset.rowId = base.row_id;
   tr.tabIndex = 0;
@@ -1033,53 +940,186 @@ function renderAll() {
 }
 
 // ------------------------------------------------------------------ Controls <-> prefs
+function syncQuickbarUI() {
+  var p = S.prefs;
+  var presetBtns = document.querySelectorAll(".screener-preset-btn[data-screener-preset]");
+  for (var i = 0; i < presetBtns.length; i++) {
+    var pb = presetBtns[i];
+    var activeP = pb.getAttribute("data-screener-preset") === p.preset;
+    pb.classList.toggle("active", activeP);
+    pb.setAttribute("aria-pressed", activeP ? "true" : "false");
+  }
+  var biasBtns = document.querySelectorAll(".screener-bias-btn[data-screener-bias]");
+  for (var j = 0; j < biasBtns.length; j++) {
+    var bb = biasBtns[j];
+    var activeB = bb.getAttribute("data-screener-bias") === p.bias;
+    bb.classList.toggle("active", activeB);
+    bb.setAttribute("aria-pressed", activeB ? "true" : "false");
+  }
+}
+
+function countActiveServerFilters() {
+  var p = S.prefs;
+  var cnt = 0;
+  NUM_FILTER_KEYS.forEach(function (k) {
+    if (p[k] && Number(p[k]) > 0) cnt += 1;
+  });
+  if (p.posNatural) cnt += 1;
+  if (p.outside1Sigma) cnt += 1;
+  return cnt;
+}
+
+function updateFilterBadge() {
+  var cnt = countActiveServerFilters();
+  if (el.filtersBadge) {
+    el.filtersBadge.hidden = cnt === 0;
+    el.filtersBadge.textContent = String(cnt);
+  }
+  if (el.filtersToggle) {
+    el.filtersToggle.classList.toggle("is-active", cnt > 0 || S.prefs.filtersOpen);
+  }
+}
+
+function applyTrayState() {
+  var open = Boolean(S.prefs.filtersOpen);
+  if (el.advancedFilters) el.advancedFilters.hidden = !open;
+  if (el.filtersToggle) el.filtersToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  updateFilterBadge();
+}
+
 function applyPrefsToControls() {
   var p = S.prefs;
   el.mode.value = p.mode;
   el.strategy.value = p.strategy;
+  if (el.strategy.value !== p.strategy) el.strategy.value = "BULL_PUT_SPREAD";
   el.dte.value = p.dte;
   if (el.dte.value !== p.dte) el.dte.value = "120";
+  if (el.rankBy) {
+    el.rankBy.value = p.rankBy;
+    if (el.rankBy.value !== p.rankBy) el.rankBy.value = "desk_score";
+  }
   el.minCredit.value = p.minCredit;
   el.minRor.value = p.minRor;
   el.minPop.value = p.minPop;
+  if (el.maxWidth) el.maxWidth.value = p.maxWidth;
+  if (el.maxRisk) el.maxRisk.value = p.maxRisk;
+  if (el.deltaMin) el.deltaMin.value = p.deltaMin;
+  if (el.deltaMax) el.deltaMax.value = p.deltaMax;
+  if (el.minCrWidth) el.minCrWidth.value = p.minCrWidth;
+  if (el.minAnnRor) el.minAnnRor.value = p.minAnnRor;
+  if (el.maxSlippage) el.maxSlippage.value = p.maxSlippage;
+  if (el.minOi) el.minOi.value = p.minOi;
+  if (el.minVol) el.minVol.value = p.minVol;
+  if (el.posNatural) el.posNatural.checked = Boolean(p.posNatural);
+  if (el.outside1Sigma) el.outside1Sigma.checked = Boolean(p.outside1Sigma);
   el.live.checked = p.live;
   el.showStatus.checked = p.showStatus;
   el.strategy.disabled = p.mode !== "selected";
+  applyTrayState();
+  syncQuickbarUI();
 }
 
 function readControlsIntoPrefs() {
-  S.prefs.mode = el.mode.value;
-  S.prefs.strategy = el.strategy.value;
-  S.prefs.dte = el.dte.value;
-  S.prefs.minCredit = el.minCredit.value.trim();
-  S.prefs.minRor = el.minRor.value.trim();
-  S.prefs.minPop = el.minPop.value.trim();
-  el.strategy.disabled = S.prefs.mode !== "selected";
+  var p = S.prefs;
+  p.mode = el.mode.value;
+  p.strategy = el.strategy.value;
+  p.dte = el.dte.value;
+  if (el.rankBy) p.rankBy = el.rankBy.value;
+  p.minCredit = el.minCredit.value.trim();
+  p.minRor = el.minRor.value.trim();
+  p.minPop = el.minPop.value.trim();
+  if (el.maxWidth) p.maxWidth = el.maxWidth.value.trim();
+  if (el.maxRisk) p.maxRisk = el.maxRisk.value.trim();
+  if (el.deltaMin) p.deltaMin = el.deltaMin.value.trim();
+  if (el.deltaMax) p.deltaMax = el.deltaMax.value.trim();
+  if (el.minCrWidth) p.minCrWidth = el.minCrWidth.value.trim();
+  if (el.minAnnRor) p.minAnnRor = el.minAnnRor.value.trim();
+  if (el.maxSlippage) p.maxSlippage = el.maxSlippage.value.trim();
+  if (el.minOi) p.minOi = el.minOi.value.trim();
+  if (el.minVol) p.minVol = el.minVol.value.trim();
+  if (el.posNatural) p.posNatural = Boolean(el.posNatural.checked);
+  if (el.outside1Sigma) p.outside1Sigma = Boolean(el.outside1Sigma.checked);
+  el.strategy.disabled = p.mode !== "selected";
+  updateFilterBadge();
+  syncQuickbarUI();
   writePrefs();
 }
 
-function parseFloor(raw, label, maxVal) {
-  if (raw === "") return { ok: true, value: null };
+function applyPreset(presetKey) {
+  var cfg = DESK_PRESETS[presetKey];
+  if (!cfg) return;
+  var p = S.prefs;
+  p.preset = presetKey;
+  p.mode = cfg.mode;
+  p.strategy = cfg.strategy;
+  p.dte = cfg.dte;
+  p.rankBy = cfg.rankBy;
+  p.bias = cfg.bias || "all";
+  Object.keys(cfg.filters).forEach(function (k) {
+    p[k] = cfg.filters[k];
+  });
+  var sortCol = RANK_TO_COLUMN[p.rankBy] || "score";
+  if (COLUMN_BY_KEY[sortCol]) {
+    p.sort = { key: sortCol, dir: "desc" };
+  }
+  applyPrefsToControls();
+  updateSortUI();
+  writePrefs();
+  runScreener();
+}
+
+function parseFloor(raw, label, maxVal, isInt) {
+  if (raw === undefined || raw === null || raw === "") return { ok: true, value: null };
   var n = Number(raw);
   if (Number.isNaN(n) || n < 0 || (maxVal !== null && n > maxVal)) {
     warn(label + " must be a number between 0 and " + (maxVal === null ? "∞" : maxVal) + ".");
     return { ok: false, value: null };
   }
-  return { ok: true, value: n > 0 ? n : null };
+  if (n <= 0) return { ok: true, value: null };
+  return { ok: true, value: isInt ? Math.round(n) : n };
 }
 
 function buildRunBody() {
   var p = S.prefs;
   var win = parseDashboardDteWindow(p.dte);
-  var body = { mode: p.mode, dte_min: win.min, dte_max: Math.max(1, win.max) };
+  var body = {
+    mode: p.mode,
+    dte_min: win.min,
+    dte_max: Math.max(1, win.max),
+    rank_by: p.rankBy || "desk_score",
+  };
   if (p.mode === "selected") body.strategy_kind = String(p.strategy).toUpperCase();
-  var credit = parseFloor(p.minCredit, "Min credit $", null);
-  var ror = parseFloor(p.minRor, "Min RoR %", 1000);
-  var pop = parseFloor(p.minPop, "Min POP %", 100);
-  if (!credit.ok || !ror.ok || !pop.ok) return null;
-  if (credit.value !== null) body.min_net_credit_dollars = credit.value;
-  if (ror.value !== null) body.min_ror_pct = ror.value;
-  if (pop.value !== null) body.min_pop_pct = pop.value;
+
+  var specs = [
+    ["minCredit", "Min credit $", null, false, "min_net_credit_dollars"],
+    ["minRor", "Min RoR %", 1000, false, "min_ror_pct"],
+    ["minPop", "Min POP %", 100, false, "min_pop_pct"],
+    ["maxWidth", "Max width $", null, false, "max_spread_width_dollars"],
+    ["maxRisk", "Max risk $", null, false, "max_risk_dollars"],
+    ["deltaMin", "Short |Δ| min", 1, false, "short_delta_min"],
+    ["deltaMax", "Short |Δ| max", 1, false, "short_delta_max"],
+    ["minCrWidth", "Min Cr/Width %", 100, false, "min_credit_to_width_pct"],
+    ["minAnnRor", "Min Ann. RoR %", 10000, false, "min_annualized_ror_pct"],
+    ["maxSlippage", "Max slip %", 100, false, "max_slippage_pct"],
+    ["minOi", "Min leg OI", 100000000, true, "min_leg_open_interest"],
+    ["minVol", "Min leg Vol", 100000000, true, "min_leg_volume"],
+  ];
+  for (var i = 0; i < specs.length; i++) {
+    var sp = specs[i];
+    var parsed = parseFloor(p[sp[0]], sp[1], sp[2], sp[3]);
+    if (!parsed.ok) return null;
+    if (parsed.value !== null) body[sp[4]] = parsed.value;
+  }
+  if (
+    body.short_delta_min !== undefined &&
+    body.short_delta_max !== undefined &&
+    body.short_delta_min > body.short_delta_max
+  ) {
+    warn("Short |Δ| min must be less than or equal to Short |Δ| max.");
+    return null;
+  }
+  if (p.posNatural) body.require_positive_natural = true;
+  if (p.outside1Sigma) body.require_outside_1sigma = true;
   return body;
 }
 
@@ -1471,6 +1511,9 @@ async function openInStrategyLab(rowId) {
   state.strategyLegs = eff.legs.map(function (l) {
     return { side: l.side, right: l.right, expiry: l.expiry, strike: l.strike, qty: l.qty };
   });
+  state.strategyStockShares = Number(
+    eff.stock_shares || (base.strategy_kind === "COVERED_CALL" ? 100 : 0)
+  );
   setActiveStrategyPresetUI(base.strategy_kind);
   renderStrategyLegsTable();
   syncCorridorWithStrategy();
@@ -1526,20 +1569,79 @@ function bindEvents() {
     ev.preventDefault();
     runScreener();
   });
-  [el.mode, el.strategy, el.dte, el.minCredit, el.minRor, el.minPop].forEach(function (ctl) {
+  if (el.filtersToggle) {
+    el.filtersToggle.addEventListener("click", function () {
+      S.prefs.filtersOpen = !S.prefs.filtersOpen;
+      applyTrayState();
+      writePrefs();
+    });
+  }
+  var presetBtns = document.querySelectorAll(".screener-preset-btn[data-screener-preset]");
+  for (var pi = 0; pi < presetBtns.length; pi++) {
+    presetBtns[pi].addEventListener("click", function (ev) {
+      var btn = ev.currentTarget;
+      if (btn && btn.dataset && btn.dataset.screenerPreset) {
+        applyPreset(btn.dataset.screenerPreset);
+      }
+    });
+  }
+  var biasBtns = document.querySelectorAll(".screener-bias-btn[data-screener-bias]");
+  for (var bi = 0; bi < biasBtns.length; bi++) {
+    biasBtns[bi].addEventListener("click", function (ev) {
+      var btn = ev.currentTarget;
+      var bias = btn && btn.dataset ? btn.dataset.screenerBias : "all";
+      if (!bias || !VALID_BIAS[bias]) return;
+      S.prefs.bias = bias;
+      syncQuickbarUI();
+      onViewChanged();
+    });
+  }
+  if (el.rankBy) {
+    el.rankBy.addEventListener("change", function () {
+      S.prefs.preset = "";
+      readControlsIntoPrefs();
+      var colKey = RANK_TO_COLUMN[S.prefs.rankBy];
+      if (colKey && COLUMN_BY_KEY[colKey]) {
+        S.prefs.sort = { key: colKey, dir: "desc" };
+        updateSortUI();
+        writePrefs();
+      }
+      markDirty(true);
+    });
+  }
+  [el.mode, el.strategy, el.dte, el.posNatural, el.outside1Sigma].forEach(function (ctl) {
+    if (!ctl) return;
     ctl.addEventListener("change", function () {
+      S.prefs.preset = "";
       readControlsIntoPrefs();
       markDirty(true);
     });
   });
-  el.minCredit.addEventListener("input", function () {
-    markDirty(true);
-  });
-  el.minRor.addEventListener("input", function () {
-    markDirty(true);
-  });
-  el.minPop.addEventListener("input", function () {
-    markDirty(true);
+  [
+    el.minCredit,
+    el.minRor,
+    el.minPop,
+    el.maxWidth,
+    el.maxRisk,
+    el.deltaMin,
+    el.deltaMax,
+    el.minCrWidth,
+    el.minAnnRor,
+    el.maxSlippage,
+    el.minOi,
+    el.minVol,
+  ].forEach(function (inp) {
+    if (!inp) return;
+    inp.addEventListener("change", function () {
+      S.prefs.preset = "";
+      readControlsIntoPrefs();
+      markDirty(true);
+    });
+    inp.addEventListener("input", function () {
+      S.prefs.preset = "";
+      updateFilterBadge();
+      markDirty(true);
+    });
   });
   el.showStatus.addEventListener("change", function () {
     S.prefs.showStatus = el.showStatus.checked;
@@ -1562,6 +1664,8 @@ function bindEvents() {
   });
   el.resetFilters.addEventListener("click", function () {
     S.prefs.filters = {};
+    S.prefs.bias = "all";
+    syncQuickbarUI();
     renderHead();
     onViewChanged();
   });
@@ -1697,9 +1801,24 @@ export function initScreener() {
     mode: document.getElementById("screener-mode"),
     strategy: document.getElementById("screener-strategy"),
     dte: document.getElementById("screener-dte"),
+    rankBy: document.getElementById("screener-rank-by"),
+    filtersToggle: document.getElementById("screener-filters-toggle"),
+    filtersBadge: document.getElementById("screener-filters-badge"),
+    advancedFilters: document.getElementById("screener-advanced-filters"),
     minCredit: document.getElementById("screener-min-credit"),
     minRor: document.getElementById("screener-min-ror"),
     minPop: document.getElementById("screener-min-pop"),
+    maxWidth: document.getElementById("screener-max-width"),
+    maxRisk: document.getElementById("screener-max-risk"),
+    deltaMin: document.getElementById("screener-delta-min"),
+    deltaMax: document.getElementById("screener-delta-max"),
+    minCrWidth: document.getElementById("screener-min-cr-width"),
+    minAnnRor: document.getElementById("screener-min-ann-ror"),
+    maxSlippage: document.getElementById("screener-max-slippage"),
+    minOi: document.getElementById("screener-min-oi"),
+    minVol: document.getElementById("screener-min-vol"),
+    posNatural: document.getElementById("screener-pos-natural"),
+    outside1Sigma: document.getElementById("screener-outside-1sigma"),
     recalcBtn: document.getElementById("screener-recalc-btn"),
     live: document.getElementById("screener-live"),
     showStatus: document.getElementById("screener-show-status"),

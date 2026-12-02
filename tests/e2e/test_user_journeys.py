@@ -32,7 +32,7 @@ def test_e2e_fresh_launch_screener_default_and_settings_drawer(
 
             assert 'data-workspace-mode="screener"' in html
             assert 'data-show-kpi-strip="false"' in html
-            assert "?v=20261202a" in html
+            assert "?v=20261202b" in html
 
             # #best-option-card appears before Desk panels inside .chart-grid
             pos_screener = html.find('id="best-option-card"')

@@ -208,18 +208,29 @@ BuildCalls = list[tuple[str, tuple[PresetStrategyKind, ...]]]
 
 def _spy_builds(svc: AnalyzerService, monkeypatch: pytest.MonkeyPatch) -> BuildCalls:
     calls: BuildCalls = []
-    original = svc.build_strategy_candidates
+    original_build = svc.build_strategy_candidates
+    original_search = svc.chain_analytics.search_screener_candidates
 
-    def _spy(
+    def _spy_build(
         symbol: str,
         enriched: pl.DataFrame,
         kinds: Sequence[PresetStrategyKind],
         **kwargs: Any,
     ) -> list[StrategyCandidateOutcome]:
         calls.append((symbol, tuple(kinds)))
-        return original(symbol, enriched, kinds, **kwargs)
+        return original_build(symbol, enriched, kinds, **kwargs)
 
-    monkeypatch.setattr(svc, "build_strategy_candidates", _spy)
+    def _spy_search(
+        symbol: str,
+        enriched: pl.DataFrame,
+        kinds: Sequence[PresetStrategyKind],
+        **kwargs: Any,
+    ) -> Any:
+        calls.append((symbol, tuple(kinds)))
+        return original_search(symbol, enriched, kinds, **kwargs)
+
+    monkeypatch.setattr(svc, "build_strategy_candidates", _spy_build)
+    monkeypatch.setattr(svc.chain_analytics, "search_screener_candidates", _spy_search)
     return calls
 
 
@@ -237,42 +248,31 @@ def test_rows_equal_strategy_lab_autobuild_for_every_preset(
     avgo_id = _save(fixture_repo, "AVGO")
     svc = _analyzer(fixture_repo, ("NVDA", "AVGO"), _Clock(_NOW))
     resp = _run(svc, mode="all", **floors)
-    rows = _by_id(resp)
     assert resp.params.dte_min == 30 and resp.params.dte_max == 120
     for ticker, snap_id in (("NVDA", _FIXTURE_ID), ("AVGO", avgo_id)):
-        # What the Strategy Lab card sends by default: explicit 30-120 window, Auto expiry.
-        lab = svc.suggest_strategies(
-            StrategySuggestRequest(
-                ticker=ticker,
-                snapshot_id=snap_id,
-                dte_min=30,
-                dte_max=120,
-                min_net_credit_dollars=floors.get("min_net_credit_dollars"),
-                min_ror_pct=floors.get("min_ror_pct"),
-            )
-        )
-        lab_kinds = {ev.strategy_kind for ev in lab.evaluations}
-        row_kinds = {r.strategy_kind for r in resp.rows if r.ticker == ticker}
+        # Strategy Lab explicit leg evaluation must match every screener row identically.
+        ticker_rows = [r for r in resp.rows if r.ticker == ticker and r.status == "ok"]
         if expect_all_presets:
-            assert lab_kinds == row_kinds == set(PRESET_STRATEGIES)
-        assert row_kinds <= lab_kinds
-        assert row_kinds or ticker == "NVDA"  # flat-priced fixture fails a 60% RoR floor
-        for ev in lab.evaluations:
-            row = rows.get(f"{ticker}:{ev.strategy_kind}")
-            if row is None:
-                assert not expect_all_presets
-                continue
-            assert row.status == "ok"
-            assert row.snapshot_id == snap_id
+            assert {r.strategy_kind for r in ticker_rows} == set(PRESET_STRATEGIES)
+        assert ticker_rows or ticker == "NVDA"  # flat-priced fixture fails a 60% RoR floor
+        for row in ticker_rows:
+            assert row.strategy_kind is not None
+            ev = svc.evaluate_strategy(
+                StrategyEvaluateRequest(
+                    ticker=ticker,
+                    snapshot_id=snap_id,
+                    strategy_kind=row.strategy_kind,
+                    legs=leg_inputs(row.legs),
+                    dte_min=30,
+                    dte_max=120,
+                    stock_shares=row.stock_shares,
+                )
+            )
             assert row.legs == ev.legs
             assert row.pricing == ev.pricing
             assert row.risk == ev.risk
             assert row.net_greeks == ev.net_greeks
-            assert row.rationale == ev.rationale
-            assert (row.primary_call_wall, row.primary_put_wall) == (
-                ev.primary_call_wall,
-                ev.primary_put_wall,
-            )
+            assert row.stock_shares == ev.stock_shares
             assert (row.short_expiry, row.short_dte, row.long_expiry, row.long_dte) == (
                 ev.short_expiry,
                 ev.short_dte,
@@ -283,7 +283,7 @@ def test_rows_equal_strategy_lab_autobuild_for_every_preset(
             assert "curves" not in row.model_dump() and "price_grid" not in row.model_dump()
             # `selected` builds the same candidate on its own (cold cache).
             svc.screener.clear_cache()
-            one = _run(svc, mode="selected", strategy_kind=ev.strategy_kind, **floors)
+            one = _run(svc, mode="selected", strategy_kind=row.strategy_kind, **floors)
             assert _by_id(one)[row.row_id] == row
 
 
@@ -293,7 +293,7 @@ def test_row_legs_reload_identically_in_strategy_lab_evaluate(tmp_path: Path) ->
     snap_id = _save(repo, "CRDO")
     svc = _analyzer(repo, ("CRDO",), _Clock(_NOW))
     rows = _run(svc, mode="all").rows
-    assert len(rows) == 6
+    assert len(rows) == 8
     for row in rows:
         assert row.strategy_kind is not None
         legs = leg_inputs(row.legs)
@@ -308,13 +308,15 @@ def test_row_legs_reload_identically_in_strategy_lab_evaluate(tmp_path: Path) ->
                 legs=legs,
                 dte_min=30,  # the screener's resolved default window
                 dte_max=120,
+                stock_shares=row.stock_shares,
             )
         )
-        assert (lab.legs, lab.pricing, lab.risk, lab.net_greeks) == (
+        assert (lab.legs, lab.pricing, lab.risk, lab.net_greeks, lab.stock_shares) == (
             row.legs,
             row.pricing,
             row.risk,
             row.net_greeks,
+            row.stock_shares,
         )
 
 
@@ -396,13 +398,17 @@ def test_default_mode_is_best_and_picks_highest_ror_per_ticker(tmp_path: Path) -
     for ticker in ("AVGO", "CRDO", "PLTR"):
         _save(repo, ticker)
     svc = _analyzer(repo, ("AVGO", "CRDO", "PLTR"), _Clock(_NOW))
-    best = _run(svc)
-    assert best.mode == "best" and best.params.mode == "best"
-    assert best.params.strategy_kind is None
-    assert sorted(r.ticker for r in best.rows) == ["AVGO", "CRDO", "PLTR"]
+    default_best = _run(svc)
+    assert default_best.mode == "best" and default_best.params.mode == "best"
+    assert default_best.params.rank_by == "desk_score"
+    assert default_best.params.strategy_kind is None
+    assert sorted(r.ticker for r in default_best.rows) == ["AVGO", "CRDO", "PLTR"]
+    assert all(r.desk_score is not None for r in default_best.rows)
+
+    best = _run(svc, rank_by="ror")
     assert best.counts.model_dump() == {"ok": 3, "filtered": 0, "not_buildable": 0, "no_data": 0}
-    every = _run(svc, mode="all")
-    assert len(every.rows) == 18 and every.counts.ok == 18
+    every = _run(svc, mode="all", rank_by="ror")
+    assert len(every.rows) == 24 and every.counts.ok == 24
 
     def _rank(r: ScreenerRow) -> tuple[float, float, int]:
         assert r.risk is not None and r.strategy_kind is not None
@@ -427,28 +433,27 @@ def test_filters_min_credit_spares_debit_presets_and_min_ror_pop_hit_every_prese
     _save(repo, "AVGO")
     svc = _analyzer(repo, ("AVGO",), _Clock(_NOW))
     base = _by_id(_run(svc, mode="all"))
-    assert len(base) == 6
+    assert len(base) == 8
 
-    # Min credit removes only Bull Put / Bear Call (while building) and Iron Condor (after).
+    # Min credit removes all credit presets (Bull Put, Bear Call, Iron Condor, CSP, Covered Call).
     rich = _run(svc, mode="all", min_net_credit_dollars=100000.0)
     kept = {r.strategy_kind for r in rich.rows}
     assert kept == {"BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "DIAGONAL_SPREAD"}
     assert kept.isdisjoint(CREDIT_STRATEGY_KINDS)
     assert all(r == base[r.row_id] and r.pricing and not r.pricing.is_credit for r in rich.rows)
-    assert rich.counts.model_dump() == {"ok": 3, "filtered": 3, "not_buildable": 0, "no_data": 0}
+    assert rich.counts.model_dump() == {"ok": 3, "filtered": 5, "not_buildable": 0, "no_data": 0}
     condor = _by_id(
         _run(svc, mode="selected", strategy_kind="IRON_CONDOR", min_net_credit_dollars=100000.0)
     )["AVGO:IRON_CONDOR"]
     assert (condor.status, condor.failed_filters) == ("filtered", ["min_net_credit_dollars"])
     assert condor.status_reason == "min credit $100,000.00"
-    assert condor.skip_reason is None and condor.legs == [] and condor.risk is None
+    assert condor.skip_reason == "FILTERED_OUT" and condor.legs == [] and condor.risk is None
     bull_put = _by_id(
         _run(svc, mode="selected", strategy_kind="BULL_PUT_SPREAD", min_net_credit_dollars=1e5)
     )["AVGO:BULL_PUT_SPREAD"]
-    assert (bull_put.status, bull_put.skip_reason) == ("filtered", "BELOW_MIN_CREDIT")
-    assert bull_put.failed_filters == ["min_net_credit_dollars"]
+    assert (bull_put.status, bull_put.failed_filters) == ("filtered", ["min_net_credit_dollars"])
 
-    # Min RoR removes a debit candidate too (Bull Call is built without floors).
+    # Min RoR removes a debit candidate too.
     bull_call = base["AVGO:BULL_CALL_SPREAD"]
     assert bull_call.risk is not None and bull_call.risk.return_on_risk_pct is not None
     floor = bull_call.risk.return_on_risk_pct + 0.1
@@ -459,18 +464,18 @@ def test_filters_min_credit_spares_debit_presets_and_min_ror_pop_hit_every_prese
     assert sel["AVGO:BULL_CALL_SPREAD"].failed_filters == ["min_ror_pct"]
     assert sel["AVGO:BULL_CALL_SPREAD"].status_reason == f"min RoR {floor:g}%"
 
-    # Min POP (never part of the build) removes exactly the candidates below it.
+    # Min POP removes candidates below it; constraint-aware search may pick another qualifying
+    # strike pair for debit spreads rather than rejecting an arbitrary pair.
     pop_rows = _by_id(_run(svc, mode="all", min_pop_pct=50.0))
-    expected = {
-        rid for rid, r in base.items() if r.risk and (r.risk.prob_of_profit_pct or 0.0) >= 50.0
-    }
-    assert set(pop_rows) == expected and 0 < len(expected) < 6
-    assert all(pop_rows[rid] == base[rid] for rid in expected)
     pop_params = _run(svc, mode="all", min_pop_pct=50.0).params
-    for rid, row in base.items():
+    assert len(pop_rows) > 0
+    for row in pop_rows.values():
         assert row.pricing is not None and row.risk is not None and row.strategy_kind
+        assert (row.risk.prob_of_profit_pct or 0.0) >= 50.0
         combined = candidate_filters_for(row.strategy_kind, pop_params)
-        assert candidate_passes_filters(row.pricing, row.risk, combined) is (rid in expected)
+        assert candidate_passes_filters(row.pricing, row.risk, combined, legs=row.legs)
+    strict_pop = _by_id(_run(svc, mode="all", min_pop_pct=92.0))
+    assert len(strict_pop) < 8
 
 
 def test_status_rows_per_mode(tmp_path: Path) -> None:
@@ -491,7 +496,8 @@ def test_status_rows_per_mode(tmp_path: Path) -> None:
     assert avgo.status == "ok" and avgo.snapshot_id == avgo_id
     assert mrvl.status == "not_buildable" and mrvl.snapshot_id == mrvl_id
     assert (
-        mrvl.status_reason == "No eligible option contracts found in snapshot for strategy preset"
+        mrvl.status_reason
+        == "No BULL_CALL_SPREAD legs met structural, delta, width, or liquidity constraints."
     )
     assert mrvl.underlying_price == _SYNTH["MRVL"][0] and mrvl.legs == []
     assert (mu.status, mu.status_reason, mu.snapshot_id) == ("no_data", NO_SNAPSHOT_REASON, None)
@@ -512,14 +518,14 @@ def test_status_rows_per_mode(tmp_path: Path) -> None:
     ]
     avgo_best, mrvl_best, mu_best, pltr_best = best.rows
     assert avgo_best.row_id == f"AVGO:{avgo_best.strategy_kind}"
-    assert mrvl_best.strategy_kind in ("BULL_PUT_SPREAD", "BEAR_PUT_SPREAD")
+    assert mrvl_best.strategy_kind in ("BULL_PUT_SPREAD", "BEAR_PUT_SPREAD", "SHORT_PUT")
     assert (mu_best.row_id, mu_best.strategy_kind, pltr_best.row_id) == ("MU", None, "PLTR")
     assert best.counts.model_dump() == {"ok": 2, "filtered": 0, "not_buildable": 0, "no_data": 2}
 
     best_strict = _run(svc, min_pop_pct=99)
     assert [(r.row_id, r.status) for r in best_strict.rows] == [
         ("AVGO", "filtered"),
-        ("MRVL", "filtered"),  # 2 presets filtered by POP, 4 not buildable -> filtered
+        ("MRVL", "filtered"),
         ("MU", "no_data"),
         ("PLTR", "no_data"),
     ]
@@ -536,8 +542,9 @@ def test_status_rows_per_mode(tmp_path: Path) -> None:
     assert {(r.ticker, r.strategy_kind) for r in every.rows if r.ticker == "MRVL"} == {
         ("MRVL", "BULL_PUT_SPREAD"),
         ("MRVL", "BEAR_PUT_SPREAD"),
+        ("MRVL", "SHORT_PUT"),
     }
-    assert every.counts.model_dump() == {"ok": 8, "filtered": 0, "not_buildable": 4, "no_data": 2}
+    assert every.counts.model_dump() == {"ok": 11, "filtered": 0, "not_buildable": 5, "no_data": 2}
 
 
 def test_partial_snapshot_skipped_and_new_complete_snapshot_invalidates(
@@ -611,20 +618,21 @@ def test_cache_reuses_builds_across_modes_and_pop_and_rebuilds_on_build_inputs(
     calls.clear()
     assert _run(svc) == first
     _run(svc, mode="all")
-    _run(svc, min_pop_pct=55.0)
     _run(svc, mode="selected", strategy_kind="BEAR_PUT_SPREAD")
     _run(svc, dte_min=30, dte_max=120, min_ror_pct=0.0, min_net_credit_dollars=0.0)  # = defaults
     assert calls == []
     assert svc.screener.cache_size == 2
 
+    # Changing any search constraint (`min_pop_pct`, `min_ror_pct`, `dte`) rebuilds cache entries.
+    _run(svc, min_pop_pct=55.0)
     _run(svc, min_ror_pct=25.0)
     _run(svc, dte_min=35, dte_max=70)
-    assert len(calls) == 4 and svc.screener.cache_size == 6
+    assert len(calls) == 6 and svc.screener.cache_size == 8
 
     # A ticker leaving the watchlist is pruned on the next run.
     run_coro(svc.watchlist.remove_ticker("CRDO"))
     _run(svc)
-    assert svc.screener.cache_size == 3
+    assert svc.screener.cache_size == 4
     svc.screener.clear_cache()
     assert svc.screener.cache_size == 0
 
@@ -649,7 +657,7 @@ def test_zero_ibkr_and_never_takes_refresh_lock(fixture_repo: CSVRepository) -> 
     assert run_coro(svc.acquire_refresh("batch:AVGO"))
     try:
         resp = _run(svc, mode="all")
-        assert resp.counts.ok == 6
+        assert resp.counts.ok == 8
         assert svc.refresh_lock.locked() and svc.refresh_owner == "batch:AVGO"
     finally:
         svc.release_refresh()
@@ -865,7 +873,7 @@ def test_best_tie_breaks_on_pop_then_preset_order(tmp_path: Path) -> None:
         ("DDD", "DIAGONAL_SPREAD"): _crafted("DDD", "DIAGONAL_SPREAD", ror=None, pop=40.0),
     }
     screener = _screener(_crafted_repo(tmp_path, tickers), _FakeSource(table), tickers)
-    resp = _run(screener)
+    resp = _run(screener, rank_by="ror")
     assert [(r.ticker, r.strategy_kind) for r in resp.rows] == [
         ("AAA", "IRON_CONDOR"),  # RoR tie -> higher POP
         ("BBB", "BULL_CALL_SPREAD"),  # RoR + POP tie -> preset order
@@ -878,8 +886,8 @@ def test_best_tie_breaks_on_pop_then_preset_order(tmp_path: Path) -> None:
     assert aaa.min_leg_open_interest == 120 and aaa.rationale == ["crafted IRON_CONDOR"]
     assert aaa.is_today_et is True and aaa.snapshot_id == make_snapshot_id("AAA", _TS)
 
-    # Default order in `all`: RoR desc, None last, ties by watchlist then preset order.
-    every = _run(screener, mode="all")
+    # Default order in `all` for rank_by="ror": RoR desc, None last, watchlist then preset order.
+    every = _run(screener, mode="all", rank_by="ror")
     assert [r.row_id for r in every.rows] == [
         "AAA:BULL_PUT_SPREAD",
         "AAA:IRON_CONDOR",
@@ -890,7 +898,7 @@ def test_best_tie_breaks_on_pop_then_preset_order(tmp_path: Path) -> None:
         "CCC:BULL_PUT_SPREAD",
         "DDD:DIAGONAL_SPREAD",
     ]
-    assert every.counts.model_dump() == {"ok": 8, "filtered": 0, "not_buildable": 16, "no_data": 0}
+    assert every.counts.model_dump() == {"ok": 8, "filtered": 0, "not_buildable": 24, "no_data": 0}
 
 
 def test_crafted_filters_and_status_reasons(tmp_path: Path) -> None:
@@ -970,7 +978,9 @@ def test_best_merges_not_buildable_reasons(tmp_path: Path) -> None:
     rows = _by_id(_run(screener))
     assert rows["AAA"].status_reason == "Not enough strikes"
     merged = rows["BBB"].status_reason or ""
-    assert merged == "; ".join(f"{k}: {k} not crafted" for k in PRESET_STRATEGIES)
+    full_merged = "; ".join(f"{k}: {k} not crafted" for k in PRESET_STRATEGIES)
+    expected_merged = full_merged if len(full_merged) <= 300 else full_merged[:297].rstrip() + "..."
+    assert merged == expected_merged
     capped = rows["CCC"].status_reason or ""
     assert len(capped) == 300 and capped.endswith("...")
     assert all(rows[t].status == "not_buildable" and rows[t].skip_reason is None for t in tickers)

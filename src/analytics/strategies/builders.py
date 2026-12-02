@@ -706,6 +706,117 @@ def _select_diagonal_spread(
     return legs, rationale
 
 
+def _select_single_short_option(
+    exp_rows: list[PreparedRow],
+    spot: float,
+    wall: float | None,
+    *,
+    right: OptionRight,
+    strategy_kind: PresetStrategyKind,
+    min_net_credit_dollars: float | None = None,
+    min_ror_pct: float | None = None,
+    entry_price_basis: EntryPriceBasis = "MID",
+) -> tuple[list[StrategyLegInput] | None, list[str], str | None]:
+    """Select an OTM Short Put (Cash-Secured) or Covered Call short leg near the Wall."""
+    is_put = right == "P"
+    label = "Put" if is_put else "Call"
+    eff_min_credit = (
+        min_net_credit_dollars
+        if (min_net_credit_dollars is not None and min_net_credit_dollars > 0.0)
+        else None
+    )
+    eff_min_ror = min_ror_pct if (min_ror_pct is not None and min_ror_pct > 0.0) else None
+
+    def _has_sell_px(r: PreparedRow) -> bool:
+        px = resolve_entry_leg_price(r, "SELL", entry_price_basis)
+        return px is not None and px > 0.01
+
+    def _is_otm(r: PreparedRow) -> bool:
+        return r.strike <= spot * 1.005 if is_put else r.strike >= spot * 0.995
+
+    otm = [r for r in exp_rows if _is_otm(r) and _has_sell_px(r)]
+    if not otm:
+        return (
+            None,
+            [f"No OTM/near-ATM short {label.lower()} candidates with usable entry prices."],
+            f"NO_OTM_{label.upper()}_CANDIDATES",
+        )
+    if is_put:
+        anchor_ref = wall if (wall is not None and wall <= spot * 1.02) else spot * 0.95
+    else:
+        anchor_ref = wall if (wall is not None and wall >= spot * 0.98) else spot * 1.05
+
+    def _score(r: PreparedRow) -> float:
+        eff_delta = r.delta if r.delta is not None else 0.28
+        delta_err = abs(abs(eff_delta) - 0.28) * 30.0
+        wall_bonus = 22.0 if (wall is not None and abs(r.strike - wall) < 1e-4) else 0.0
+        dist_pen = (abs(r.strike - anchor_ref) / max(spot, 1.0)) * 80.0
+        return liquidity_score(r) + wall_bonus - delta_err - dist_pen
+
+    ranked = sorted(otm, key=_score, reverse=True)
+    any_credit = False
+    any_ror = False
+    for row in ranked:
+        px = resolve_entry_leg_price(row, "SELL", entry_price_basis)
+        if px is None or px <= 0.0:
+            continue
+        credit = round(px * 100.0, 2)
+        if is_put:
+            max_loss = max(0.0, round(row.strike * 100.0 - credit, 2))
+            max_profit = credit
+        else:
+            max_loss = max(0.0, round(spot * 100.0 - credit, 2))
+            max_profit = max(0.0, round((row.strike - spot) * 100.0 + credit, 2))
+        ror = (max_profit / max_loss) * 100.0 if max_loss > 1e-6 else 0.0
+        ok_c = eff_min_credit is None or credit >= eff_min_credit - 1e-9
+        ok_r = eff_min_ror is None or ror >= eff_min_ror - 1e-9
+        any_credit = any_credit or ok_c
+        any_ror = any_ror or ok_r
+        if ok_c and ok_r:
+            wall_note = (
+                f"{label} Wall ${wall:g}"
+                if wall is not None
+                else ("OTM support" if is_put else "OTM resistance")
+            )
+            if strategy_kind == "COVERED_CALL":
+                notes = [
+                    f"Buy-write: +100 shs @ ${spot:.2f} paired with Short Call ${row.strike:g} "
+                    f"at {wall_note} (Mid=${row.mid:.2f}, RoR={ror:.1f}%)."
+                ]
+                reason = f"Short Call at {wall_note} (Covered Call)"
+            else:
+                notes = [
+                    f"Cash-Secured Short Put ${row.strike:g} anchored to {wall_note} "
+                    f"(Credit=${credit:.2f}, RoR={ror:.1f}%)."
+                ]
+                reason = f"Short Put near {wall_note}"
+            leg = StrategyLegInput(
+                side="SELL",
+                right=right,
+                expiry=row.expiry,
+                strike=row.strike,
+                qty=1,
+                selection_reason=reason,
+            )
+            return [leg], notes, None
+
+    if eff_min_credit is not None and eff_min_ror is not None:
+        skip = (
+            "BELOW_MIN_ROR"
+            if any_credit and not any_ror
+            else ("BELOW_MIN_CREDIT" if any_ror and not any_credit else "BELOW_MIN_CREDIT_AND_ROR")
+        )
+    elif eff_min_credit is not None:
+        skip = "BELOW_MIN_CREDIT"
+    else:
+        skip = "BELOW_MIN_ROR"
+    return (
+        None,
+        [f"No {strategy_kind} strike cleared credit/RoR floors."],
+        skip,
+    )
+
+
 def try_suggest_strategy_legs_from_walls(
     df: pl.DataFrame,
     strategy_kind: PresetStrategyKind,
@@ -744,6 +855,25 @@ def try_suggest_strategy_legs_from_walls(
             spot,
             put_wall if is_put_credit else call_wall,
             spec=_BULL_PUT if is_put_credit else _BEAR_CALL,
+            min_net_credit_dollars=min_net_credit_dollars,
+            min_ror_pct=min_ror_pct,
+            entry_price_basis=entry_price_basis,
+        )
+        return StrategySuggestionOutcome(
+            legs=legs_opt,
+            notes=notes,
+            call_wall=call_wall,
+            put_wall=put_wall,
+            skip_reason=skip_reason,
+        )
+    if strategy_kind in ("SHORT_PUT", "COVERED_CALL"):
+        is_put_single = strategy_kind == "SHORT_PUT"
+        legs_opt, notes, skip_reason = _select_single_short_option(
+            exp_puts if is_put_single else exp_calls,
+            spot,
+            put_wall if is_put_single else call_wall,
+            right="P" if is_put_single else "C",
+            strategy_kind=strategy_kind,
             min_net_credit_dollars=min_net_credit_dollars,
             min_ror_pct=min_ror_pct,
             entry_price_basis=entry_price_basis,
