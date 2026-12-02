@@ -589,3 +589,176 @@ def test_row4_market_ribbon_formatting_and_guided_flow_actions() -> None:
         """
     )
     assert result["ok"] is True
+
+
+def test_network_404_capabilities_reset_chain_seq_and_grid_layout_reset() -> None:
+    result = _run_node(
+        """
+        window.fetch = (url, init) => nextFetchImpl(url, init);
+        const alertBanner = makeEl("div", "alert-banner");
+        alertBanner.hidden = true;
+        makeEl("select", "snapshot-select");
+
+        // Add .chart-canvas children (including a card with 2 canvases) and .panel-title to cards
+        const resizeCalls = [];
+        window.requestAnimationFrame = (cb) => {
+          cb(16);
+          return 1;
+        };
+        window.cancelAnimationFrame = () => {};
+        window.Plotly.Plots.resize = (el) => {
+          resizeCalls.push(el.id);
+        };
+        const wallsCard = chartGrid.querySelector('.panel-card[data-panel-id="walls"]');
+        wallsCard.id = "walls-card";
+        byId["walls-card"] = wallsCard;
+        wallsCard.classList.add("panel-card--span-6");
+        const wallsTitle = new FakeNode("h2");
+        wallsTitle.className = "panel-title";
+        wallsCard.appendChild(wallsTitle);
+        const canvasA = new FakeNode("div", "chart-walls-a");
+        canvasA.className = "chart-canvas";
+        canvasA.data = [{ x: [1], y: [2] }];
+        const canvasB = new FakeNode("div", "chart-walls-b");
+        canvasB.className = "chart-canvas";
+        canvasB.data = [{ x: [1], y: [2] }];
+        wallsCard.appendChild(canvasA);
+        wallsCard.appendChild(canvasB);
+
+        const { state, dom } = await import(modUrl("state.js"));
+        const { GRID_LAYOUT_KEY } = await import(modUrl("settings_store.js"));
+        const net = await import(modUrl("network.js"));
+        const grid = await import(modUrl("grid_layout.js"));
+
+        // 1. Grid layout: init, cycle span to 8/12, resetAllGridLayouts clears savedLayout
+        //    and restores "6/12", resizing ALL .chart-canvas children on the card.
+        grid.initChartResizeHandling();
+        const spanBtn = wallsCard.querySelector(".panel-span-btn");
+        assert.ok(spanBtn);
+        assert.equal(spanBtn.textContent, "6/12");
+
+        spanBtn.dispatchEvent({ type: "click" });
+        assert.equal(spanBtn.textContent, "8/12");
+        assert.ok(JSON.parse(store[GRID_LAYOUT_KEY])["walls-card"]);
+
+        resizeCalls.length = 0;
+        grid.resetAllGridLayouts();
+        assert.equal(store[GRID_LAYOUT_KEY], undefined);
+        assert.equal(spanBtn.textContent, "6/12");
+        assert.ok(resizeCalls.includes("chart-walls-a"));
+        assert.ok(resizeCalls.includes("chart-walls-b"));
+
+        // Re-clicking spanBtn starts cleanly from 6/12 -> 8/12 (closure savedLayout was cleared)
+        spanBtn.dispatchEvent({ type: "click" });
+        const persisted = JSON.parse(store[GRID_LAYOUT_KEY]);
+        assert.equal(persisted["walls-card"].span, 8);
+        assert.equal(Object.keys(persisted).length, 1);
+
+        // 2. network.js HTTP 404 calls resetControlCapabilities without throwing
+        for (const v of ["0.1", "0.2"]) {
+          const o = new FakeNode("option");
+          o.value = v;
+          o.textContent = v;
+          rangeSel.appendChild(o);
+        }
+        rangeSel.options[0].disabled = true;
+        rangeSel.options[0].textContent = "0.1 (N/A)";
+        nextFetchImpl = async (url) => {
+          const u = String(url);
+          if (u.startsWith("/api/snapshots/")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ snapshots: [] }),
+            };
+          }
+          if (u.startsWith("/api/chain/")) {
+            return {
+              ok: false,
+              status: 404,
+              text: async () => JSON.stringify({ detail: "Not found" }),
+            };
+          }
+          if (u.startsWith("/api/status")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ connected: false }),
+            };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ entries: [] }) };
+        };
+        await net.loadChain("AAPL", "");
+        assert.equal(state.chainData, null);
+        assert.equal(rangeSel.options[0].disabled, false);
+        assert.ok(alertBanner.innerHTML.includes("No cached snapshot exists for AAPL"));
+
+        // 3. Stale chainLoadSeq drops slow first response
+        let resolveSlowChain;
+        nextFetchImpl = async (url) => {
+          const u = String(url);
+          if (u.startsWith("/api/snapshots/")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ snapshots: [] }),
+            };
+          }
+          if (u.startsWith("/api/chain/NVDA")) {
+            return await new Promise((res) => {
+              resolveSlowChain = () =>
+                res({
+                  ok: true,
+                  status: 200,
+                  text: async () => JSON.stringify({
+                    meta: {
+                      underlying: "NVDA",
+                      snapshot_id: "slow-nvda",
+                      underlying_price: 150,
+                      notices: [],
+                    },
+                    contracts: [],
+                    walls: {},
+                  }),
+                });
+            });
+          }
+          if (u.startsWith("/api/chain/MSFT")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({
+                meta: {
+                  underlying: "MSFT",
+                  snapshot_id: "fast-msft",
+                  underlying_price: 400,
+                  notices: [],
+                },
+                contracts: [],
+                walls: {},
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ entries: [], trades: [] }),
+          };
+        };
+
+        const pSlow = net.loadChain("NVDA", "");
+        await new Promise((r) => setTimeout(r, 10));
+        const pFast = net.loadChain("MSFT", "");
+        await pFast;
+        assert.equal(state.ticker, "MSFT");
+        assert.equal(state.chainData.meta.snapshot_id, "fast-msft");
+        resolveSlowChain();
+        await pSlow;
+        // Slow NVDA response must NOT overwrite active MSFT chainData
+        assert.equal(state.ticker, "MSFT");
+        assert.equal(state.chainData.meta.snapshot_id, "fast-msft");
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True

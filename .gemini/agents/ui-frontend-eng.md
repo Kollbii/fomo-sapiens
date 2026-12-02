@@ -75,8 +75,10 @@ Frontend code is split by panel: `src/web/static/js/dashboard/*.js` (ES modules,
 - `tests/unit/test_backtest_ui_js.py`
 - `tests/unit/test_workspace_ui_js.py`
 - `tests/unit/test_ledger_ui_js.py`
+- `tests/unit/test_screener_ui_js.py`
 - `tests/unit/test_settings_drawer_js.py`
 - `tests/unit/test_ui_integrity.py`
+- `tests/unit/test_web_errors_and_messages.py`
 
 **Reads (context diet — nothing else on startup):**
 - docs/UI_UX_GUIDELINES.md (the UI contract — tokens, layout rows, behavioral rules; always)

@@ -65,6 +65,7 @@ export {
 };
 
 var chainLoaderFn = null;
+var backtestEntriesSeq = 0;
 
 export function setBacktestChainLoader(fn) {
   chainLoaderFn = typeof fn === "function" ? fn : null;
@@ -150,16 +151,30 @@ export function applyBacktestDefaultsFromSettings(defaultsOverride) {
 export async function backtestOnSnapshotsLoaded(ticker) {
   var sym = String(ticker || state.ticker || "").trim().toUpperCase();
   if (!sym) return;
+  var seq = ++backtestEntriesSeq;
   updateBacktestTickerBadge(sym, state.backtestEntries ? state.backtestEntries.length : 0);
   if (state.backtestRobustnessResult && state.backtestRobustnessResult.ticker !== sym) {
     markRobustnessStaleForTicker(sym);
   }
-  var res = await apiJson("/api/backtest/entries/" + encodeURIComponent(sym));
-  if (res.ok && res.body) {
-    state.backtestEntries = Array.isArray(res.body.entries) ? res.body.entries : [];
-    state.backtestEntriesTicker = sym;
-    renderEntrySelectOptions(state.backtestEntries);
-    updateBacktestTickerBadge(sym, state.backtestEntries.length);
+  try {
+    var res = await apiJson("/api/backtest/entries/" + encodeURIComponent(sym));
+    if (seq !== backtestEntriesSeq) return;
+    if (res.ok && res.body) {
+      state.backtestEntries = Array.isArray(res.body.entries) ? res.body.entries : [];
+      state.backtestEntriesTicker = sym;
+      renderEntrySelectOptions(state.backtestEntries);
+      updateBacktestTickerBadge(sym, state.backtestEntries.length);
+    }
+  } catch (err) {
+    if (seq !== backtestEntriesSeq) return;
+    setBacktestNotice(
+      "error",
+      "Unable to load backtest entries: " + (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
   }
   renderPaperTradesList();
   syncCapitalAdequacyHint();
@@ -264,6 +279,15 @@ export async function runBacktestStudy() {
     state.backtestExpandedTradeIds = {};
     renderBacktestResult(res.body);
     syncBacktestControlVisibility();
+  } catch (err) {
+    setBacktestNotice(
+      "error",
+      "Backtest execution failed: " + (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
   } finally {
     state.backtestBusy = false;
     if (dom.backtestRunBtn) dom.backtestRunBtn.disabled = false;

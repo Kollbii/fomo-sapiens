@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,7 @@ from src.analytics.bsm_fallback import (
     bsm_price,
     enrich_missing_greeks,
     greeks_for_quotes,
+    solve_implied_volatility,
 )
 from src.analytics.term_greeks import MultiDTEStructureAnalyzer, build_multi_dte_profiles
 from src.analytics.walls import WallsAnalyzer, compute_walls
@@ -595,3 +597,82 @@ def test_compute_walls_single_pass_edge_cases() -> None:
     )
     assert zero_spot.aggregate_primary_call_wall is not None
     assert zero_spot.aggregate_primary_call_wall.distance_from_spot_pct == 0.0
+
+
+def test_bsm_invalid_domain_inputs_emit_zero_runtime_warnings() -> None:
+    # Row 0 is valid; rows 1..6 cover zero, negative, NaN, and Inf across spot/strike/t_years.
+    spot = np.array([100.0, 0.0, -5.0, np.nan, np.inf, 100.0, 100.0], dtype=np.float64)
+    strike = np.array([100.0, 100.0, 100.0, 100.0, np.inf, 0.0, -10.0], dtype=np.float64)
+    t_years = np.array([30.0 / 365.0, 0.1, 0.1, 0.1, 0.1, 0.0, -0.5], dtype=np.float64)
+    dte = np.array([30.0, 30.0, 30.0, 30.0, 30.0, 0.0, -10.0], dtype=np.float64)
+    is_call = np.array([True, True, False, True, False, True, False], dtype=np.bool_)
+    valid_price = float(
+        bsm_price(
+            np.array([100.0], dtype=np.float64),
+            np.array([100.0], dtype=np.float64),
+            np.array([30.0 / 365.0], dtype=np.float64),
+            0.0425,
+            np.array([0.30], dtype=np.float64),
+            np.array([True], dtype=np.bool_),
+        )[0]
+    )
+    mark_price = np.array([valid_price, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    fallback_iv = np.array([np.nan, 0.30, 0.30, 0.30, 0.30, 0.30, 0.30], dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solved_iv, solved_mask = solve_implied_volatility(
+            mark_price=mark_price,
+            spot=spot,
+            strike=strike,
+            t_years=t_years,
+            risk_free_rate=0.0425,
+            is_call=is_call,
+        )
+        quotes = greeks_for_quotes(
+            mark_price=mark_price,
+            spot=spot,
+            strike=strike,
+            dte=dte,
+            is_call=is_call,
+            fallback_iv=fallback_iv,
+        )
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
+
+    assert bool(solved_mask[0]) is True
+    assert solved_iv[0] == pytest.approx(0.30, abs=1e-4)
+    assert not np.any(solved_mask[1:])
+    assert np.all(np.isnan(solved_iv[1:]))
+
+    assert bool(quotes.usable[0]) is True
+    assert not np.any(quotes.usable[1:])
+    assert np.all(np.isnan(quotes.delta[1:]))
+    assert np.all(np.isnan(quotes.gamma[1:]))
+    assert np.all(np.isnan(quotes.theta[1:]))
+    assert np.all(np.isnan(quotes.vega[1:]))
+
+
+def test_enrich_missing_greeks_does_not_preserve_non_finite_ibkr_model() -> None:
+    df = _to_df(
+        [
+            _make_row(
+                conid=11,
+                right="C",
+                spot=100.0,
+                strike=100.0,
+                dte=30,
+                mark_price=3.60,
+                greeks_source="IBKR_MODEL",
+                iv=math.inf,
+                delta=0.5,
+                gamma=0.02,
+                theta=-0.05,
+                vega=0.12,
+            )
+        ]
+    )
+    enriched = enrich_missing_greeks(df)
+    assert enriched["greeks_source"][0] == "BSM_FALLBACK"
+    assert math.isfinite(float(enriched["iv"][0]))

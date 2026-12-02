@@ -1311,3 +1311,154 @@ def test_bounded_drawdown_axis_disable_capital_adequacy_and_stale_invalidation()
         """
     )
     assert result["ok"] is True
+
+
+def test_sensitivity_click_survives_purge_and_async_catch_handlers() -> None:
+    result = _run_node_scenario(
+        """
+        const { state } = await import(modUrl("state.js"));
+        const helpers = await import(modUrl("helpers.js"));
+        const robHelpers = await import(modUrl("backtest_rob_helpers.js"));
+        const robSens = await import(modUrl("backtest_rob_sensitivity.js"));
+        const bt = await import(modUrl("backtest.js"));
+        const rob = await import(modUrl("backtest_robustness.js"));
+        const paper = await import(modUrl("backtest_paper.js"));
+
+        // 1. Simulate Plotly.react / Plotly.purge listener lifecycle on btRobSensChart
+        const sensChart = elementsById["bt-rob-sens-chart"];
+        const cellInfo = elementsById["bt-rob-sens-cell-info"];
+        const applyBtn = elementsById["bt-rob-apply-cell-btn"];
+        let sensListeners = {};
+        sensChart.on = (evName, fn) => {
+          if (!sensListeners[evName]) sensListeners[evName] = [];
+          sensListeners[evName].push(fn);
+        };
+        const origReact = window.Plotly.react;
+        const origPurge = window.Plotly.purge;
+        window.Plotly.react = (el, traces, layout, cfg) => {
+          if (el) el.data = traces;
+          origReact(el, traces, layout, cfg);
+        };
+        window.Plotly.purge = (el) => {
+          if (el === sensChart) {
+            el.data = null;
+            sensListeners = {};
+          }
+          origPurge(el);
+        };
+
+        const sampleSens = {
+          x_param: "profit_target_pct",
+          y_param: "stop_loss_pct",
+          objective: "expectancy_dollars",
+          x_values: [35, 50],
+          y_values: [75, 100],
+          plateau_stability_score: 70,
+          profitable_cells_pct: 75,
+          valid_cells_count: 4,
+          total_cells_count: 4,
+          deflated_sharpe_ratio: 0.85,
+          multiple_testing_warning: false,
+          cells: [
+            {
+              x_index: 0, y_index: 0, x_value: 35, y_value: 75,
+              x_label: "35%", y_label: "75%", objective_value: 20,
+              smoothed_score: 18, trade_count: 6, closed_trades: 6,
+              win_rate_pct: 66.7, expectancy_dollars: 20, total_return_pct: 1.5,
+              max_drawdown_pct: 1.0, is_baseline: true, is_optimal: false,
+            },
+            {
+              x_index: 1, y_index: 1, x_value: 50, y_value: 100,
+              x_label: "50%", y_label: "100%", objective_value: 42,
+              smoothed_score: 36, trade_count: 8, closed_trades: 8,
+              win_rate_pct: 87.5, expectancy_dollars: 42, total_return_pct: 3.2,
+              max_drawdown_pct: 0.8, is_baseline: false, is_optimal: true,
+            },
+          ],
+          baseline_cell: null,
+          optimal_cell: {
+            x_index: 1, y_index: 1, x_value: 50, y_value: 100,
+            x_label: "50%", y_label: "100%", objective_value: 42,
+            smoothed_score: 36, trade_count: 8, closed_trades: 8,
+            win_rate_pct: 87.5, expectancy_dollars: 42, total_return_pct: 3.2,
+            max_drawdown_pct: 0.8, is_baseline: false, is_optimal: true,
+          },
+        };
+
+        const t = helpers.themeVars();
+        robSens.renderSensitivitySection(sampleSens, t);
+        assert.equal(sensChart._robSensitivityClickBound, true);
+
+        // Purge placeholder -> resets _robSensitivityClickBound and wipes Plotly listeners
+        robHelpers.purgeRobPlaceholder(sensChart, "Cleared");
+        assert.equal(sensChart._robSensitivityClickBound, false);
+        assert.equal((sensListeners.plotly_click || []).length, 0);
+
+        // Re-render sensitivity -> re-binds plotly_click and clicking cell (0,0) works!
+        robSens.renderSensitivitySection(sampleSens, t);
+        assert.equal(sensChart._robSensitivityClickBound, true);
+        assert.equal((sensListeners.plotly_click || []).length, 1);
+        sensListeners.plotly_click[0]({ points: [{ x: 0, y: 0 }] });
+        assert.equal(state.backtestRobustnessSelectedCell.x_label, "35%");
+        assert.equal(applyBtn.disabled, false);
+        assert.ok(cellInfo.textContent.includes("35%"));
+
+        // 2. Network error catch handlers update #backtest-status-badge and #backtest-warnings
+        const statusBadge = elementsById["backtest-status-badge"];
+        const warningsEl = elementsById["backtest-warnings"];
+        nextFetchImpl = async () => {
+          throw new Error("socket reset");
+        };
+
+        state.ticker = "NVDA";
+        state.snapshotId = "snap-1";
+        state.backtestMode = "SYSTEMATIC";
+        await bt.runBacktestStudy();
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+        assert.ok(warningsEl.innerHTML.includes("socket reset"));
+
+        statusBadge.className = "badge";
+        statusBadge.textContent = "";
+        warningsEl.innerHTML = "";
+        await rob.runRobustnessAudit(["COHORTS"]);
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+        assert.ok(warningsEl.innerHTML.includes("socket reset"));
+
+        statusBadge.className = "badge";
+        statusBadge.textContent = "";
+        warningsEl.innerHTML = "";
+        await bt.backtestOnSnapshotsLoaded("NVDA");
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+
+        statusBadge.className = "badge";
+        statusBadge.textContent = "";
+        await paper.loadPaperTrades();
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+
+        statusBadge.className = "badge";
+        statusBadge.textContent = "";
+        await paper.syncPaperTradesFromLedger();
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+
+        statusBadge.className = "badge";
+        statusBadge.textContent = "";
+        await paper.stopPaperTrade("PT-1");
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+
+        statusBadge.className = "badge";
+        statusBadge.textContent = "";
+        state.strategyLegs = [];
+        await paper.saveCurrentPaperTrade();
+        assert.equal(statusBadge.className, "badge badge--warn");
+        assert.equal(statusBadge.textContent, "ERROR");
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True

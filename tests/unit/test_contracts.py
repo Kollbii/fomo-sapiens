@@ -814,3 +814,65 @@ def test_spot_envelope_expands_strikes_and_preserves_5_dollar_step_under_12_page
     assert 125.0 in plan.strikes.strikes
     assert plan.total_contracts <= 960
     assert any("historical spot envelope" in n.lower() for n in plan.notices)
+
+
+def test_prefetch_exact_contracts_awaits_cancelled_siblings_on_failure() -> None:
+    import asyncio
+
+    from tests.support.aio import run_virtual_loop
+
+    fake_ib = FakeChainIB()
+    now = datetime(2026, 11, 20, 15, 30, 0, tzinfo=UTC)
+    mkt = date(2026, 11, 20)
+    exps = [(mkt + timedelta(days=d)).strftime("%Y%m%d") for d in (35, 42, 49, 56)]
+    fake_ib.chains_result = [
+        SimpleNamespace(
+            exchange="SMART",
+            tradingClass="NVDA",
+            multiplier="100",
+            expirations=exps,
+            strikes=[140.0, 145.0, 150.0],
+        )
+    ]
+    fake_ib.ticker_factory = lambda c, _t: SimpleNamespace(
+        contract=c, bid=144.9, ask=145.1, last=145.0, close=144.8
+    )
+
+    started: list[str] = []
+    sibling_cancelled = 0
+    sibling_finished = 0
+
+    async def _failing_req_details(contract: Any) -> list[Any]:
+        nonlocal sibling_cancelled, sibling_finished
+        exp = str(contract.lastTradeDateOrContractMonth)
+        started.append(exp)
+        if exp == exps[0]:
+            await asyncio.sleep(0.05)
+            fake_ib.errorEvent.emit(-1, 2110, "Connectivity broken", None)
+            return []
+        try:
+            await asyncio.sleep(10.0)
+            return []
+        except asyncio.CancelledError:
+            sibling_cancelled += 1
+            raise
+        finally:
+            sibling_finished += 1
+
+    fake_ib.reqContractDetailsAsync = _failing_req_details  # type: ignore[method-assign]
+    settings = Settings(
+        options_chain=OptionsChainSettings(
+            prefetch_exact_strikes=True,
+            contract_details_cooldown_sec=0.0,
+        )
+    )
+    client = IBKRBrokerClient(settings, ib_factory=lambda: fake_ib)
+    svc = ContractDiscoveryService(client, settings, clock=lambda: now, sleep=noop_sleep)
+
+    with pytest.raises(GatewayConnectionError, match=r"exact contract prefetch.*2110"):
+        run_virtual_loop(svc.build_plan("NVDA", range_pct=0.20, strike_step=5.0))
+
+    assert len(started) >= 2
+    # Sibling tasks that already started must have finished cancelling BEFORE build_plan raised.
+    assert sibling_cancelled == len(started) - 1
+    assert sibling_finished == len(started) - 1

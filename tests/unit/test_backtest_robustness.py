@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -26,6 +27,14 @@ from src.analytics.backtest import (
     run_sensitivity_grid,
     run_walk_forward_analysis,
 )
+from src.analytics.backtest.cohorts import compute_return_risk_ratios
+from src.analytics.backtest.models import EquityCurvePoint
+from src.analytics.backtest.sensitivity import (
+    _nearest_index,
+    _param_update_dict,
+    apply_sensitivity_params,
+)
+from src.analytics.backtest.walk_forward import _append_stitched_returns
 from src.core.exceptions import BacktestValidationError
 from src.storage.backtest_store import DailyChainBar
 from src.storage.schema import SnapshotMeta
@@ -651,3 +660,62 @@ def test_stateful_cohorts_negative_equity_caps_returns_and_propagates_flag() -> 
     assert out.daily_returns[depleted_indices[0]] == pytest.approx(-0.9999)
     for idx in depleted_indices[1:]:
         assert out.daily_returns[idx] == pytest.approx(0.0)
+
+
+def test_sensitivity_validation_guards() -> None:
+    cfg = BacktestConfig(strategy_kind="BULL_PUT_SPREAD")
+    with pytest.raises(BacktestValidationError, match="Unknown sensitivity axis parameter"):
+        apply_sensitivity_params(cfg, {"not_a_param": 10.0})
+
+    with pytest.raises(BacktestValidationError, match="Unsupported sensitivity axis parameter"):
+        _param_update_dict("not_a_param", 10.0)  # type: ignore[arg-type]
+
+    with pytest.raises(BacktestValidationError, match="Numeric value required"):
+        _nearest_index("profit_target_pct", ["bad"], 50.0)
+    with pytest.raises(BacktestValidationError, match="Numeric value required"):
+        _nearest_index("profit_target_pct", [25.0, 50.0], "bad")
+
+
+def test_cohorts_annualized_metrics_clamps_extreme_gross_factor() -> None:
+    sharpe, sortino, calmar = compute_return_risk_ratios(
+        np.array([5.0], dtype=np.float64),
+        total_return_pct=5000.0,
+        max_drawdown_pct=10.0,
+    )
+    assert sharpe is None
+    assert sortino is None
+    assert calmar is not None
+    assert math.isfinite(calmar)
+
+
+def test_monte_carlo_clips_extreme_cumulative_log_returns() -> None:
+    daily_returns = np.array([5.0] * 10, dtype=np.float64)
+    closed_pnls = np.array([500.0] * 5, dtype=np.float64)
+    mc = run_monte_carlo_analysis(
+        daily_returns,
+        closed_pnls,
+        initial_capital=10_000.0,
+        mc_config=MonteCarloConfig(num_paths=200, horizon_bars=504, block_size=5, seed=42),
+    )
+    assert math.isfinite(mc.terminal_return_p50_pct)
+    assert math.isfinite(mc.terminal_return_p95_pct)
+    assert all(math.isfinite(v) for v in mc.fan_series.p95)
+
+
+def test_walk_forward_stitched_returns_sanitizes_non_finite_values() -> None:
+    bars = _build_bars(4)
+    cache = FastBarCache.from_bars(bars)
+    curve: list[EquityCurvePoint] = []
+    state = [10_000.0, 10_000.0, 0.0, 10_000.0]
+    _append_stitched_returns(
+        curve,
+        cache,
+        np.array([math.nan, math.inf, -math.inf, 0.05], dtype=np.float64),
+        state,
+    )
+    assert len(curve) == 4
+    assert curve[0].equity_dollars == pytest.approx(10_000.0)
+    assert curve[1].equity_dollars == pytest.approx(10_000.0)
+    assert curve[2].equity_dollars == pytest.approx(10_000.0)
+    assert curve[3].equity_dollars == pytest.approx(10_500.0)
+    assert all(math.isfinite(pt.equity_dollars) for pt in curve)

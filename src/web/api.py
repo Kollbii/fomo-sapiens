@@ -85,24 +85,22 @@ def _parse_priority_legs_query(raw: str | None) -> list[CorridorLegRef]:
         sep = "|" if "|" in part else ":"
         fields = [item.strip() for item in part.split(sep)]
         if len(fields) != 3:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid priority_legs token {part!r}; expected EXPIRY|STRIKE|RIGHT",
+            raise InvalidRequestError(
+                f"Invalid priority_legs token {part!r}; expected EXPIRY|STRIKE|RIGHT"
             )
         exp_str, strike_str, right_str = fields
         try:
             strike_val = float(strike_str)
         except ValueError as exc:
-            raise HTTPException(
-                status_code=422, detail=f"Invalid strike in priority_legs: {strike_str!r}"
-            ) from exc
+            raise InvalidRequestError(f"Invalid strike in priority_legs: {strike_str!r}") from exc
         right_upper = right_str.upper()
         if right_upper not in ("C", "P"):
-            raise HTTPException(
-                status_code=422, detail=f"Invalid right in priority_legs: {right_str!r}"
-            )
+            raise InvalidRequestError(f"Invalid right in priority_legs: {right_str!r}")
         right_lit: Literal["C", "P"] = "C" if right_upper == "C" else "P"
-        refs.append(CorridorLegRef(expiry=exp_str, strike=strike_val, right=right_lit))
+        try:
+            refs.append(CorridorLegRef(expiry=exp_str, strike=strike_val, right=right_lit))
+        except ValidationError as exc:
+            raise InvalidRequestError(f"Invalid priority_legs entry {part!r}") from exc
     return refs
 
 
@@ -314,17 +312,18 @@ async def api_corridor_stream(
             safe = describe_error(exc, ibkr=svc.settings.ibkr)
             yield format_sse_error(safe.code, 503, safe.message)
         except GatewayConnectionError as exc:
-            yield format_sse_error(
-                "GATEWAY_OFFLINE",
-                503,
-                f"{exc} — IBKR Gateway connection lost during live corridor stream.",
-            )
+            safe = describe_error(exc, ibkr=svc.settings.ibkr)
+            yield format_sse_error(safe.code, 503, safe.message)
         except CorridorBusyError as exc:
-            yield format_sse_error("REFRESH_BUSY", 409, str(exc))
+            safe = describe_error(exc, ibkr=svc.settings.ibkr)
+            yield format_sse_error(safe.code, 409, safe.message)
         except (OptionChainFetchError, PacingViolationError) as exc:
-            yield format_sse_error("CORRIDOR_STREAM_ERROR", 502, str(exc))
+            yield format_sse_error("CORRIDOR_STREAM_ERROR", 502, describe_error(exc).message)
         except asyncio.CancelledError:
             raise
+        except Exception:
+            logger.exception("live corridor stream failed unexpectedly")
+            yield format_sse_error(GENERIC_ERROR_CODE, 500, GENERIC_ERROR_MESSAGE)
         finally:
             await gen.aclose()
 

@@ -780,6 +780,7 @@ class ContractDiscoveryService:
                     for task in tasks:
                         if not task.done():
                             task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
                     raise
             else:
                 for idx, (exp, exp_chain, cache_key) in enumerate(pending):

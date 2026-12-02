@@ -1288,7 +1288,7 @@ function openLive() {
   var conn = openSseConnection(url, {
     open: function (ev) {
       // The native `open` event carries no data; the server's named `open` event does.
-      if (S.es !== conn.source || !ev || !ev.data) return;
+      if (S.es !== conn || !ev || !ev.data) return;
       try {
         var d = JSON.parse(ev.data);
         S.streamId = String(d.stream_id || "");
@@ -1308,7 +1308,7 @@ function openLive() {
       }
     },
     frame: function (ev) {
-      if (S.es !== conn.source) {
+      if (S.es !== conn) {
         conn.close();
         return;
       }
@@ -1322,7 +1322,7 @@ function openLive() {
       applyFrame(d);
     },
     stopped: function (ev) {
-      if (S.es !== conn.source) {
+      if (S.es !== conn) {
         conn.close();
         return;
       }
@@ -1336,7 +1336,7 @@ function openLive() {
       handleStopped(d && d.stop_reason ? String(d.stop_reason) : "");
     },
     error: function (ev) {
-      var current = S.es === conn.source;
+      var current = S.es === conn;
       conn.close();
       if (!current) return;
       var wasOpen = S.opened;
@@ -1367,7 +1367,7 @@ function openLive() {
       );
     },
   });
-  S.es = conn.source;
+  S.es = conn;
   updateLiveBadge();
 }
 
@@ -1441,7 +1441,6 @@ async function doReallocate() {
     });
   if (same) return;
   var sid = S.streamId;
-  S.lastSentIds = ids;
   var res = null;
   try {
     res = await apiJson("/api/screener/stream/reallocate", {
@@ -1465,6 +1464,7 @@ async function doReallocate() {
     });
     return;
   }
+  S.lastSentIds = ids;
   if (res.body && res.body.notices && res.body.notices.length) {
     S.liveNotices = res.body.notices.slice();
     renderStatusLine();

@@ -5,10 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
 from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 
 from tests.support.aio import run_virtual_loop
 from tests.support.factories import inline_to_thread
@@ -32,7 +38,7 @@ def test_e2e_fresh_launch_screener_default_and_settings_drawer(
 
             assert 'data-workspace-mode="screener"' in html
             assert 'data-show-kpi-strip="false"' in html
-            assert "?v=20261202c" in html
+            assert "?v=20261202d" in html
 
             # #best-option-card appears before Desk panels inside .chart-grid
             pos_screener = html.find('id="best-option-card"')
@@ -192,7 +198,61 @@ def test_e2e_screener_to_desk_watchlist_portfolio_and_backtest_journeys(
     run_virtual_loop(_exercise())
 
 
-def test_e2e_optional_playwright_browser_render() -> None:
+def test_e2e_optional_playwright_browser_render(e2e_app: Any) -> None:
     """Optional live Chromium rendering verification when playwright is installed."""
     playwright_sync = pytest.importorskip("playwright.sync_api")
-    assert playwright_sync is not None
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    config = uvicorn.Config(e2e_app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 5.0
+    ready = False
+    try:
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base_url}/api/status", timeout=0.5) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.05)
+        assert ready, f"E2E uvicorn server did not become ready on {base_url}"
+
+        page_errors: list[str] = []
+        console_errors: list[str] = []
+        with playwright_sync.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.on(
+                    "console",
+                    lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+                )
+
+                page.goto(f"{base_url}/", wait_until="networkidle")
+                page.locator("#best-option-card").wait_for(state="visible")
+
+                for tab in ("desk", "portfolio", "backtest"):
+                    page.locator(f'#workspace-tabs [data-workspace-tab="{tab}"]').click()
+                    assert page.locator("html").get_attribute("data-workspace-mode") == tab
+
+                page.locator("#settings-gear-btn").click()
+                page.locator("#settings-drawer").wait_for(state="visible")
+                page.locator("#settings-close-btn").click()
+                page.locator("#settings-drawer").wait_for(state="hidden")
+            finally:
+                browser.close()
+
+        assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        assert console_errors == [], f"Console errors: {console_errors}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)

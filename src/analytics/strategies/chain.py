@@ -57,7 +57,7 @@ def prepare_rows(df: pl.DataFrame) -> tuple[str, float, list[PreparedRow]]:
     first = df.row(0, named=True)
     underlying = str(first["underlying"])
     spot = float(first["underlying_price"])
-    if spot <= 0.0:
+    if not math.isfinite(spot) or spot <= 0.0:
         raise ValueError(f"Invalid underlying_price {spot} for {underlying}")
 
     rows: list[PreparedRow] = []

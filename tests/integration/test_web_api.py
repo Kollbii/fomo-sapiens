@@ -454,7 +454,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert 'id="th-filter-source"' in html
 
             # Stylesheets: every <link> from base.html, in cascade order (tokens first).
-            sheets = re.findall(r'href="(/static/css/[a-z_]+\.css)\?v=20261202c"', html)
+            sheets = re.findall(r'href="(/static/css/[a-z_]+\.css)\?v=20261202d"', html)
             assert sheets[0] == "/static/css/tokens.css"
             assert sheets[-1] == "/static/css/responsive.css"
             css_texts: list[str] = []
@@ -536,7 +536,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert "var minStep = 5;" not in r_js.text
             assert "delBtn.disabled = state.strategyLegs.length <= 1" not in r_js.text
             assert "if (state.strategyLegs.length <= 1) return" not in r_js.text
-            assert '<script type="module" src="/static/js/dashboard/main.js?v=20261202c">' in html
+            assert '<script type="module" src="/static/js/dashboard/main.js?v=20261202d">' in html
             assert 'source === "CACHED_PREVIEW"' not in r_js.text
             assert 'source !== "CACHED_PREVIEW"' not in r_js.text
             assert "GATEWAY TIMEOUT \\u2022 SOCKET RESET" in r_js.text
@@ -904,6 +904,26 @@ def test_strategy_suggest_and_evaluate_endpoints(tmp_path: Path) -> None:
                 json={"ticker": "PLTR", "strategy_kind": "BULL_PUT_SPREAD"},
             )
             assert r_404.status_code == 404
+
+            r_shares = await client.post(
+                "/api/strategy/suggest",
+                json={
+                    "ticker": "AAPL",
+                    "strategy_kind": "BULL_PUT_SPREAD",
+                    "stock_shares": 200,
+                },
+            )
+            assert r_shares.status_code == 200
+            ev_shares = r_shares.json()["evaluations"][0]
+            assert ev_shares["stock_shares"] == 200
+            assert ev_shares["net_greeks"]["delta_shares"] > 100.0
+
+            r_cc_default = await client.post(
+                "/api/strategy/suggest",
+                json={"ticker": "AAPL", "strategy_kind": "COVERED_CALL"},
+            )
+            assert r_cc_default.status_code == 200
+            assert r_cc_default.json()["evaluations"][0]["stock_shares"] == 100
 
     run_virtual_loop(_exercise())
 

@@ -103,9 +103,10 @@ class BurstPacer:
 
     sleep: SleepFn
     sent: int = 0
+    chunk_size: int = PAGE_PACING_CHUNK_SIZE
 
     def pause_due(self) -> bool:
-        return self.sent > 0 and self.sent % PAGE_PACING_CHUNK_SIZE == 0
+        return self.sent > 0 and self.sent % self.chunk_size == 0
 
 
 def _ensure_line_link(

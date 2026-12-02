@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import polars as pl
 from pydantic import ValidationError
@@ -427,6 +427,7 @@ class ChainAnalyticsService:
         days_forward: int = 0,
         iv_shift: float = 0.0,
         qty_multiplier: int = 1,
+        stock_shares: int = 0,
         min_net_credit_dollars: float | None = None,
         min_ror_pct: float | None = None,
     ) -> list[StrategyCandidateOutcome]:
@@ -455,6 +456,7 @@ class ChainAnalyticsService:
                     walls_report=walls,
                     min_net_credit_dollars=min_credit,
                     min_ror_pct=min_ror,
+                    stock_shares=(stock_shares if stock_shares > 0 else None),
                 )
             except ValueError as exc:
                 outcomes.append(StrategyCandidateOutcome(kind=kind, error=exc))
@@ -518,6 +520,9 @@ class ChainAnalyticsService:
             (payload.strategy_kind,) if payload.strategy_kind is not None else PRESET_STRATEGIES
         )
         builder = build_candidates or self.build_strategy_candidates
+        extra_kwargs: dict[str, Any] = (
+            {"stock_shares": payload.stock_shares} if payload.stock_shares > 0 else {}
+        )
         outcomes = builder(
             symbol,
             enriched,
@@ -530,6 +535,7 @@ class ChainAnalyticsService:
             qty_multiplier=payload.qty_multiplier,
             min_net_credit_dollars=min_credit,
             min_ror_pct=min_ror,
+            **extra_kwargs,
         )
         evaluations: list[StrategyEvaluationResponse] = []
         errors: list[str] = []

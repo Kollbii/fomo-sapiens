@@ -413,6 +413,17 @@ export async function syncPaperTradesFromLedger() {
       { phase: "PAPER_TRADE_SYNC" }
     );
     return b;
+  } catch (err) {
+    setBacktestNotice(
+      "error",
+      "Failed to sync paper trades from Trade Ledger: " +
+        (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
+    return null;
   } finally {
     if (dom.backtestPaperSyncLedgerBtn) {
       dom.backtestPaperSyncLedgerBtn.disabled = false;
@@ -430,31 +441,56 @@ export async function loadPaperTrades() {
   if (params.length) {
     url += "?" + params.join("&");
   }
-  var res = await apiJson(url);
-  if (res.ok && res.body) {
-    state.backtestPaperTrades = Array.isArray(res.body.trades) ? res.body.trades : [];
-    state.backtestPaperActiveCount = Number(res.body.active_count || 0);
-    state.backtestPaperMaxActive = Number(res.body.max_active_trades || 120);
-    renderPaperTradesList();
+  try {
+    var res = await apiJson(url);
+    if (res.ok && res.body) {
+      state.backtestPaperTrades = Array.isArray(res.body.trades) ? res.body.trades : [];
+      state.backtestPaperActiveCount = Number(res.body.active_count || 0);
+      state.backtestPaperMaxActive = Number(res.body.max_active_trades || 120);
+      renderPaperTradesList();
+    }
+  } catch (err) {
+    setBacktestNotice(
+      "error",
+      "Unable to load paper trades: " + (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
   }
 }
 
 export async function stopPaperTrade(tradeId) {
   if (!tradeId) return;
-  var res = await apiJson("/api/backtest/paper-trades/" + encodeURIComponent(tradeId) + "/stop", {
-    method: "POST",
-  });
-  if (!res.ok) {
-    var msg = extractApiErrorMessage(res.body, "Failed to stop paper trade " + tradeId);
-    setBacktestNotice("error", msg);
-    return;
+  try {
+    var res = await apiJson("/api/backtest/paper-trades/" + encodeURIComponent(tradeId) + "/stop", {
+      method: "POST",
+    });
+    if (!res.ok) {
+      var msg = extractApiErrorMessage(res.body, "Failed to stop paper trade " + tradeId);
+      setBacktestNotice("error", msg);
+      return;
+    }
+    setBacktestNotice("", "");
+    await loadPaperTrades();
+    showBanner("info", "Stopped paper trade " + tradeId + ".", {
+      ticker: res.body && res.body.ticker ? res.body.ticker : state.ticker,
+      phase: "PAPER_TRADE",
+    });
+  } catch (err) {
+    setBacktestNotice(
+      "error",
+      "Failed to stop paper trade " +
+        tradeId +
+        ": " +
+        (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
   }
-  setBacktestNotice("", "");
-  await loadPaperTrades();
-  showBanner("info", "Stopped paper trade " + tradeId + ".", {
-    ticker: res.body && res.body.ticker ? res.body.ticker : state.ticker,
-    phase: "PAPER_TRADE",
-  });
 }
 
 async function resolveLegsForPaperTrade(snapshotId) {
@@ -499,29 +535,42 @@ async function resolveLegsForPaperTrade(snapshotId) {
     if (!Number.isNaN(btDteMax) && btDteMax >= 1) {
       suggestBody.dte_max = btDteMax;
     }
-    var suggestRes = await apiJson("/api/strategy/suggest", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(suggestBody),
-    });
-    var evals =
-      suggestRes.ok && suggestRes.body && Array.isArray(suggestRes.body.evaluations)
-        ? suggestRes.body.evaluations
-        : [];
-    var pickedEval = evals.length ? evals[0] : null;
-    if (pickedEval && Array.isArray(pickedEval.legs) && pickedEval.legs.length) {
-      return {
-        strategy_kind: strat,
-        legs: pickedEval.legs.map(function (leg) {
-          return {
-            side: leg.side,
-            right: leg.right,
-            expiry: formatExpiryIso(leg.expiry),
-            strike: Number(leg.strike),
-            qty: Math.max(1, parseInt(leg.qty || 1, 10) || 1),
-          };
-        }),
-      };
+    try {
+      var suggestRes = await apiJson("/api/strategy/suggest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(suggestBody),
+      });
+      var evals =
+        suggestRes.ok && suggestRes.body && Array.isArray(suggestRes.body.evaluations)
+          ? suggestRes.body.evaluations
+          : [];
+      var pickedEval = evals.length ? evals[0] : null;
+      if (pickedEval && Array.isArray(pickedEval.legs) && pickedEval.legs.length) {
+        return {
+          strategy_kind: strat,
+          legs: pickedEval.legs.map(function (leg) {
+            return {
+              side: leg.side,
+              right: leg.right,
+              expiry: formatExpiryIso(leg.expiry),
+              strike: Number(leg.strike),
+              qty: Math.max(1, parseInt(leg.qty || 1, 10) || 1),
+            };
+          }),
+        };
+      }
+    } catch (err) {
+      setBacktestNotice(
+        "error",
+        "Unable to resolve strategy legs for paper trade: " +
+          (err && err.message ? err.message : "network error")
+      );
+      if (dom.backtestStatusBadge) {
+        dom.backtestStatusBadge.className = "badge badge--warn";
+        dom.backtestStatusBadge.textContent = "ERROR";
+      }
+      return false;
     }
   }
   return null;
@@ -537,33 +586,45 @@ export async function saveCurrentPaperTrade() {
     setBacktestNotice("error", "Load or select a saved snapshot before saving a paper trade.");
     return;
   }
-  var resolved = await resolveLegsForPaperTrade(snapId);
-  if (!resolved || !resolved.legs.length) {
-    setBacktestNotice("error", "Define custom legs or build a strategy in Strategy Lab before saving a paper trade.");
-    return;
+  try {
+    var resolved = await resolveLegsForPaperTrade(snapId);
+    if (resolved === false) return;
+    if (!resolved || !resolved.legs.length) {
+      setBacktestNotice("error", "Define custom legs or build a strategy in Strategy Lab before saving a paper trade.");
+      return;
+    }
+    var qty = Math.max(1, parseInt(dom.backtestQty ? dom.backtestQty.value : "1", 10) || 1);
+    var res = await apiJson("/api/backtest/paper-trades", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticker: state.ticker,
+        snapshot_id: snapId,
+        strategy_kind: resolved.strategy_kind,
+        legs: resolved.legs,
+        qty: qty,
+      }),
+    });
+    if (!res.ok) {
+      var msg = extractApiErrorMessage(res.body, "Unable to save paper trade.");
+      setBacktestNotice("error", msg);
+      return;
+    }
+    setBacktestNotice("", "");
+    await loadPaperTrades();
+    showBanner(
+      "info",
+      "Saved paper trade " + res.body.id + " (" + resolved.strategy_kind + ").",
+      { ticker: state.ticker, phase: "PAPER_TRADE" }
+    );
+  } catch (err) {
+    setBacktestNotice(
+      "error",
+      "Failed to save paper trade: " + (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
   }
-  var qty = Math.max(1, parseInt(dom.backtestQty ? dom.backtestQty.value : "1", 10) || 1);
-  var res = await apiJson("/api/backtest/paper-trades", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ticker: state.ticker,
-      snapshot_id: snapId,
-      strategy_kind: resolved.strategy_kind,
-      legs: resolved.legs,
-      qty: qty,
-    }),
-  });
-  if (!res.ok) {
-    var msg = extractApiErrorMessage(res.body, "Unable to save paper trade.");
-    setBacktestNotice("error", msg);
-    return;
-  }
-  setBacktestNotice("", "");
-  await loadPaperTrades();
-  showBanner(
-    "info",
-    "Saved paper trade " + res.body.id + " (" + resolved.strategy_kind + ").",
-    { ticker: state.ticker, phase: "PAPER_TRADE" }
-  );
 }

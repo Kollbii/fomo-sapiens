@@ -37,6 +37,7 @@ from src.broker.live_legs import LiveLegQuoteService
 from src.core.config import Settings, get_settings
 from src.core.exceptions import InvalidRequestError, InvalidTickerError, RefreshBusyError
 from src.core.security import TickerValidator
+from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.chain_analytics import (
     ChainAnalyticsService,
 )
@@ -99,8 +100,10 @@ class AnalyzerService:
         paper_trades: PaperTradeService | None = None,
         watchlist_service: WatchlistService | None = None,
         logo_service: LogoService | None = None,
+        runner: BlockingRunner | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        self.runner: BlockingRunner = runner or default_blocking_runner
         self.repo = repo or CSVRepository(self.settings.storage)
         self.broker_client = broker_client or IBKRBrokerClient(self.settings)
         self.fetcher = fetcher or PagedOptionChainFetcher(
@@ -125,6 +128,7 @@ class AnalyzerService:
             repo=ledger_repo,
             broker_client=self.broker_client,
             sleep=self.fetcher.sleep,
+            runner=self.runner,
             corridor_stopper=self._stop_corridor_for_ledger,
             screener_stopper=self._stop_screener_for_ledger,
             refresh_acquire=self.acquire_refresh,
@@ -138,6 +142,7 @@ class AnalyzerService:
             self.repo,
             self.fetcher,
             clock=self.fetcher.clock,
+            runner=self.runner,
         )
         self.watchlist = watchlist_service or WatchlistService(
             WatchlistStore(
@@ -163,6 +168,7 @@ class AnalyzerService:
             ledger=self.ledger,
             screener_live_getter=lambda: getattr(self, "screener_live", None),
             broker_client=self.broker_client,
+            runner=self.runner,
         )
         self.chain_analytics = ChainAnalyticsService(
             settings=self.settings,
@@ -430,18 +436,23 @@ class AnalyzerService:
         return self.chain_analytics.load_enriched_snapshot(raw_ticker, snapshot_id)
 
     async def fetch_corridor_quotes(self, payload: CorridorQuotesRequest) -> CorridorQuoteFrame:
-        symbol, snap_id, enriched = self.chain_analytics.load_enriched_chain(
-            payload.ticker, payload.snapshot_id, apply_corridor_overlay=False
-        )
         hard_cap = min(self.settings.corridor.hard_max_contracts, CORRIDOR_MAX_CONTRACTS)
         effective_max = min(payload.max_contracts, hard_cap)
-        selection = self.chain_analytics.select_corridor(
-            enriched,
-            target_expiry=payload.target_expiry,
-            window_strikes=payload.window_strikes,
-            max_contracts=effective_max,
-            priority_legs=payload.priority_legs,
-        )
+
+        def _prepare_selection() -> tuple[str, str, Any]:
+            sym, s_id, enriched = self.chain_analytics.load_enriched_chain(
+                payload.ticker, payload.snapshot_id, apply_corridor_overlay=False
+            )
+            sel = self.chain_analytics.select_corridor(
+                enriched,
+                target_expiry=payload.target_expiry,
+                window_strikes=payload.window_strikes,
+                max_contracts=effective_max,
+                priority_legs=payload.priority_legs,
+            )
+            return sym, s_id, sel
+
+        symbol, snap_id, selection = await self.runner(_prepare_selection)
         if not await self.acquire_refresh(f"corridor:{symbol}"):
             raise self._busy_error()
         try:
@@ -474,18 +485,23 @@ class AnalyzerService:
     ) -> AsyncGenerator[CorridorQuoteFrame, None]:
         if self.refresh_lock.locked():
             raise self._busy_error()
-        _, snap_id, enriched = self.chain_analytics.load_enriched_chain(
-            raw_ticker, snapshot_id, apply_corridor_overlay=False
-        )
         hard_cap = min(self.settings.corridor.hard_max_contracts, CORRIDOR_MAX_CONTRACTS)
         effective_max = min(max_contracts, hard_cap)
-        selection = self.chain_analytics.select_corridor(
-            enriched,
-            target_expiry=target_expiry,
-            window_strikes=window_strikes,
-            max_contracts=effective_max,
-            priority_legs=priority_legs,
-        )
+
+        def _prepare_selection() -> tuple[str, Any]:
+            _, s_id, enriched = self.chain_analytics.load_enriched_chain(
+                raw_ticker, snapshot_id, apply_corridor_overlay=False
+            )
+            sel = self.chain_analytics.select_corridor(
+                enriched,
+                target_expiry=target_expiry,
+                window_strikes=window_strikes,
+                max_contracts=effective_max,
+                priority_legs=priority_legs,
+            )
+            return s_id, sel
+
+        snap_id, selection = await self.runner(_prepare_selection)
         await self.broker_client.ensure_connected()
         return self.corridor.stream_corridor_quotes(
             selection,
@@ -523,6 +539,7 @@ class AnalyzerService:
         days_forward: int = 0,
         iv_shift: float = 0.0,
         qty_multiplier: int = 1,
+        stock_shares: int = 0,
         min_net_credit_dollars: float | None = None,
         min_ror_pct: float | None = None,
     ) -> list[StrategyCandidateOutcome]:
@@ -536,6 +553,7 @@ class AnalyzerService:
             days_forward=days_forward,
             iv_shift=iv_shift,
             qty_multiplier=qty_multiplier,
+            stock_shares=stock_shares,
             min_net_credit_dollars=min_net_credit_dollars,
             min_ror_pct=min_ror_pct,
         )
@@ -626,6 +644,20 @@ class AnalyzerService:
     ) -> TickerRefreshOutcome | None:
         return self.refresh_coordinator.save_partial_ticker_locked(raw_ticker, progress, reason)
 
+    async def save_partial_ticker_locked_async(
+        self,
+        raw_ticker: str,
+        progress: ChainFetchProgress,
+        reason: PartialReason,
+    ) -> TickerRefreshOutcome | None:
+        if "save_partial_ticker_locked" in self.__dict__:
+            return await self.refresh_coordinator.runner(
+                lambda: self.save_partial_ticker_locked(raw_ticker, progress, reason)
+            )
+        return await self.refresh_coordinator.save_partial_ticker_locked_async(
+            raw_ticker, progress, reason
+        )
+
     async def refresh_chain(self, req: RefreshRequest) -> ChainAnalyticsResponse:
         symbol = self.validate_ticker(req.ticker)
         eff_dte_min, eff_dte_max, include_short = self.resolve_fetch_window(
@@ -661,30 +693,33 @@ class AnalyzerService:
             meta = outcome.meta
             plan = outcome.plan
 
-            display_df = enriched_df.filter(pl.col("dte").is_between(disp_min, disp_max))
-            if display_df.height == 0 and enriched_df.height > 0:
-                display_df = enriched_df
-                notices.append(
-                    f"No contracts in display DTE window [{disp_min}, {disp_max}]; "
-                    f"showing all {enriched_df.height} archived contract(s)."
+            def _build_refresh_payload() -> ChainAnalyticsResponse:
+                display_df = enriched_df.filter(pl.col("dte").is_between(disp_min, disp_max))
+                if display_df.height == 0 and enriched_df.height > 0:
+                    display_df = enriched_df
+                    notices.append(
+                        f"No contracts in display DTE window [{disp_min}, {disp_max}]; "
+                        f"showing all {enriched_df.height} archived contract(s)."
+                    )
+                same_slice = display_df.height == enriched_df.height
+                return self.build_analytics_payload(
+                    display_df,
+                    source="LIVE_REFRESH",
+                    notices=notices,
+                    range_pct=plan.range_pct,
+                    strike_step=outcome.actual_step,
+                    requested_strike_step=outcome.requested_step,
+                    exchange_validated_strike_count=outcome.validated_count,
+                    exchange_native_verified=bool(plan.exchange_native_verified),
+                    available_strike_steps=outcome.available_strike_steps,
+                    available_range_pcts=outcome.available_range_pcts,
+                    spot_source=meta.spot_source,
+                    quoted_contract_count=meta.quoted_contract_count if same_slice else None,
+                    quote_coverage=meta.quote_coverage if same_slice else None,
+                    prior_close_only_count=meta.prior_close_only_count if same_slice else None,
                 )
-            same_slice = display_df.height == enriched_df.height
-            return self.build_analytics_payload(
-                display_df,
-                source="LIVE_REFRESH",
-                notices=notices,
-                range_pct=plan.range_pct,
-                strike_step=outcome.actual_step,
-                requested_strike_step=outcome.requested_step,
-                exchange_validated_strike_count=outcome.validated_count,
-                exchange_native_verified=bool(plan.exchange_native_verified),
-                available_strike_steps=outcome.available_strike_steps,
-                available_range_pcts=outcome.available_range_pcts,
-                spot_source=meta.spot_source,
-                quoted_contract_count=meta.quoted_contract_count if same_slice else None,
-                quote_coverage=meta.quote_coverage if same_slice else None,
-                prior_close_only_count=meta.prior_close_only_count if same_slice else None,
-            )
+
+            return await self.runner(_build_refresh_payload)
         finally:
             self.release_refresh()
 
@@ -726,7 +761,7 @@ class AnalyzerService:
                 finally:
                     self.release_refresh()
         if getattr(self.ledger, "_on_ledger_changed", None) is None:
-            self._safe_sync_paper_trades_from_ledger("sync_ledger")
+            await self.runner(lambda: self._safe_sync_paper_trades_from_ledger("sync_ledger"))
         return res
 
     def import_ledger_file(self, filename: str, raw_bytes: bytes) -> LedgerImportResponse:

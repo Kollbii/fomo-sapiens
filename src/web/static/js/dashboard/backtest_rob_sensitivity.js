@@ -23,8 +23,6 @@ import {
   purgeRobPlaceholder,
 } from "./backtest_rob_helpers.js";
 
-var sensitivityClickBound = false;
-
 export function isAxisSupportedForStrategy(param, strat) {
   if (param === "target_delta") {
     return strat === "COVERED_CALL" || strat === "WHEEL";
@@ -485,8 +483,8 @@ export function renderSensitivitySection(sens, t) {
       y_param: sens.y_param,
       byIdx: cellLookup,
     };
-    if (!sensitivityClickBound && typeof dom.btRobSensChart.on === "function") {
-      sensitivityClickBound = true;
+    if (!dom.btRobSensChart._robSensitivityClickBound && typeof dom.btRobSensChart.on === "function") {
+      dom.btRobSensChart._robSensitivityClickBound = true;
       dom.btRobSensChart.on("plotly_click", function (ev) {
         if (!ev || !ev.points || !ev.points.length) return;
         var pt = ev.points[0];

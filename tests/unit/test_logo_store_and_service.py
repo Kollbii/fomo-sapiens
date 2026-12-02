@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import os
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 from src.core.config import StorageSettings
 from src.core.exceptions import InvalidTickerError
-from src.services.logos import LogoService, UpstreamFetchResult
+from src.services.logos import LogoService, UpstreamFetchResult, fetch_elbstream_logo
 from src.storage.logo_store import (
     MAX_LOGO_BYTES,
     LogoStore,
@@ -166,3 +168,12 @@ def test_logo_service_caching_dedupe_refresh_and_offline_stale_fallback(tmp_path
     conc = run_virtual_loop(_concurrent())
     assert len(conc) == 2
     assert calls == ["META"]
+
+
+def test_fetch_elbstream_logo_handles_incomplete_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _incomplete_urlopen(*_args: object, **_kwargs: object) -> object:
+        raise http.client.IncompleteRead(b"<svg", expected=100)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _incomplete_urlopen)
+    res = fetch_elbstream_logo("NVDA")
+    assert res == UpstreamFetchResult(status="error")

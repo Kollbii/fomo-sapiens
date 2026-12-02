@@ -548,7 +548,7 @@ class BatchRefreshService:
             if retry_cooldown > 0.0:
                 await self._wait_cooldown(batch, retry_cooldown)
             if batch.cancel_requested or batch.aborted:
-                if batch.cancel_requested and not self._archive_interrupted(
+                if batch.cancel_requested and not await self._archive_interrupted(
                     batch, item, run, "cancelled"
                 ):
                     item.state = "cancelled"
@@ -608,18 +608,18 @@ class BatchRefreshService:
             return ("retry", cooldown)
 
         if timed_out:
-            self._handle_ticker_timeout(batch, item, run, limit)
+            await self._handle_ticker_timeout(batch, item, run, limit)
             return ("stopped", 0.0)
         if exc is None:  # child cancelled (or cleanup still running)
             if batch.cancel_requested:
-                if not self._archive_interrupted(batch, item, run, "cancelled"):
+                if not await self._archive_interrupted(batch, item, run, "cancelled"):
                     item.state = "cancelled"
                 return ("stopped", 0.0)
             exc = GatewayConnectionError(
                 f"IBKR request for {item.ticker} was cancelled unexpectedly"
             )
         if isinstance(exc, GatewayConnectionError):
-            self._handle_gateway_error(batch, item, run, exc)
+            await self._handle_gateway_error(batch, item, run, exc)
             return ("stopped", 0.0)
         if not isinstance(exc, Exception):  # pragma: no cover - KeyboardInterrupt / SystemExit
             item.state = "cancelled"
@@ -708,7 +708,7 @@ class BatchRefreshService:
         if callable(disconnect_fn):
             disconnect_fn()
 
-    def _handle_ticker_timeout(
+    async def _handle_ticker_timeout(
         self, batch: _Batch, item: _BatchItem, run: _TickerRun, limit: float
     ) -> None:
         logger.warning(
@@ -718,7 +718,7 @@ class BatchRefreshService:
             limit,
         )
         self._recycle_broker_after_timeout(item.ticker)
-        if not self._archive_interrupted(batch, item, run, "timeout"):
+        if not await self._archive_interrupted(batch, item, run, "timeout"):
             item.state = "failed"
             item.error_code = GATEWAY_TIMEOUT_CODE
             item.error = ticker_timeout_message(limit)
@@ -728,7 +728,7 @@ class BatchRefreshService:
             "Retry when the Gateway is back.",
         )
 
-    def _handle_gateway_error(
+    async def _handle_gateway_error(
         self,
         batch: _Batch,
         item: _BatchItem,
@@ -744,7 +744,7 @@ class BatchRefreshService:
             type(exc).__name__,
             exc,
         )
-        if not self._archive_interrupted(
+        if not await self._archive_interrupted(
             batch, item, run, "timeout" if timeout else "connection_lost"
         ):
             self._mark_failed(item, exc)
@@ -762,7 +762,7 @@ class BatchRefreshService:
         batch.aborted = True
         batch.notices.append(notice)
 
-    def _archive_interrupted(
+    async def _archive_interrupted(
         self,
         batch: _Batch,
         item: _BatchItem,
@@ -785,7 +785,13 @@ class BatchRefreshService:
         if batch.lock_released:  # finalized by `aclose()` past its bound: lock no longer ours
             return False
         try:
-            outcome = self.analyzer.save_partial_ticker_locked(item.ticker, run.progress, reason)
+            save_async = getattr(self.analyzer, "save_partial_ticker_locked_async", None)
+            if callable(save_async):
+                outcome = await save_async(item.ticker, run.progress, reason)
+            else:
+                outcome = self.analyzer.save_partial_ticker_locked(
+                    item.ticker, run.progress, reason
+                )
         except Exception as exc:
             logger.warning(
                 "batch %s: partial snapshot for %s not saved (%s): %s",

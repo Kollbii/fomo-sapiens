@@ -181,7 +181,9 @@ def compute_return_risk_ratios(
     if n >= 1 and max_drawdown_pct > 1e-6:
         gross_factor = 1.0 + total_return_pct / 100.0
         if gross_factor > 0.0:
-            ann_ret_pct = (gross_factor ** (252.0 / float(n)) - 1.0) * 100.0
+            ann_ret_pct = (
+                math.exp(min(700.0, (252.0 / float(n)) * math.log(gross_factor))) - 1.0
+            ) * 100.0
         else:
             ann_ret_pct = -100.0
         calmar = clean_float(ann_ret_pct / max_drawdown_pct, 4)

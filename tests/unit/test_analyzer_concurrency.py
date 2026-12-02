@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -218,6 +220,17 @@ class _FakeBroker:
     def observe_tickers_market_data_type(self, _tickers: Any) -> None:
         return None
 
+    @contextlib.contextmanager
+    def link_watch(self) -> Iterator[int]:
+        yield 0
+
+    def link_lost_since(self, _since: int) -> bool:
+        return False
+
+    def ensure_link_alive(self, *, stage: str, since: int) -> None:
+        _ = (stage, since)
+        return None
+
     async def run_stage(self, name: str, coro: Any) -> Any:
         return await coro
 
@@ -293,6 +306,9 @@ class _FakeFetcher:
             rows=quoted_rows,
             missing=(),
         )
+
+    def build_partial_result(self, _progress: Any) -> None:
+        return None
 
 
 class _FakeCorridor:
@@ -963,3 +979,60 @@ def test_analyzer_service_seeds_known_conids_from_fresh_latest_csv_only(tmp_path
     )
     # 135P, 140P, 145C, 150C skipped IBKR qualify; only unseeded 135C, 140C, 145P, 150P qualified!
     assert sorted(qualified_opts) == [(135.0, "C"), (140.0, "C"), (145.0, "P"), (150.0, "P")]
+
+
+def test_analyzer_service_offloads_blocking_work_across_refresh_and_corridor(
+    tmp_path: Path,
+) -> None:
+    runner_calls = 0
+
+    async def _spy_runner(fn: Any) -> Any:
+        nonlocal runner_calls
+        runner_calls += 1
+        return fn()
+
+    settings = Settings(
+        tracker=PaperTrackerSettings(tracked_dir="data/tracked"),
+        ledger=LedgerSettings(ledger_dir="data/ledger"),
+    )
+    repo = CSVRepository(settings.storage, root=tmp_path)
+    call_log: list[str] = []
+    fetcher = _FakeFetcher(call_log)
+    corridor = _FakeCorridor(call_log)
+    svc = AnalyzerService(
+        settings=settings,
+        repo=repo,
+        broker_client=_FakeBroker(settings),  # type: ignore[arg-type]
+        fetcher=fetcher,  # type: ignore[arg-type]
+        corridor=corridor,  # type: ignore[arg-type]
+        runner=_spy_runner,
+    )
+    svc.ensure_layout()
+
+    # 1. refresh_chain offloads: envelope, save, ledger/quoted, paper_trades, display payload
+    resp = run_coro(svc.refresh_chain(RefreshRequest(ticker="NVDA")))
+    assert resp.meta.underlying == "NVDA"
+    assert runner_calls == 5
+
+    # 2. fetch_corridor_quotes / open_corridor_stream offload load_enriched_chain + select_corridor
+    before_corridor = runner_calls
+    run_coro(svc.fetch_corridor_quotes(CorridorQuotesRequest(ticker="NVDA")))
+    assert runner_calls == before_corridor + 1
+
+    gen = run_coro(svc.open_corridor_stream("NVDA"))
+    run_coro(gen.aclose())
+    assert runner_calls == before_corridor + 2
+
+    # 3. save_partial_ticker_locked_async offloads partial snapshot saving
+    from src.broker.fetcher import ChainFetchProgress
+
+    before_partial = runner_calls
+    run_coro(svc.acquire_refresh("test:partial"))
+    try:
+        res_partial = run_coro(
+            svc.save_partial_ticker_locked_async("NVDA", ChainFetchProgress(), "cancelled")
+        )
+    finally:
+        svc.release_refresh()
+    assert res_partial is None
+    assert runner_calls == before_partial + 1

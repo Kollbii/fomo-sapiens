@@ -759,7 +759,14 @@ def select_short_option_candidate(
         return None, scope_notes, scope_skip
     front_expiry, enriched_df, walls, _und, df_spot, all_rows = scope
     if not all_rows and df_spot <= 0.0:
-        _und, _df_spot, all_rows = prepare_rows(enriched_df)
+        try:
+            _und, _df_spot, all_rows = prepare_rows(enriched_df)
+        except ValueError as exc:
+            return _fail_or_skip(
+                f"Skipped entry on {bar.market_date}: {exc}",
+                raise_on_error=raise_on_error,
+                skip_reason="INVALID_CHAIN",
+            )
 
     _, call_wall, put_wall = find_wall_for_expiry(walls, front_expiry)
     wall = call_wall if right == "C" else put_wall

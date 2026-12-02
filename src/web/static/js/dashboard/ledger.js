@@ -39,6 +39,7 @@ var VALID_GROUPS = ["campaigns", "strategy", "ticker", "executions"];
 var VALID_SYNC_MODES = ["auto", "monthly", "full"];
 var VALID_CHART_MODES = ["equity", "daily", "drawdown"];
 var VALID_OPEN_CHART_MODES = ["position", "ticker_dte"];
+var ledgerLoadSeq = 0;
 
 export function restoreLedgerPreferences() {
   var parsed = loadUiSettings().ledgerPrefs || readJsonPref(LEDGER_PREFS_KEY, null);
@@ -554,6 +555,7 @@ function renderLedgerDashboard(payload) {
 
 // ------------------------------------------------------------------ Network Actions
 export async function loadLedger() {
+  var seq = ++ledgerLoadSeq;
   var params = [
     "window=" + encodeURIComponent(state.ledgerWindow || "1M"),
     "ticker=" + encodeURIComponent(state.ledgerTicker || "ALL"),
@@ -564,6 +566,7 @@ export async function loadLedger() {
   var url = "/api/ledger?" + params.join("&");
   try {
     var res = await apiJson(url);
+    if (seq !== ledgerLoadSeq) return null;
     if (res.ok && res.body) {
       renderLedgerDashboard(res.body);
       return res.body;
@@ -577,6 +580,7 @@ export async function loadLedger() {
       rawBody: res.textSnippet,
     });
   } catch (err) {
+    if (seq !== ledgerLoadSeq) return null;
     showBanner("warn", "Unable to fetch Trade Ledger analytics.", {
       phase: "LEDGER_LOAD",
       detail: err && err.message ? err.message : String(err || ""),

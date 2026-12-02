@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import numpy as np
@@ -140,25 +141,36 @@ def solve_implied_volatility(
     if n == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.bool_)
 
-    intrinsic: FloatArray = np.where(
-        is_call,
-        np.maximum(0.0, spot - strike),
-        np.maximum(0.0, strike - spot),
-    )
-    low: FloatArray = np.full(n, IV_LOWER_BOUND, dtype=np.float64)
-    high: FloatArray = np.full(n, IV_UPPER_BOUND, dtype=np.float64)
-
-    p_low = bsm_price(spot, strike, t_years, risk_free_rate, low, is_call)
-    p_high = bsm_price(spot, strike, t_years, risk_free_rate, high, is_call)
-
-    solvable: BoolArray = (
-        np.isfinite(mark_price)
-        & np.isfinite(spot)
+    valid_domain: BoolArray = (
+        np.isfinite(spot)
         & np.isfinite(strike)
         & np.isfinite(t_years)
         & (spot > 0.0)
         & (strike > 0.0)
         & (t_years > 0.0)
+    )
+    intrinsic: FloatArray = np.zeros(n, dtype=np.float64)
+    p_low: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    p_high: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    if bool(np.any(valid_domain)):
+        s_val = spot[valid_domain]
+        k_val = strike[valid_domain]
+        t_val = t_years[valid_domain]
+        c_val = is_call[valid_domain]
+        intrinsic[valid_domain] = np.where(
+            c_val,
+            np.maximum(0.0, s_val - k_val),
+            np.maximum(0.0, k_val - s_val),
+        )
+        m_val = s_val.shape[0]
+        low: FloatArray = np.full(m_val, IV_LOWER_BOUND, dtype=np.float64)
+        high: FloatArray = np.full(m_val, IV_UPPER_BOUND, dtype=np.float64)
+        p_low[valid_domain] = bsm_price(s_val, k_val, t_val, risk_free_rate, low, c_val)
+        p_high[valid_domain] = bsm_price(s_val, k_val, t_val, risk_free_rate, high, c_val)
+
+    solvable: BoolArray = (
+        valid_domain
+        & np.isfinite(mark_price)
         & (mark_price > intrinsic + INTRINSIC_TOLERANCE)
         & (mark_price >= p_low - PRICE_CONVERGENCE_TOL)
         & (mark_price <= p_high + PRICE_CONVERGENCE_TOL)
@@ -241,13 +253,38 @@ def greeks_for_quotes(
         risk_free_rate=risk_free_rate,
         is_call=is_call,
     )
+    valid_domain: BoolArray = (
+        np.isfinite(spot)
+        & np.isfinite(strike)
+        & np.isfinite(t_years)
+        & (spot > 0.0)
+        & (strike > 0.0)
+        & (t_years > 0.0)
+    )
     in_range: BoolArray = (fallback_iv >= FALLBACK_IV_MIN) & (fallback_iv <= FALLBACK_IV_MAX)
     fallback_ok: BoolArray = np.isfinite(fallback_iv) & in_range
-    usable: BoolArray = solved | fallback_ok
+    usable: BoolArray = (solved | fallback_ok) & valid_domain
     eff_iv: FloatArray = np.where(
         solved, solved_iv, np.where(fallback_ok, fallback_iv, _PLACEHOLDER_IV)
     )
-    delta, gamma, theta, vega = bsm_greeks(spot, strike, t_years, risk_free_rate, eff_iv, is_call)
+    n = spot.shape[0]
+    delta: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    gamma: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    theta: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    vega: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    if bool(np.any(valid_domain)):
+        d_val, g_val, th_val, v_val = bsm_greeks(
+            spot[valid_domain],
+            strike[valid_domain],
+            t_years[valid_domain],
+            risk_free_rate,
+            eff_iv[valid_domain],
+            is_call[valid_domain],
+        )
+        delta[valid_domain] = d_val
+        gamma[valid_domain] = g_val
+        theta[valid_domain] = th_val
+        vega[valid_domain] = v_val
     return QuoteGreeks(iv=eff_iv, delta=delta, gamma=gamma, theta=theta, vega=vega, usable=usable)
 
 
@@ -269,7 +306,7 @@ def enrich_missing_greeks(
 
     preserve_ibkr = np.array(
         [
-            src == "IBKR_MODEL" and iv_val is not None and not np.isnan(float(iv_val))
+            src == "IBKR_MODEL" and iv_val is not None and math.isfinite(float(iv_val))
             for src, iv_val in zip(source_list, iv_list, strict=True)
         ],
         dtype=np.bool_,

@@ -128,6 +128,7 @@ export function purgeRobPlaceholder(el, msgHtml) {
   if (typeof window.Plotly !== "undefined" && el.data) {
     window.Plotly.purge(el);
   }
+  el._robSensitivityClickBound = false;
   el.classList.add("is-idle");
   el.innerHTML = '<div class="strategy-empty-state">' + msgHtml + "</div>";
 }

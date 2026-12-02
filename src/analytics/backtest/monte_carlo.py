@@ -197,7 +197,7 @@ def run_monte_carlo_analysis(
     clean_r = np.where(np.isfinite(daily_returns), np.maximum(-0.9999, daily_returns), 0.0)
     sampled_r = clean_r[indices]
     log_factors = np.log1p(sampled_r)
-    cum_wealth = initial_capital * np.exp(np.cumsum(log_factors, axis=1))
+    cum_wealth = initial_capital * np.exp(np.clip(np.cumsum(log_factors, axis=1), -700.0, 500.0))
     wealth_with_0 = np.concatenate(
         [np.full((num_paths, 1), initial_capital, dtype=np.float64), cum_wealth], axis=1
     )

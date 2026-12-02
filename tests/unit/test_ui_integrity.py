@@ -304,7 +304,7 @@ def test_robustness_and_cadence_accessibility_markup() -> None:
     assert 'id="settings-drawer"' in html
     assert 'data-workspace-mode="screener"' in html
     assert 'data-show-kpi-strip="false"' in html
-    assert "?v=20261202c" in html
+    assert "?v=20261202d" in html
 
     # 4. Robustness tabpanels link back via aria-labelledby
     for pane_id, tab_id in (

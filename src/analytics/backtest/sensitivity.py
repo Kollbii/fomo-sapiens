@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Final, Literal
+from typing import Final, Literal, get_args
 
 import numpy as np
 import numpy.typing as npt
@@ -33,6 +33,16 @@ from src.core.exceptions import BacktestValidationError
 FloatArray = npt.NDArray[np.float64]
 
 EULER_MASCHERONI: Final = 0.5772156649015329
+_VALID_AXIS_PARAMS: frozenset[str] = frozenset(get_args(SensitivityAxisParam))
+_AXIS_PARAM_DISPATCH: Final[dict[str, SensitivityAxisParam]] = {
+    "profit_target_pct": "profit_target_pct",
+    "stop_loss_pct": "stop_loss_pct",
+    "exit_dte": "exit_dte",
+    "dte_bucket": "dte_bucket",
+    "target_delta": "target_delta",
+    "min_entry_credit_dollars": "min_entry_credit_dollars",
+    "min_entry_ror_pct": "min_entry_ror_pct",
+}
 
 
 def _norm_cdf(z: float) -> float:
@@ -149,7 +159,9 @@ def _param_update_dict(param: SensitivityAxisParam, val: float | str) -> dict[st
         return {"strike_selection_mode": "TARGET_DELTA", "target_delta": max(0.05, min(0.50, num))}
     if param == "min_entry_credit_dollars":
         return {"min_entry_credit_dollars": max(0.0, num)}
-    return {"min_entry_ror_pct": max(0.0, min(1000.0, num))}
+    if param == "min_entry_ror_pct":
+        return {"min_entry_ror_pct": max(0.0, min(1000.0, num))}
+    raise BacktestValidationError(f"Unsupported sensitivity axis parameter {param!r}.")
 
 
 def apply_sensitivity_params(
@@ -158,7 +170,9 @@ def apply_sensitivity_params(
     """Return a validated `BacktestConfig` copy with sensitivity parameter overrides applied."""
     updates: dict[str, object] = {}
     for p_name, p_val in params.items():
-        axis: SensitivityAxisParam = p_name  # type: ignore[assignment]
+        if p_name not in _VALID_AXIS_PARAMS:
+            raise BacktestValidationError(f"Unknown sensitivity axis parameter {p_name!r}.")
+        axis = _AXIS_PARAM_DISPATCH[p_name]
         updates.update(_param_update_dict(axis, p_val))
     return BacktestConfig.model_validate({**base_config.model_dump(), **updates})
 
@@ -192,8 +206,14 @@ def _nearest_index(
             range(len(values)),
             key=lambda i: abs(0.5 * sum(_parse_dte_bucket(values[i])) - t_mid),
         )
-    t_num = float(target)
-    return min(range(len(values)), key=lambda i: abs(float(values[i]) - t_num))
+    try:
+        t_num = float(target)
+        nums = [float(v) for v in values]
+        return min(range(len(nums)), key=lambda i: abs(nums[i] - t_num))
+    except (TypeError, ValueError) as exc:
+        raise BacktestValidationError(
+            f"Numeric value required for {param} axis, got target={target!r}."
+        ) from exc
 
 
 def extract_objective_value(

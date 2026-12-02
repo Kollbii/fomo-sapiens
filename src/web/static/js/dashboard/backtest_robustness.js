@@ -522,6 +522,15 @@ export async function runRobustnessAudit(sections) {
       dom.backtestStatusBadge.textContent = "AUDIT READY";
     }
     renderRobustnessResult(state.backtestRobustnessResult, themeVars());
+  } catch (err) {
+    setBacktestNotice(
+      "error",
+      "Robustness audit failed: " + (err && err.message ? err.message : "network error")
+    );
+    if (dom.backtestStatusBadge) {
+      dom.backtestStatusBadge.className = "badge badge--warn";
+      dom.backtestStatusBadge.textContent = "ERROR";
+    }
   } finally {
     setRobustnessBusy(false);
   }

@@ -40,6 +40,7 @@ from src.core.exceptions import (
 )
 from src.core.security import TickerValidator
 from src.core.time_utils import ensure_utc, normalize_iso_expiry, today_et, utc_now_iso
+from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.schemas import (
     PaperTradesLedgerSyncResponse,
     PaperTradesListResponse,
@@ -140,11 +141,13 @@ class PaperTradeService:
         *,
         store: PaperTradeStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        runner: BlockingRunner | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
         self.fetcher = fetcher
         self.clock = clock or fetcher.clock
+        self.runner: BlockingRunner = runner or default_blocking_runner
         self._lock = threading.RLock()
         if store is not None:
             self.store = store
@@ -537,7 +540,7 @@ class PaperTradeService:
         excluded = already_quoted_keys or set()
         try:
             today_iso = self._today_et().isoformat()
-            trades = self._load_synced_trades()
+            trades = await self.runner(self._load_synced_trades)
             active_for_ticker = [t for t in trades if t.status == "ACTIVE" and t.ticker == symbol]
             non_active_for_ticker = [
                 t for t in trades if t.status != "ACTIVE" and t.ticker == symbol
@@ -608,22 +611,28 @@ class PaperTradeService:
                 raise OptionChainFetchError(
                     f"No quotes returned for active {symbol} paper-trade legs"
                 )
-            raw_df = pl.DataFrame(
-                [r.model_dump() for r in result.rows],
-                schema=OPTION_CHAIN_POLARS_SCHEMA,
-            )
-            needs_bsm = (
-                raw_df.filter((pl.col("greeks_source") == "NONE") | pl.col("iv").is_null()).height
-                > 0
-            )
-            rows_to_save: Sequence[Any] = (
-                BSMFallbackEngine.enrich_missing_greeks(
-                    raw_df, risk_free_rate=self.settings.analytics.risk_free_rate
-                ).to_dicts()
-                if needs_bsm
-                else result.rows
-            )
-            self.store.save_quotes(symbol, rows_to_save)
+
+            def _enrich_and_save_quotes() -> None:
+                raw_df = pl.DataFrame(
+                    [r.model_dump() for r in result.rows],
+                    schema=OPTION_CHAIN_POLARS_SCHEMA,
+                )
+                needs_bsm = (
+                    raw_df.filter(
+                        (pl.col("greeks_source") == "NONE") | pl.col("iv").is_null()
+                    ).height
+                    > 0
+                )
+                rows_to_save: Sequence[Any] = (
+                    BSMFallbackEngine.enrich_missing_greeks(
+                        raw_df, risk_free_rate=self.settings.analytics.risk_free_rate
+                    ).to_dicts()
+                    if needs_bsm
+                    else result.rows
+                )
+                self.store.save_quotes(symbol, rows_to_save)
+
+            await self.runner(_enrich_and_save_quotes)
 
             quoted_keys = {(r.expiry, round(r.strike, 4), r.right) for r in result.rows}
             quoted_trade_ids = [
@@ -645,18 +654,22 @@ class PaperTradeService:
                 spot_source=result.spot_source,
                 market_data_type=result.market_data_type,
             )
-            self.store.append_quote_record(record)
+            await self.runner(lambda: self.store.append_quote_record(record))
             if quoted_trade_ids:
                 quoted_set = set(quoted_trade_ids)
-                with self._lock:
-                    latest = self._load_synced_trades()
-                    updated = [
-                        t.model_copy(update={"last_quote_utc": result.snapshot_ts_utc})
-                        if (t.id in quoted_set and t.status == "ACTIVE")
-                        else t
-                        for t in latest
-                    ]
-                    self.store.save_trades(updated)
+
+                def _update_last_quote_utc() -> None:
+                    with self._lock:
+                        latest = self._load_synced_trades()
+                        updated = [
+                            t.model_copy(update={"last_quote_utc": result.snapshot_ts_utc})
+                            if (t.id in quoted_set and t.status == "ACTIVE")
+                            else t
+                            for t in latest
+                        ]
+                        self.store.save_trades(updated)
+
+                await self.runner(_update_last_quote_utc)
 
             notices = list(result.notices)
             if result.missing:
@@ -689,7 +702,7 @@ class PaperTradeService:
                 error=str(exc),
             )
             try:
-                self.store.append_quote_record(err_rec)
+                await self.runner(lambda: self.store.append_quote_record(err_rec))
             except (AnalyzerError, OSError, ValueError) as log_exc:  # pragma: no cover - defensive
                 logger.warning("failed to append paper quote error log: %s", log_exc)
             return err_rec, [f"Paper trade leg quote refresh warning for {symbol}: {exc}"]

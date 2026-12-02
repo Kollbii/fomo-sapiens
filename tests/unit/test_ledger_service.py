@@ -940,3 +940,119 @@ def test_ledger_service_caches_compiled_data_across_filters_and_invalidates_on_i
     r4 = svc.get_ledger_dashboard(window="ALL", ticker="ALL")
     assert compile_calls == 2
     assert r4.report.kpis.net_premium_ex_fee == pytest.approx(1050.0)
+
+
+def test_sync_ledger_releases_refresh_lock_during_flex_fetch_and_offloads_blocking_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = LedgerRepository("data/ledger", root=tmp_path)
+    cfg = _settings(monthly_id=None, gateway_sync_enabled=True)
+    fake_ib = _FakeServiceIB()
+    ts = datetime(2026, 11, 12, 15, 30, tzinfo=UTC)
+    opt_contract = Contract(
+        secType="OPT",
+        conId=700001,
+        symbol="NVDA",
+        localSymbol="NVDA  261218C00140000",
+        lastTradeDateOrContractMonth="20261218",
+        strike=140.0,
+        right="C",
+        multiplier="100",
+        currency="USD",
+    )
+    fake_ib.positions_result = [
+        Position(account="U1234567", contract=opt_contract, position=-2.0, avgCost=540.0),
+    ]
+    broker = IBKRBrokerClient(cfg, ib_factory=lambda: fake_ib)
+
+    lock_held = False
+    lock_events: list[tuple[str, bool]] = []
+    runner_calls = 0
+
+    async def _acquire(owner: str, _timeout: float = 0.0) -> bool:
+        nonlocal lock_held
+        if lock_held:
+            return False
+        lock_held = True
+        lock_events.append((f"acquire:{owner}", lock_held))
+        return True
+
+    def _release() -> None:
+        nonlocal lock_held
+        lock_held = False
+        lock_events.append(("release", lock_held))
+
+    async def _spy_runner(fn: Any) -> Any:
+        nonlocal runner_calls
+        runner_calls += 1
+        return fn()
+
+    xml_bytes = _xml_statement(exec_id="exec-flex-lock-1", open_positions_xml=_open_pos_xml())
+
+    class _RecordingFlexClient(FlexWebServiceClient):
+        async def fetch_statement(self, query_id: str, *, token: str | None = None) -> bytes:
+            lock_events.append(("flex_fetch", lock_held))
+            return xml_bytes
+
+    orig_req_exec = fake_ib.reqExecutionsAsync
+
+    async def _tracked_exec(exec_filter: Any = None) -> list[Any]:
+        lock_events.append(("gateway_exec", lock_held))
+        return await orig_req_exec(exec_filter)
+
+    monkeypatch.setattr(fake_ib, "reqExecutionsAsync", _tracked_exec)
+
+    svc = LedgerService(
+        settings=cfg,
+        repo=repo,
+        broker_client=broker,
+        flex_client=_RecordingFlexClient(token="secret-tok-xyz", sleep=noop_sleep),
+        now_fn=lambda: ts,
+        sleep=noop_sleep,
+        runner=_spy_runner,
+        refresh_acquire=_acquire,
+        refresh_release=_release,
+    )
+
+    res = run_coro(svc.sync_ledger(mode="full"))
+    assert res.gateway_synced is True
+    assert not lock_held
+    # Flex HTTPS fetch ran BEFORE refresh_lock was acquired; Gateway sync ran WITH it held.
+    assert ("flex_fetch", False) in lock_events
+    assert ("gateway_exec", True) in lock_events
+    assert lock_events.index(("flex_fetch", False)) < lock_events.index(
+        ("acquire:ledger:sync", True)
+    )
+    assert lock_events[-1] == ("release", False)
+    # Offloaded: has_existing_history + parse_flex + upsert_executions + positions + save_sync_state
+    assert runner_calls >= 5
+
+    # refresh_open_mtm also offloads position loading & validation
+    before_mtm = runner_calls
+    mtm_res = run_coro(svc.refresh_open_mtm())
+    assert mtm_res.refreshed_count == 1
+    assert runner_calls == before_mtm + 1
+
+    # If Flex fails, refresh_lock is never acquired at all.
+    lock_events.clear()
+
+    class _FailingFlexClient(FlexWebServiceClient):
+        async def fetch_statement(self, query_id: str, *, token: str | None = None) -> bytes:
+            lock_events.append(("flex_fail", lock_held))
+            raise FlexServiceError("Flex upstream 503")
+
+    svc_fail = LedgerService(
+        settings=cfg,
+        repo=repo,
+        broker_client=broker,
+        flex_client=_FailingFlexClient(token="secret-tok-xyz", sleep=noop_sleep),
+        now_fn=lambda: ts,
+        sleep=noop_sleep,
+        runner=_spy_runner,
+        refresh_acquire=_acquire,
+        refresh_release=_release,
+    )
+    with pytest.raises(FlexServiceError, match="503"):
+        run_coro(svc_fail.sync_ledger(mode="full"))
+    assert lock_events == [("flex_fail", False)]
+    assert not lock_held

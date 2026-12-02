@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import logging
 import urllib.error
 import urllib.request
@@ -100,7 +101,13 @@ def fetch_elbstream_logo(
                 continue
             logger.debug("upstream logo HTTP %s for %s", exc.code, symbol)
             return UpstreamFetchResult(status="error")
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+        ) as exc:
             logger.debug("upstream logo fetch error for %s (%s): %s", symbol, fmt, exc)
             return UpstreamFetchResult(status="error")
     return UpstreamFetchResult(status="not_found" if saw_not_found else "error")

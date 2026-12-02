@@ -985,3 +985,88 @@ def test_strategy_lab_and_event_mutation_hooks_sync_corridor() -> None:
         """
     )
     assert result["ok"] is True
+
+
+def test_corridor_stop_dispatches_lock_released_and_uses_conn_close() -> None:
+    result = _run_node_scenario(
+        """
+        const dispatchedEvents = [];
+        const origDispatch = document.dispatchEvent;
+        document.dispatchEvent = (ev) => {
+          if (ev && ev.type) dispatchedEvents.push(ev.type);
+          return origDispatch.call(document, ev);
+        };
+
+        const { state } = await import(modUrl("state.js"));
+        const corridor = await import(modUrl("corridor.js"));
+
+        const data = makeSampleChainData();
+        state.workspaceMode = "desk";
+        state.ticker = "NVDA";
+        state.snapshotId = "snap-001";
+        state.chainData = data;
+        corridor.syncCorridorFromChain(data);
+
+        let resolveStopPost;
+        nextFetchImpl = async (url, init) => {
+          const u = String(url);
+          fetchCalls.push({ url: u, init: init || {} });
+          if (u === "/api/corridor/stop") {
+            return await new Promise((res) => {
+              resolveStopPost = () => res({ ok: true, status: 200, text: async () => "{}" });
+            });
+          }
+          return { ok: true, status: 200, text: async () => "{}" };
+        };
+
+        await corridor.startCorridorStream();
+        assert.equal(eventSources.length, 1);
+        const conn = state.corridorStreamSource;
+        assert.equal(typeof conn.isClosed, "function");
+        assert.equal(conn.isClosed(), false);
+        assert.equal(eventSources[0].closed, false);
+
+        dispatchedEvents.length = 0;
+        corridor.stopCorridorStream({ silent: true });
+        // Wrapper closed synchronously; ibkr:lock-released fires once postCorridorStop resolves
+        assert.equal(conn.isClosed(), true);
+        assert.equal(eventSources[0].closed, true);
+        assert.equal(state.corridorStreamSource, null);
+        assert.equal(dispatchedEvents.includes("ibkr:lock-released"), false);
+
+        resolveStopPost();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(dispatchedEvents.includes("ibkr:lock-released"), true);
+
+        // One-shot refresh ignores stale response after ticker switches
+        let resolveOneShot;
+        nextFetchImpl = async (url) => {
+          if (String(url) === "/api/corridor/quotes") {
+            return await new Promise((res) => {
+              resolveOneShot = () =>
+                res({
+                  ok: true,
+                  status: 200,
+                  text: async () => JSON.stringify({
+                    ...corridor.buildLocalCorridorPreview(data),
+                    ticker: "NVDA",
+                    mode: "ONE_SHOT",
+                    subscribed_count: 5,
+                  }),
+                });
+            });
+          }
+          return { ok: true, status: 200, text: async () => "{}" };
+        };
+        const pOneShot = corridor.refreshCorridorQuotesOneShot();
+        state.ticker = "MSFT";
+        state.snapshotId = "snap-msft";
+        resolveOneShot();
+        await pOneShot;
+        assert.notEqual(state.corridorFrame.mode, "ONE_SHOT");
+        assert.equal(state.corridorBusy, false);
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True

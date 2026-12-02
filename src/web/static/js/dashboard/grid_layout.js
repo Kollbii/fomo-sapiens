@@ -1,6 +1,7 @@
 /* IBKR Options Analyzer dashboard — Snap-to-grid panel resizing and Plotly resize scheduling. */
 
 import {
+  GRID_LAYOUT_KEY,
   readJsonPref,
   removePref,
   writeJsonPref,
@@ -11,7 +12,7 @@ export { schedulePlotlyResize };
 
 var SNAP_COLS = [4, 6, 8, 12];
 var SNAP_HEIGHTS = [290, 350, 410, 470, 530, 590, 650, 720, 800, 880, 960, 1080];
-var GRID_LAYOUT_KEY = "ibkr_chart_grid_layout_v1";
+var savedLayout = {};
 
 function readGridLayoutPrefs() {
   var parsed = readJsonPref(GRID_LAYOUT_KEY, null);
@@ -41,6 +42,38 @@ function applyCardSpanClass(card, span) {
   });
   if (span) {
     card.classList.add("panel-card--span-" + span);
+  }
+}
+
+function cardSpanValue(card) {
+  for (var s = 0; s < SNAP_COLS.length; s++) {
+    if (card.classList.contains("panel-card--span-" + SNAP_COLS[s])) {
+      return SNAP_COLS[s];
+    }
+  }
+  return 6;
+}
+
+function updateCardSpanButton(card) {
+  var btn = card.querySelector(".panel-span-btn");
+  if (btn) {
+    btn.textContent = cardSpanValue(card) + "/12";
+  }
+}
+
+function resizeCardCharts(card, withDelay) {
+  if (!card || !card.querySelectorAll) return;
+  var canvases = card.querySelectorAll(".chart-canvas");
+  if (!canvases || !canvases.length) return;
+  for (var i = 0; i < canvases.length; i++) {
+    schedulePlotlyResize(canvases[i]);
+  }
+  if (withDelay) {
+    window.setTimeout(function () {
+      for (var j = 0; j < canvases.length; j++) {
+        schedulePlotlyResize(canvases[j]);
+      }
+    }, 60);
   }
 }
 
@@ -78,23 +111,7 @@ export function initChartResizeHandling() {
     return canvas && canvas.id ? canvas.id : "panel-" + idx;
   }
 
-  var savedLayout = readGridLayoutPrefs();
-
-  function cardSpanValue(card) {
-    for (var s = 0; s < SNAP_COLS.length; s++) {
-      if (card.classList.contains("panel-card--span-" + SNAP_COLS[s])) {
-        return SNAP_COLS[s];
-      }
-    }
-    return 6;
-  }
-
-  function updateCardSpanButton(card) {
-    var btn = card.querySelector(".panel-span-btn");
-    if (btn) {
-      btn.textContent = cardSpanValue(card) + "/12";
-    }
-  }
+  savedLayout = readGridLayoutPrefs();
 
   function snapCardToGrid(card, key, measuredWidth, measuredHeight) {
     var snap = computeTargetSnap(gridEl, measuredWidth, measuredHeight);
@@ -109,21 +126,14 @@ export function initChartResizeHandling() {
     savedLayout[key] = { span: snap.span, height: snap.height };
     writeGridLayoutPrefs(savedLayout);
 
-    var canvasEl = card.querySelector(".chart-canvas");
-    if (canvasEl) {
-      schedulePlotlyResize(canvasEl);
-      window.setTimeout(function () {
-        schedulePlotlyResize(canvasEl);
-      }, 60);
-    }
+    resizeCardCharts(card, true);
   }
 
   var observer =
     typeof window.ResizeObserver !== "undefined"
       ? new window.ResizeObserver(function (entries) {
           for (var i = 0; i < entries.length; i++) {
-            var canvas = entries[i].target.querySelector(".chart-canvas");
-            if (canvas) schedulePlotlyResize(canvas);
+            resizeCardCharts(entries[i].target, false);
           }
         })
       : null;
@@ -167,7 +177,6 @@ export function initChartResizeHandling() {
         observer.observe(card);
       }
 
-      var canvasEl = card.querySelector(".chart-canvas");
       var titleEl = card.querySelector(".panel-title");
 
       // Clickable grid width cycle badge ([6/12] -> 8/12 -> 12/12 -> 4/12 -> 6/12)
@@ -198,12 +207,7 @@ export function initChartResizeHandling() {
           applyCardSpanClass(card, nextSpan);
           updateCardSpanButton(card);
           writeGridLayoutPrefs(savedLayout);
-          if (canvasEl) {
-            schedulePlotlyResize(canvasEl);
-            window.setTimeout(function () {
-              schedulePlotlyResize(canvasEl);
-            }, 60);
-          }
+          resizeCardCharts(card, true);
         });
         titleEl.appendChild(spanBtn);
         updateCardSpanButton(card);
@@ -272,7 +276,7 @@ export function initChartResizeHandling() {
           "data-snap-hint",
           "Snap " + preview.span + "/12 col • " + preview.height + "px"
         );
-        if (canvasEl) schedulePlotlyResize(canvasEl);
+        resizeCardCharts(card, false);
       });
 
       function endHandleDrag(ev) {
@@ -302,7 +306,7 @@ export function initChartResizeHandling() {
           card.removeAttribute("data-snap-hint");
           savedLayout[key] = { span: cardSpanValue(card), height: heightSnap };
           writeGridLayoutPrefs(savedLayout);
-          if (canvasEl) schedulePlotlyResize(canvasEl);
+          resizeCardCharts(card, false);
         } else {
           snapCardToGrid(card, key, measuredW, measuredH);
         }
@@ -327,12 +331,7 @@ export function initChartResizeHandling() {
           updateCardSpanButton(card);
           delete savedLayout[key];
           writeGridLayoutPrefs(savedLayout);
-          if (canvasEl) {
-            schedulePlotlyResize(canvasEl);
-            window.setTimeout(function () {
-              schedulePlotlyResize(canvasEl);
-            }, 60);
-          }
+          resizeCardCharts(card, true);
         });
       }
     })(cards[i], i);
@@ -340,6 +339,7 @@ export function initChartResizeHandling() {
 }
 
 export function resetAllGridLayouts() {
+  savedLayout = {};
   removePref(GRID_LAYOUT_KEY);
   if (typeof document === "undefined") return;
   var cards = document.querySelectorAll(".chart-grid .panel-card");
@@ -352,18 +352,7 @@ export function resetAllGridLayouts() {
     card.removeAttribute("data-snap-hint");
     var defSpan = card.dataset && card.dataset.defaultSpan ? Number(card.dataset.defaultSpan) : null;
     applyCardSpanClass(card, defSpan);
-    var spanBtn = card.querySelector(".panel-span-btn");
-    if (spanBtn) {
-      var colCount = 6;
-      for (var c = 0; c < SNAP_COLS.length; c++) {
-        if (card.classList.contains("panel-card--span-" + SNAP_COLS[c])) {
-          colCount = SNAP_COLS[c];
-          break;
-        }
-      }
-      spanBtn.textContent = "[" + colCount + "/12]";
-    }
-    var canvasEl = card.querySelector(".chart-canvas");
-    if (canvasEl) schedulePlotlyResize(canvasEl);
+    updateCardSpanButton(card);
+    resizeCardCharts(card, false);
   }
 }

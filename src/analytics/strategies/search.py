@@ -215,7 +215,10 @@ def _pairs_for_vertical(
                 and _width_ok(l_row.strike, s.strike, max_width)
                 and _short_delta_ok(s, filters)
             ],
-            key=lambda s: liquidity_score(s) - abs(abs(s.delta or 0.28) - 0.28) * 25.0,
+            key=lambda s: (
+                liquidity_score(s)
+                - abs(abs(s.delta if s.delta is not None else 0.28) - 0.28) * 25.0
+            ),
             reverse=True,
         )[:_MAX_WINGS_PER_SHORT]
         for s_row in shorts:
@@ -433,12 +436,18 @@ def search_best_strategy_candidate(
             back_c = [r for r in calls_all if r.expiry == back_exp and r.strike <= spot * 0.99]
             front_top = sorted(
                 front_c,
-                key=lambda r: liquidity_score(r) - abs((r.delta or 0.28) - 0.28) * 30.0,
+                key=lambda r: (
+                    liquidity_score(r)
+                    - abs((r.delta if r.delta is not None else 0.28) - 0.28) * 30.0
+                ),
                 reverse=True,
             )[:6]
             back_top = sorted(
                 back_c,
-                key=lambda r: liquidity_score(r) - abs((r.delta or 0.75) - 0.75) * 45.0,
+                key=lambda r: (
+                    liquidity_score(r)
+                    - abs((r.delta if r.delta is not None else 0.75) - 0.75) * 45.0
+                ),
                 reverse=True,
             )[:4]
             for l_row in back_top:

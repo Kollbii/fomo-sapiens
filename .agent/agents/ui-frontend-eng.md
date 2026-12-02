@@ -28,8 +28,10 @@ owns:
   - tests/unit/test_backtest_ui_js.py
   - tests/unit/test_workspace_ui_js.py
   - tests/unit/test_ledger_ui_js.py
+  - tests/unit/test_screener_ui_js.py
   - tests/unit/test_settings_drawer_js.py
   - tests/unit/test_ui_integrity.py
+  - tests/unit/test_web_errors_and_messages.py
 reads:
   - docs/UI_UX_GUIDELINES.md (the UI contract — tokens, layout rows, behavioral rules; always)
   - docs/reference/IMPLEMENTATION_NOTES.md §5.1 (only the row you are changing)

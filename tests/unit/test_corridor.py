@@ -1001,3 +1001,99 @@ def test_prepare_contracts_handles_partial_none_without_shifting_or_duplicating(
     ]
     assert [q.strike for q in res.quotes] == [90.0, 95.0, 100.0, 105.0]
     assert len(fake_ib.cancelled) == len(fake_ib.subscribed)
+
+
+def test_corridor_link_watch_aborts_subscribe_and_stream_on_upstream_loss() -> None:
+    def _spec(strike: float, conid: int) -> CorridorContractSpec:
+        return CorridorContractSpec(
+            option_conid=conid,
+            symbol="NVDA",
+            expiry="2026-12-18",
+            ib_expiry="20261218",
+            dte=37,
+            strike=strike,
+            right="P" if strike < 100.0 else "C",
+            zone="PUT_WALL" if strike < 100.0 else "CALL_WALL",
+            is_put_wall=strike == 95.0,
+            is_call_wall=strike == 105.0,
+            is_strategy_leg=False,
+            cached_bid=2.0,
+            cached_ask=2.2,
+            cached_mid=2.1,
+            cached_last=2.1,
+            cached_close=2.0,
+            cached_volume=10,
+            cached_open_interest=50,
+            cached_iv=0.4,
+            cached_delta=-0.3 if strike < 100.0 else 0.3,
+            cached_gamma=0.02,
+            cached_theta=-0.04,
+            cached_vega=0.1,
+            cached_greeks_source="IBKR_MODEL",
+        )
+
+    # 1. Upstream 2110 during subscribe_lines burst sleep aborts remaining lines and cleans up.
+    specs_25 = tuple(_spec(80.0 + i, 20_000 + i) for i in range(25))
+    selection_25 = CorridorSelection(
+        ticker="NVDA",
+        underlying_conid=4815,
+        underlying_price=100.0,
+        target_expiry="2026-12-18",
+        target_dte=37,
+        window_strikes=10,
+        max_contracts=88,
+        primary_put_wall=95.0,
+        primary_call_wall=105.0,
+        wall_basis="OPEN_INTEREST",
+        atm_strike=100.0,
+        specs=specs_25,
+    )
+    fake_ib = _FakeIB()
+
+    async def _drop_on_burst(_sec: float) -> None:
+        fake_ib.errorEvent.emit(-1, 2110, "Connectivity broken", None)
+
+    client = IBKRBrokerClient(Settings(), ib_factory=lambda: fake_ib)
+    service = CorridorQuoteService(client, sleep=_drop_on_burst)
+    with pytest.raises(GatewayConnectionError, match=r"corridor quote subscription.*2110"):
+        run_coro(service.fetch_corridor_quotes(selection_25, snapshot_id="NVDA_20261111_160000"))
+    # 1 spot + 19 options = 20 lines opened before the first burst pause at sent == 20.
+    assert len(fake_ib.subscribed) == PAGE_PACING_CHUNK_SIZE
+    assert len(fake_ib.cancelled) == PAGE_PACING_CHUNK_SIZE
+    assert service.active_stream_count == 0
+
+    # 2. Upstream 2110 while streaming raises GatewayConnectionError on the next stream tick.
+    small_sel = CorridorSelection(
+        ticker="NVDA",
+        underlying_conid=4815,
+        underlying_price=100.0,
+        target_expiry="2026-12-18",
+        target_dte=37,
+        window_strikes=2,
+        max_contracts=10,
+        primary_put_wall=95.0,
+        primary_call_wall=105.0,
+        wall_basis="OPEN_INTEREST",
+        atm_strike=100.0,
+        specs=(_spec(95.0, 20_001), _spec(105.0, 20_002)),
+    )
+    fake_ib2 = _FakeIB()
+    client2 = IBKRBrokerClient(Settings(), ib_factory=lambda: fake_ib2)
+    service2 = CorridorQuoteService(client2, sleep=noop_sleep)
+
+    async def _drive_stream() -> None:
+        gen = service2.stream_corridor_quotes(
+            small_sel, snapshot_id="NVDA_20261111_160000", poll_interval_sec=0.05
+        )
+        try:
+            frame1 = await anext(gen)
+            assert frame1.sequence == 1
+            fake_ib2.errorEvent.emit(-1, 2110, "Connectivity broken", None)
+            await anext(gen)
+        finally:
+            await gen.aclose()
+
+    with pytest.raises(GatewayConnectionError, match=r"live corridor stream.*2110"):
+        run_coro(_drive_stream())
+    assert len(fake_ib2.cancelled) == len(fake_ib2.subscribed)
+    assert service2.active_stream_count == 0

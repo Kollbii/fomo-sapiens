@@ -536,3 +536,69 @@ def test_corridor_stream_gateway_timeout_emits_gateway_timeout_error() -> None:
     assert "not answering" in timeout["message"]
     offline = run_virtual_loop(_events(GatewayConnectionError("lost")))
     assert offline["error_code"] == "GATEWAY_OFFLINE"
+
+
+def test_corridor_stream_sanitizes_unexpected_error_and_priority_legs_returns_invalid_request(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from src.services.error_messages import GENERIC_ERROR_CODE, GENERIC_ERROR_MESSAGE
+
+    class _FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    async def _boom_gen() -> AsyncIterator[Any]:
+        raise RuntimeError("SECRET_TOKEN=xyz123 C:\\Users\\leak")
+        yield  # pragma: no cover
+
+    class _BoomSvc:
+        settings = Settings()
+
+        async def open_corridor_stream(self, *_a: Any, **_k: Any) -> AsyncIterator[Any]:
+            return _boom_gen()
+
+    async def _read_err() -> dict[str, Any]:
+        resp = await api_corridor_stream(
+            request=_FakeRequest(),  # type: ignore[arg-type]
+            ticker="NVDA",
+            snapshot_id=None,
+            target_expiry=None,
+            window_strikes=2,
+            max_contracts=30,
+            priority_legs=None,
+            max_frames=None,
+            svc=_BoomSvc(),  # type: ignore[arg-type]
+        )
+        chunks = [c async for c in resp.body_iterator]
+        raw = chunks[0].decode("utf-8") if isinstance(chunks[0], bytes) else str(chunks[0])
+        ev, data = _parse_sse_block(raw)
+        assert ev == "error"
+        return data
+
+    err_payload = run_virtual_loop(_read_err())
+    assert err_payload["error_code"] == GENERIC_ERROR_CODE
+    assert err_payload["status"] == 500
+    assert err_payload["message"] == GENERIC_ERROR_MESSAGE
+    assert "SECRET_TOKEN" not in json.dumps(err_payload)
+
+    app, _repo, _mock_ib = _build_corridor_test_app(tmp_path, offline=True)
+
+    async def _bad_priority_legs() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                return (
+                    await client.get("/api/corridor/stream/NVDA?priority_legs=badformat"),
+                    await client.get("/api/corridor/stream/NVDA?priority_legs=2026-12-19|abc|P"),
+                    await client.get("/api/corridor/stream/NVDA?priority_legs=2026-12-19|110|X"),
+                )
+
+    for resp in run_virtual_loop(_bad_priority_legs()):
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["error_code"] == "INVALID_REQUEST"
+        assert body["detail"] == body["message"]

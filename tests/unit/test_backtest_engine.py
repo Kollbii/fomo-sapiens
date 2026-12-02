@@ -26,6 +26,9 @@ from src.analytics.backtest import (
     run_single_trade_replay,
     run_systematic_backtest,
 )
+from src.analytics.backtest.context import BarContext
+from src.analytics.backtest.fast_cache import FastBarCache
+from src.analytics.backtest.rules import select_short_option_candidate
 from src.analytics.strategies.models import StrategyLegInput
 from src.core.exceptions import BacktestValidationError, InvalidTickerError
 from src.storage.backtest_store import NO_USABLE_DAILY_SNAPSHOT, DailyChainBar
@@ -2169,3 +2172,49 @@ def test_covered_call_negative_equity_caps_drawdown_pct_and_flags_capital_deplet
     assert res.summary.max_drawdown_pct == pytest.approx(100.0)
     assert res.summary.max_drawdown_dollars == pytest.approx(pt2.drawdown_dollars)
     assert any("CAPITAL_DEPLETED" in note for note in res.notes)
+
+
+def test_select_short_option_candidate_handles_invalid_chain_from_fast_cache() -> None:
+    d0 = datetime(2026, 11, 6, 20, 0, tzinfo=UTC)
+    exp_front = "2026-12-18"
+    bad_df = _make_chain_df(
+        snapshot_id="bad0",
+        ts_utc=d0,
+        market_date="2026-11-06",
+        spot=100.0,
+        expiries=((exp_front, 42),),
+    ).with_columns(pl.lit(0.0).alias("underlying_price"))
+    bar = _bar("bad0", d0, "2026-11-06", bad_df, spot=0.0)
+    cache = FastBarCache.from_bars([bar])
+    cfg = BacktestConfig(strategy_kind="COVERED_CALL", target_dte_min=30, target_dte_max=60)
+    ctx = BarContext(
+        spot=100.0,
+        spot_source="LAST",
+        market_data_type=3,
+        quote_coverage=1.0,
+        flags=(),
+        bar_reliable=True,
+    )
+
+    entry, notes, skip_reason = select_short_option_candidate(
+        bar,
+        ctx,
+        cfg,
+        right="C",
+        fast_cache=cache,
+        bar_idx=0,
+    )
+    assert entry is None
+    assert skip_reason == "INVALID_CHAIN"
+    assert notes and "Invalid underlying_price" in notes[0]
+
+    with pytest.raises(BacktestValidationError, match="Invalid underlying_price"):
+        select_short_option_candidate(
+            bar,
+            ctx,
+            cfg,
+            right="C",
+            raise_on_error=True,
+            fast_cache=cache,
+            bar_idx=0,
+        )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from src.analytics.backtest.cohorts import (
@@ -62,6 +64,8 @@ def _append_stitched_returns(
     eq, peak, max_dd_pct, initial_capital = state
     for idx, entry in enumerate(cache.entries):
         r = float(returns[idx]) if idx < len(returns) else 0.0
+        if not math.isfinite(r):
+            r = 0.0
         eq = max(0.0, eq * (1.0 + max(-0.9999, r)))
         eq_r = finite_float(eq, 2)
         peak = max(peak, eq_r)

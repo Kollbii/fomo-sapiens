@@ -655,6 +655,8 @@ export async function refreshCorridorQuotesOneShot() {
     }
     return;
   }
+  var reqTicker = state.ticker;
+  var reqSnap = state.snapshotId || "";
   state.corridorBusy = true;
   if (dom.corridorRefreshBtn) {
     dom.corridorRefreshBtn.disabled = true;
@@ -671,17 +673,29 @@ export async function refreshCorridorQuotesOneShot() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        ticker: state.ticker,
-        snapshot_id: state.snapshotId || null,
+        ticker: reqTicker,
+        snapshot_id: reqSnap || null,
         target_expiry: expVal,
         window_strikes: winVal,
         max_contracts: maxContracts,
         priority_legs: corridorPriorityLegsList(),
       }),
     });
+    if (
+      state.ticker !== reqTicker ||
+      (reqSnap && state.snapshotId && state.snapshotId !== reqSnap)
+    ) {
+      return;
+    }
     if (res.ok && res.body) {
       applyCorridorFrame(res.body, { mergeIntoChain: true, bypassAutoThrottle: true });
       await fetchStatus();
+      if (
+        state.ticker !== reqTicker ||
+        (reqSnap && state.snapshotId && state.snapshotId !== reqSnap)
+      ) {
+        return;
+      }
       if (res.body.notices && res.body.notices.length) {
         showBanner("info", res.body.notices.join(" "));
       }
@@ -694,7 +708,7 @@ export async function refreshCorridorQuotesOneShot() {
           res.textSnippet || "IBKR Gateway is offline. Preserving cached corridor view."
         ),
         {
-          ticker: state.ticker,
+          ticker: reqTicker,
           phase: "CORRIDOR",
           status: res.status,
           elapsedMs: res.elapsedMs,
@@ -706,7 +720,7 @@ export async function refreshCorridorQuotesOneShot() {
         "warn",
         extractApiErrorMessage(res.body, res.textSnippet || "Corridor quotes pull failed."),
         {
-          ticker: state.ticker,
+          ticker: reqTicker,
           phase: "CORRIDOR",
           status: res.status,
           elapsedMs: res.elapsedMs,
@@ -715,8 +729,14 @@ export async function refreshCorridorQuotesOneShot() {
       );
     }
   } catch (err) {
+    if (
+      state.ticker !== reqTicker ||
+      (reqSnap && state.snapshotId && state.snapshotId !== reqSnap)
+    ) {
+      return;
+    }
     showBanner("error", "Corridor quote request failed.", {
-      ticker: state.ticker,
+      ticker: reqTicker,
       phase: "CORRIDOR",
       elapsedMs: err && err.elapsedMs,
       detail: err && err.message ? err.message : String(err || ""),
@@ -771,7 +791,11 @@ export function stopCorridorStream(options) {
     state.corridorStreamSource = null;
   }
   if (wasActive && !opts.skipRemoteStop) {
-    postCorridorStop();
+    postCorridorStop().then(function () {
+      if (typeof document !== "undefined") {
+        document.dispatchEvent(new Event("ibkr:lock-released"));
+      }
+    });
   }
   updateCorridorStatusUI(state.corridorFrame, opts.modeLabel || null);
   if (wasActive) {
@@ -839,7 +863,7 @@ export async function startCorridorStream() {
     frame: function (ev) {
       if (
         !state.corridorStreaming ||
-        state.corridorStreamSource !== conn.source ||
+        state.corridorStreamSource !== conn ||
         state.corridorStreamEpoch !== myEpoch
       ) {
         return;
@@ -855,7 +879,7 @@ export async function startCorridorStream() {
       }
     },
     error: function (ev) {
-      if (state.corridorStreamSource !== conn.source || state.corridorStreamEpoch !== myEpoch) {
+      if (state.corridorStreamSource !== conn || state.corridorStreamEpoch !== myEpoch) {
         return;
       }
       if (ev && ev.data) {
@@ -874,7 +898,7 @@ export async function startCorridorStream() {
     onError: function () {
       if (
         !state.corridorStreaming ||
-        state.corridorStreamSource !== conn.source ||
+        state.corridorStreamSource !== conn ||
         state.corridorStreamEpoch !== myEpoch
       ) {
         return;
@@ -889,7 +913,7 @@ export async function startCorridorStream() {
       );
     },
   });
-  state.corridorStreamSource = conn.source;
+  state.corridorStreamSource = conn;
 }
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {

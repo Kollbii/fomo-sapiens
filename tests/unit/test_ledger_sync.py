@@ -12,9 +12,10 @@ import pytest
 from ib_async import CommissionReport, Contract, Execution, ExecutionFilter, Fill, Position
 
 from src.broker.client import IBKRBrokerClient
+from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.broker.ledger_sync import fetch_gateway_ledger, refresh_open_option_marks
 from src.core.config import IBKRSettings, LedgerSettings, Settings
-from src.core.exceptions import ConfigurationError, PacingViolationError
+from src.core.exceptions import ConfigurationError, GatewayConnectionError, PacingViolationError
 from src.storage.ledger_schema import LedgerPositionRow
 from tests.support.aio import noop_sleep, run_coro
 from tests.support.ib_fakes import FakeEvent
@@ -388,7 +389,7 @@ def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
     assert len(fake_ib.subscribed) == 60
     assert len(fake_ib.cancelled) == 60
     assert all(args[1:] == ("", False, False) for args in fake_ib.subscribed)
-    assert sleeps.count(0.01) >= 2  # yielded every 20 subscriptions & cancellations
+    assert sleeps.count(PAGE_PACING_PAUSE_SEC) == 4  # 2 subscribe + 2 cancel bursts (every 20)
 
     # Type 3 -> 4 fallback when Type 3 quotes are empty
     fake_ib2 = _FakeLedgerIB()
@@ -691,3 +692,49 @@ def test_fetch_gateway_ledger_tags_overnight_assignments_exercises_and_expiratio
     assert len(execs_no_stk) == 1
     assert execs_no_stk[0].event_code == "ASSIGNED"
     assert execs_no_stk[0].open_close == "C"
+
+
+def test_refresh_open_option_marks_aborts_burst_and_poll_on_upstream_link_loss() -> None:
+    # 1. Upstream 2110 emitted during burst pacing sleep stops further reqMktData & cancels all.
+    fake_ib = _FakeLedgerIB()
+    fake_ib.ticker_factory = lambda contract, _md: SimpleNamespace(
+        contract=contract, bid=2.0, ask=2.2
+    )
+    broker = IBKRBrokerClient(_settings(enabled=True, mode="DELAYED"), ib_factory=lambda: fake_ib)
+    positions_25 = [_make_pos(720000 + i, i + 1) for i in range(25)]
+    sleeps: list[float] = []
+
+    async def _drop_on_burst_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        if len(sleeps) == 1:
+            fake_ib.errorEvent.emit(-1, 2110, "Connectivity between IB and TWS has been lost", None)
+
+    with pytest.raises(GatewayConnectionError, match=r"ledger mark refresh.*2110"):
+        run_coro(refresh_open_option_marks(broker, positions_25, sleep=_drop_on_burst_sleep))
+    assert sleeps == [PAGE_PACING_PAUSE_SEC]
+    assert len(fake_ib.subscribed) == 20
+    assert len(fake_ib.cancelled) == 20
+
+    # 2. Upstream 2110 emitted during poll_until aborts polling early and still cancels 100%.
+    fake_ib2 = _FakeLedgerIB()
+    fake_ib2.ticker_factory = lambda contract, _md: SimpleNamespace(
+        contract=contract, bid=-1.0, ask=-1.0
+    )
+    broker2 = IBKRBrokerClient(_settings(enabled=True, mode="DELAYED"), ib_factory=lambda: fake_ib2)
+    poll_sleeps = 0
+
+    async def _drop_on_poll(_sec: float) -> None:
+        nonlocal poll_sleeps
+        poll_sleeps += 1
+        if poll_sleeps == 1:
+            fake_ib2.errorEvent.emit(-1, 2110, "Connectivity broken", None)
+
+    with pytest.raises(GatewayConnectionError, match=r"ledger mark refresh.*2110"):
+        run_coro(
+            refresh_open_option_marks(
+                broker2, [_make_pos(730001, 1), _make_pos(730002, 2)], sleep=_drop_on_poll
+            )
+        )
+    assert poll_sleeps == 1
+    assert len(fake_ib2.subscribed) == 2
+    assert len(fake_ib2.cancelled) == 2

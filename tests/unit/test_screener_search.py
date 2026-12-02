@@ -27,7 +27,8 @@ from src.analytics.strategies import (
     rank_score_for_objective,
     search_best_strategy_candidate,
 )
-from src.analytics.strategies.chain import prepare_rows
+from src.analytics.strategies.chain import PreparedRow, prepare_rows
+from src.analytics.strategies.search import _pairs_for_vertical
 from src.analytics.walls import compute_walls
 from src.core.config import Settings, WatchlistSettings
 from src.services.analyzer import AnalyzerService
@@ -363,3 +364,141 @@ def test_screener_service_exposes_held_shares_badge(tmp_path: Path) -> None:
     assert row.desk_score is not None
     assert row.vol_context is not None
     assert row.min_leg_volume is not None and row.min_leg_volume > 0
+
+
+def test_search_treats_zero_delta_distinctly_from_none() -> None:
+    """Valid `delta == 0.0` contracts must not fall back to 0.28 or 0.75 via `or`."""
+
+    def _row(
+        strike: float,
+        delta: float | None,
+        *,
+        expiry: str = "2026-12-19",
+        dte: int = 38,
+        mid: float = 2.0,
+    ) -> PreparedRow:
+        return PreparedRow(
+            expiry=expiry,
+            dte=dte,
+            strike=strike,
+            right="C",
+            bid=round(mid - 0.05, 2),
+            ask=round(mid + 0.05, 2),
+            mid=mid,
+            spread_pct=5.0,
+            iv=0.35,
+            delta=delta,
+            gamma=0.02,
+            theta=-0.03,
+            vega=0.10,
+            open_interest=500,
+            volume=150,
+            option_conid=int(strike * 100),
+            last=mid,
+            close=mid,
+        )
+
+    filters = StrategyCandidateFilters()
+    # Debit vertical (`BULL_CALL_SPREAD`): 5 deep-OTM shorts with delta=0.0 must not
+    # outrank a 0.25-delta short.
+    exp_calls = [
+        _row(100.0, 0.55, mid=5.0),
+        _row(110.0, 0.25, mid=2.0),
+        _row(115.0, 0.0, mid=0.5),
+        _row(120.0, 0.0, mid=0.4),
+        _row(125.0, 0.0, mid=0.3),
+        _row(130.0, 0.0, mid=0.2),
+        _row(135.0, 0.0, mid=0.1),
+    ]
+    pairs = _pairs_for_vertical(
+        exp_calls, kind="BULL_CALL_SPREAD", spot=100.0, wall=115.0, filters=filters
+    )
+    assert pairs
+    # First pair's short leg must be the 0.25-delta strike (110.0),
+    # not a delta=0.0 strike masquerading as 0.28.
+    first_short = pairs[0][0][1][1]
+    assert first_short.strike == 110.0
+    assert first_short.delta == 0.25
+
+    # Diagonal spread: 6 front-month delta=0.0 calls and 4 back-month delta=0.0 calls
+    # must not outrank genuine ~0.28 front / ~0.75 back candidates when building groups.
+    base_df = _chain(spot=100.0, expiries=[("2026-12-19", 38), ("2027-01-16", 66)])
+
+    def _quote_fields(mid_val: float) -> dict[str, Any]:
+        return {
+            "bid": round(mid_val * 0.95, 2),
+            "ask": round(mid_val * 1.05, 2),
+            "mid": round(mid_val, 2),
+            "mark_price": round(mid_val, 2),
+            "open_interest": 1_000,
+            "volume": 500,
+        }
+
+    patched_rows: list[dict[str, Any]] = []
+    for raw in base_df.to_dicts():
+        row_d = dict(raw)
+        if row_d["right"] == "C":
+            if row_d["expiry"] == "2026-12-19" and row_d["strike"] >= 100.0:
+                if math.isclose(row_d["strike"], 110.0):
+                    row_d["delta"] = 0.26
+                    row_d.update(_quote_fields(4.0))
+                else:
+                    row_d["delta"] = 0.0
+                    row_d.update(_quote_fields(0.5))
+            elif row_d["expiry"] == "2027-01-16" and row_d["strike"] <= 95.0:
+                if math.isclose(row_d["strike"], 90.0):
+                    row_d["delta"] = 0.74
+                    row_d.update(_quote_fields(5.0))
+                else:
+                    row_d["delta"] = 0.0
+                    row_d.update(_quote_fields(15.0))
+        patched_rows.append(row_d)
+    diag_df = pl.DataFrame(patched_rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
+    # Add extra zero-delta strikes on both sides so [:6] / [:4] truncation
+    # would drop 110C / 90C if 0.0 fell back to 0.28 / 0.75.
+    extra_rows: list[dict[str, Any]] = []
+    conid_extra = 990_000
+    template = patched_rows[0]
+    for strike in (102.0, 104.0, 106.0, 108.0, 112.0, 114.0):
+        conid_extra += 1
+        extra_rows.append(
+            {
+                **template,
+                "option_conid": conid_extra,
+                "expiry": "2026-12-19",
+                "dte": 38,
+                "strike": strike,
+                "right": "C",
+                "delta": 0.0,
+                **_quote_fields(0.5),
+            }
+        )
+    for strike in (70.0, 75.0, 82.0, 84.0, 86.0):
+        conid_extra += 1
+        extra_rows.append(
+            {
+                **template,
+                "option_conid": conid_extra,
+                "expiry": "2027-01-16",
+                "dte": 66,
+                "strike": strike,
+                "right": "C",
+                "delta": 0.0,
+                **_quote_fields(15.0),
+            }
+        )
+    diag_full = pl.concat([diag_df, pl.DataFrame(extra_rows, schema=OPTION_CHAIN_POLARS_SCHEMA)])
+    # Ensure no duplicate (expiry, strike, right)
+    diag_full = diag_full.unique(subset=["expiry", "strike", "right"], keep="first")
+    walls = compute_walls(diag_full)
+    res = search_best_strategy_candidate(
+        diag_full,
+        kind="DIAGONAL_SPREAD",
+        walls_report=walls,
+        filters=StrategyCandidateFilters(min_ror_pct=0.0),
+        rank_by="ror",
+    )
+    assert res.evaluation is not None
+    # Verify our genuine 0.74-delta back leg & 0.26-delta front leg remained in the top slice
+    strikes_picked = sorted(leg.strike for leg in res.evaluation.legs)
+    assert strikes_picked == [90.0, 110.0]

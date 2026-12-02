@@ -31,6 +31,7 @@ from src.core.exceptions import (
 )
 from src.core.security import TickerValidator
 from src.core.time_utils import ensure_utc, normalize_iso_expiry, today_et_iso, utc_now_iso
+from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.ledger import LedgerService
 from src.services.paper_trades import PaperTradeService
 from src.services.schemas import ScreenerLiveStopReason
@@ -124,6 +125,7 @@ class RefreshCoordinator:
         ledger: LedgerService,
         screener_live_getter: Callable[[], ScreenerLiveService | None],
         broker_client: IBKRBrokerClient | None = None,
+        runner: BlockingRunner | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
@@ -134,6 +136,7 @@ class RefreshCoordinator:
         self.ledger = ledger
         self._screener_live_getter = screener_live_getter
         self.broker_client = broker_client
+        self.runner: BlockingRunner = runner or default_blocking_runner
         self.refresh_lock = asyncio.Lock()
         self.refresh_owner: str | None = None
         self.last_corridor_stop: dict[str, Any] | None = None
@@ -479,7 +482,9 @@ class RefreshCoordinator:
         self._require_refresh_lock("refresh_ticker_locked")
         symbol = self.validator.validate_selection(raw_ticker)
         market_date_iso = today_et_iso(self.fetcher.clock())
-        spot_envelope = self.historical_spot_envelope(symbol, market_date_iso)
+        spot_envelope = await self.runner(
+            lambda: self.historical_spot_envelope(symbol, market_date_iso)
+        )
         fetch_res = await self.fetcher.fetch_option_chain(
             symbol,
             range_pct=range_pct,
@@ -490,13 +495,20 @@ class RefreshCoordinator:
             spot_envelope=spot_envelope,
             progress=progress,
         )
-        outcome = self.save_fetch_result(symbol, fetch_res, partial_reason=None)
+        outcome = await self.runner(
+            lambda: self.save_fetch_result(symbol, fetch_res, partial_reason=None)
+        )
         if on_saved is not None:
             on_saved(outcome)
-        already_quoted = self.quoted_contract_keys_from_df(outcome.enriched)
-        ledger_specs = self.collect_unexpired_ledger_specs(
-            symbol, market_date_iso, exclude_keys=already_quoted
-        )
+
+        def _collect_extra_specs() -> tuple[set[tuple[str, float, str]], list[ExactContractSpec]]:
+            quoted = self.quoted_contract_keys_from_df(outcome.enriched)
+            specs = self.collect_unexpired_ledger_specs(
+                symbol, market_date_iso, exclude_keys=quoted
+            )
+            return quoted, specs
+
+        already_quoted, ledger_specs = await self.runner(_collect_extra_specs)
         _, quote_notices = await self.paper_trades.quote_active_trades_for_refresh(
             symbol,
             underlying_conid=outcome.plan.underlying.conid,
@@ -521,3 +533,14 @@ class RefreshCoordinator:
         if fetch_res.plan.underlying.symbol != symbol:
             raise RuntimeError("partial fetch progress belongs to another ticker")
         return self.save_fetch_result(symbol, fetch_res, partial_reason=reason)
+
+    async def save_partial_ticker_locked_async(
+        self,
+        raw_ticker: str,
+        progress: ChainFetchProgress,
+        reason: PartialReason,
+    ) -> TickerRefreshOutcome | None:
+        """Async wrapper running `save_partial_ticker_locked` off the event loop."""
+        return await self.runner(
+            lambda: self.save_partial_ticker_locked(raw_ticker, progress, reason)
+        )

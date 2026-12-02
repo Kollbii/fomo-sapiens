@@ -1026,6 +1026,8 @@ export async function autoBuildStrategy(presetKind, callOptions) {
     return;
   }
   var kind = presetKind && presetKind !== "CUSTOM" ? presetKind : "BULL_PUT_SPREAD";
+  var reqTicker = state.ticker;
+  var reqSnap = state.snapshotId || "";
   setActiveStrategyPresetUI(kind);
   var opts = strategyControlParams();
   var dteWin = parseDashboardDteWindow(dom.dteMaxSelect ? dom.dteMaxSelect.value : "120");
@@ -1035,8 +1037,8 @@ export async function autoBuildStrategy(presetKind, callOptions) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        ticker: state.ticker,
-        snapshot_id: state.snapshotId || null,
+        ticker: reqTicker,
+        snapshot_id: reqSnap || null,
         strategy_kind: kind,
         target_expiry: opts.targetExpiry,
         dte_min: dteWin.min,
@@ -1046,6 +1048,9 @@ export async function autoBuildStrategy(presetKind, callOptions) {
         qty_multiplier: opts.qty,
       }),
     });
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (res.ok && res.body && res.body.evaluations && res.body.evaluations.length) {
       renderStrategyEvaluation(res.body.evaluations[0]);
     } else if (!silent) {
@@ -1053,7 +1058,7 @@ export async function autoBuildStrategy(presetKind, callOptions) {
         "warn",
         extractApiErrorMessage(res.body, res.textSnippet || "Unable to auto-build strategy."),
         {
-          ticker: state.ticker,
+          ticker: reqTicker,
           phase: "STRATEGY_BUILD",
           status: res.status,
           elapsedMs: res.elapsedMs,
@@ -1062,9 +1067,12 @@ export async function autoBuildStrategy(presetKind, callOptions) {
       );
     }
   } catch (err) {
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (!silent) {
       showBanner("error", "Strategy auto-build request failed.", {
-        ticker: state.ticker,
+        ticker: reqTicker,
         phase: "STRATEGY_BUILD",
         elapsedMs: err && err.elapsedMs,
         detail: err && err.message ? err.message : String(err || ""),
@@ -1116,9 +1124,11 @@ export async function evaluateStrategyRequest(options) {
 
   var opts = strategyControlParams();
   var dteWin = parseDashboardDteWindow(dom.dteMaxSelect ? dom.dteMaxSelect.value : "120");
+  var reqTicker = state.ticker;
+  var reqSnap = state.snapshotId || "";
   var evalBody = {
-    ticker: state.ticker,
-    snapshot_id: state.snapshotId || null,
+    ticker: reqTicker,
+    snapshot_id: reqSnap || null,
     strategy_kind: state.strategyKind || "CUSTOM",
     target_expiry: opts.targetExpiry,
     legs: state.strategyLegs.map(function (l) {
@@ -1149,6 +1159,9 @@ export async function evaluateStrategyRequest(options) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(evalBody),
     });
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (res.ok && res.body) {
       state.corridorLastRepriceAt = Date.now();
       renderStrategyEvaluation(res.body);
@@ -1157,7 +1170,7 @@ export async function evaluateStrategyRequest(options) {
         "warn",
         extractApiErrorMessage(res.body, res.textSnippet || "Strategy evaluation failed."),
         {
-          ticker: state.ticker,
+          ticker: reqTicker,
           phase: "STRATEGY_EVAL",
           status: res.status,
           elapsedMs: res.elapsedMs,
@@ -1166,9 +1179,12 @@ export async function evaluateStrategyRequest(options) {
       );
     }
   } catch (err) {
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (!silent) {
       showBanner("error", "Strategy evaluation request failed.", {
-        ticker: state.ticker,
+        ticker: reqTicker,
         phase: "STRATEGY_EVAL",
         elapsedMs: err && err.elapsedMs,
         detail: err && err.message ? err.message : String(err || ""),
