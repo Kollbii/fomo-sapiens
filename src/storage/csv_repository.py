@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from src.core.config import PROJECT_ROOT, StorageSettings
 from src.core.exceptions import SnapshotNotFoundError, StorageSchemaError
 from src.core.security import TickerValidator
+from src.core.time_utils import utc_now_iso as _utc_now_iso
 from src.storage._atomic import (
     StatSig,
     atomic_copy_file,
@@ -46,10 +47,6 @@ def make_snapshot_id(ticker: str, ts: datetime) -> str:
     """`{TICKER}_{YYYYMMDD_HHMMSS}` in UTC."""
     symbol = TickerValidator.validate(ticker)
     return f"{symbol}_{ts.astimezone(UTC).strftime(SNAPSHOT_ID_TS_FORMAT)}"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _clone_snapshot_meta(meta: SnapshotMeta) -> SnapshotMeta:

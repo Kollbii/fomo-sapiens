@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="{{ default_theme | default('print') }}" data-workspace-mode="desk">
+<html lang="en" data-theme="{{ default_theme | default('print') }}" data-workspace-mode="screener" data-show-kpi-strip="false">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,18 +7,33 @@
   <script>
     (function () {
       try {
+        var root = document.documentElement;
+        var validModes = ["screener", "desk", "portfolio", "backtest", "all"];
+        var rawUnified = window.localStorage.getItem("ibkr_ui_settings_v1");
+        if (rawUnified) {
+          var parsed = JSON.parse(rawUnified);
+          if (parsed && typeof parsed === "object") {
+            if (parsed.theme === "print" || parsed.theme === "terminal") {
+              root.setAttribute("data-theme", parsed.theme);
+            }
+            var showKpi = parsed.showKpiStrip === true;
+            root.setAttribute("data-show-kpi-strip", showKpi ? "true" : "false");
+            var showAll = parsed.showAllTab === true;
+            var mode = String(parsed.workspaceMode || "screener").toLowerCase();
+            if (mode === "all" && !showAll) mode = "screener";
+            if (validModes.indexOf(mode) >= 0) {
+              root.setAttribute("data-workspace-mode", mode);
+            }
+            return;
+          }
+        }
         var saved = window.localStorage.getItem("ibkr_options_theme");
         if (saved === "print" || saved === "terminal") {
-          document.documentElement.setAttribute("data-theme", saved);
+          root.setAttribute("data-theme", saved);
         }
         var savedMode = window.localStorage.getItem("ibkr_workspace_mode_v1");
-        if (
-          savedMode === "desk" ||
-          savedMode === "portfolio" ||
-          savedMode === "backtest" ||
-          savedMode === "all"
-        ) {
-          document.documentElement.setAttribute("data-workspace-mode", savedMode);
+        if (savedMode && validModes.indexOf(savedMode) >= 0) {
+          root.setAttribute("data-workspace-mode", savedMode === "all" ? "screener" : savedMode);
         }
       } catch (_err) {
         /* ignore storage restrictions */
@@ -31,9 +46,9 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,600;0,6..72,700;1,6..72,400&display=swap"
     rel="stylesheet"
   />
-  {#- Cascade order matters: tokens first, responsive breakpoints last. #}
-  {%- for sheet in ["tokens", "layout", "controls", "charts", "corridor", "strategy_lab", "ledger", "snapshot_picker", "backtest", "screener", "chain_table", "responsive"] %}
-  <link rel="stylesheet" href="/static/css/{{ sheet }}.css?v=20261124a" />
+  {#- Cascade order matters: tokens first, settings before responsive, responsive last. #}
+  {%- for sheet in ["tokens", "layout", "controls", "charts", "corridor", "strategy_lab", "ledger", "snapshot_picker", "backtest", "screener", "chain_table", "settings", "responsive"] %}
+  <link rel="stylesheet" href="/static/css/{{ sheet }}.css?v=20261202a" />
   {%- endfor %}
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
   {% block head_extra %}{% endblock %}

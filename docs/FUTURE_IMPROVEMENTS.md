@@ -66,10 +66,10 @@
 
 ---
 
-## 6. Automated NYT Executive Market Brief Generator (Top Banner Content)
-- **Status:** `[PLANNED — POPULATES RESERVED #editorial-banner-slot]`
+## 6. Automated NYT Executive Market Brief Generator (Ticker Desk Brief)
+- **Status:** `[PLANNED — OPTIONAL TICKER DESK SUMMARY CARD]`
 - **Specification:**
-  - Deterministic rule-based synthesis engine (`src/analytics/narrative.py`) that populates the reserved `#editorial-banner-slot` in `index.html` with a 2-paragraph journalistic summary of the current ticker's Primary Call/Put Walls, dominant DTE volume concentration, and highest Z-score strike anomalies.
+  - Deterministic rule-based synthesis engine (`src/analytics/narrative.py`) generating a concise 2-paragraph summary of the current ticker's Primary Call/Put Walls, dominant DTE volume concentration, and highest Z-score strike anomalies, gated cleanly behind a `#settings-drawer` visibility toggle inside `Ticker Desk`.
 
 ---
 

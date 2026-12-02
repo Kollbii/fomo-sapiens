@@ -39,6 +39,7 @@ from src.core.exceptions import (
     RefreshBusyError,
 )
 from src.core.security import TickerValidator
+from src.core.time_utils import utc_now_iso
 from src.services.schemas import (
     MAX_LEDGER_IMPORT_BYTES,
     LedgerDashboardResponse,
@@ -243,9 +244,7 @@ class LedgerService:
         return True
 
     def _utc_now_iso(self) -> str:
-        dt = self.now_fn()
-        dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return utc_now_iso(self.now_fn())
 
     def ensure_layout(self) -> None:
         """Create `data/ledger/` and `imports/` directories idempotently."""

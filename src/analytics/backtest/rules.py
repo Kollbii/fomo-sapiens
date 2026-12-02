@@ -54,7 +54,7 @@ from src.analytics.strategies.models import (
     StrategyKind,
     StrategyLegInput,
 )
-from src.analytics.walls import compute_walls
+from src.analytics.walls import ChainWallsReport, compute_walls
 from src.core.exceptions import BacktestValidationError
 from src.storage.backtest_store import DailyChainBar
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight
@@ -233,31 +233,16 @@ def _resolve_anchor_underlying_and_spot(
     return underlying, float(spot)
 
 
-def build_broker_fill_entry(
+def _build_anchor_synthetic_df(
     legs: Sequence[StrategyLegInput],
-    config: BacktestConfig,
+    resolved_prices: Sequence[float],
+    *,
     anchor: BrokerFillAnchor,
-    reference_bar: DailyChainBar | None = None,
-) -> EntryBuildResult:
-    """Build an anchored Day-0 `EntryBuildResult` from recorded fill cash & leg prices."""
-    if not legs:
-        raise BacktestValidationError("At least one option leg is required.")
-    if not anchor.entry_snapshot_id.strip():
-        raise BacktestValidationError("broker_fill_anchor.entry_snapshot_id must not be empty.")
-    if not math.isfinite(anchor.entry_net_cash_dollars):
-        raise BacktestValidationError("broker_fill_anchor.entry_net_cash_dollars must be finite.")
-    try:
-        entry_day = date.fromisoformat(anchor.entry_date)
-    except ValueError as exc:
-        raise BacktestValidationError(f"Invalid entry_date {anchor.entry_date!r}: {exc}") from exc
-    entry_dt = parse_anchor_ts_utc(anchor.entry_ts_utc)
-    ts_utc_str = entry_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    resolved_prices = resolve_broker_leg_prices(
-        legs, config.qty, anchor.entry_net_cash_dollars, anchor.leg_entry_prices
-    )
-    underlying, spot = _resolve_anchor_underlying_and_spot(legs, anchor, reference_bar)
-
+    underlying: str,
+    spot: float,
+    entry_day: date,
+    ts_utc_str: str,
+) -> pl.DataFrame:
     syn_rows: list[dict[str, object]] = []
     for idx, (leg, px) in enumerate(zip(legs, resolved_prices, strict=True), start=1):
         dte = max(0, (date.fromisoformat(leg.expiry) - entry_day).days)
@@ -292,7 +277,42 @@ def build_broker_fill_entry(
                 "greeks_source": "NONE",
             }
         )
-    syn_df = pl.DataFrame(syn_rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
+    return pl.DataFrame(syn_rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
+
+
+def build_broker_fill_entry(
+    legs: Sequence[StrategyLegInput],
+    config: BacktestConfig,
+    anchor: BrokerFillAnchor,
+    reference_bar: DailyChainBar | None = None,
+) -> EntryBuildResult:
+    """Build an anchored Day-0 `EntryBuildResult` from recorded fill cash & leg prices."""
+    if not legs:
+        raise BacktestValidationError("At least one option leg is required.")
+    if not anchor.entry_snapshot_id.strip():
+        raise BacktestValidationError("broker_fill_anchor.entry_snapshot_id must not be empty.")
+    if not math.isfinite(anchor.entry_net_cash_dollars):
+        raise BacktestValidationError("broker_fill_anchor.entry_net_cash_dollars must be finite.")
+    try:
+        entry_day = date.fromisoformat(anchor.entry_date)
+    except ValueError as exc:
+        raise BacktestValidationError(f"Invalid entry_date {anchor.entry_date!r}: {exc}") from exc
+    entry_dt = parse_anchor_ts_utc(anchor.entry_ts_utc)
+    ts_utc_str = entry_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    resolved_prices = resolve_broker_leg_prices(
+        legs, config.qty, anchor.entry_net_cash_dollars, anchor.leg_entry_prices
+    )
+    underlying, spot = _resolve_anchor_underlying_and_spot(legs, anchor, reference_bar)
+    syn_df = _build_anchor_synthetic_df(
+        legs,
+        resolved_prices,
+        anchor=anchor,
+        underlying=underlying,
+        spot=spot,
+        entry_day=entry_day,
+        ts_utc_str=ts_utc_str,
+    )
 
     entry_cash_mid_r = round(anchor.entry_net_cash_dollars, 2) or 0.0
     entry_cash_nat_r = entry_cash_mid_r
@@ -631,6 +651,82 @@ def _resolve_empty_scope_outcome(
     )
 
 
+def _prepare_entry_scope(
+    bar: DailyChainBar,
+    config: BacktestConfig,
+    *,
+    is_diagonal: bool,
+    raise_on_error: bool,
+    fast_cache: FastBarCache | None,
+    bar_idx: int | None,
+) -> tuple[
+    tuple[str, pl.DataFrame, ChainWallsReport, str, float, list[PreparedRow]] | None,
+    list[str],
+    str | None,
+]:
+    if fast_cache is not None and bar_idx is not None:
+        scope = fast_cache.get_entry_scope(
+            bar_idx,
+            dte_min=config.target_dte_min,
+            dte_max=config.target_dte_max,
+            risk_free_rate=config.risk_free_rate,
+            walls_top_n=config.walls_top_n,
+            is_diagonal=is_diagonal,
+        )
+        if scope is None:
+            _, notes, skip_reason = _resolve_empty_scope_outcome(
+                bar, config, raise_on_error=raise_on_error
+            )
+            return None, notes, skip_reason
+        return scope, [], None
+
+    front_df = filter_df_for_dte_window(bar.df, config.target_dte_min, config.target_dte_max)
+    if front_df.height == 0:
+        _, notes, skip_reason = _fail_or_skip(
+            f"Skipped entry on {bar.market_date}: no contracts in "
+            f"[{config.target_dte_min}, {config.target_dte_max}] DTE.",
+            raise_on_error=raise_on_error,
+            skip_reason="NO_EXPIRY_IN_DTE_WINDOW",
+        )
+        return None, notes, skip_reason
+    unsettled_front = [
+        str(exp)
+        for exp in front_df["expiry"].unique().to_list()
+        if not is_leg_settled(str(exp), bar.ts_utc)
+    ]
+    if not unsettled_front:
+        _, notes, skip_reason = _fail_or_skip(
+            f"Skipped entry on {bar.market_date}: "
+            "selected expiry already reached settlement cutoff.",
+            raise_on_error=raise_on_error,
+            skip_reason="ALREADY_SETTLED",
+        )
+        return None, notes, skip_reason
+
+    front_df = front_df.filter(pl.col("expiry").is_in(unsettled_front))
+    front_expiry = _pick_front_expiry(
+        front_df,
+        target_dte_min=config.target_dte_min,
+        target_dte_max=config.target_dte_max,
+    )
+    if is_diagonal:
+        raw_scope = filter_df_for_dte_window(
+            bar.df, config.target_dte_min, max(config.target_dte_max, 120)
+        )
+        unsettled_scope = [
+            str(exp)
+            for exp in raw_scope["expiry"].unique().to_list()
+            if not is_leg_settled(str(exp), bar.ts_utc)
+        ]
+        scope_df = raw_scope.filter(pl.col("expiry").is_in(unsettled_scope))
+    else:
+        scope_df = front_df
+    enriched_df = enrich_filtered_greeks(scope_df, risk_free_rate=config.risk_free_rate)
+    walls = compute_walls(enriched_df, top_n=config.walls_top_n)
+    und, df_spot, all_rows = prepare_rows(enriched_df)
+    return (front_expiry, enriched_df, walls, und, df_spot, all_rows), [], None
+
+
 def select_short_option_candidate(
     bar: DailyChainBar,
     bar_ctx: BarContext,
@@ -651,53 +747,18 @@ def select_short_option_candidate(
             raise_on_error=raise_on_error,
             skip_reason="EMPTY_CHAIN",
         )
-    if fast_cache is not None and bar_idx is not None:
-        scope = fast_cache.get_entry_scope(
-            bar_idx,
-            dte_min=config.target_dte_min,
-            dte_max=config.target_dte_max,
-            risk_free_rate=config.risk_free_rate,
-            walls_top_n=config.walls_top_n,
-            is_diagonal=False,
-        )
-        if scope is None:
-            return _resolve_empty_scope_outcome(bar, config, raise_on_error=raise_on_error)
-        front_expiry, enriched_df, walls, _und, df_spot, all_rows = scope
-        if not all_rows and df_spot <= 0.0:
-            _und, _df_spot, all_rows = prepare_rows(enriched_df)
-    else:
-        front_df = filter_df_for_dte_window(bar.df, config.target_dte_min, config.target_dte_max)
-        if front_df.height == 0:
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: no contracts in "
-                f"[{config.target_dte_min}, {config.target_dte_max}] DTE.",
-                raise_on_error=raise_on_error,
-                skip_reason="NO_EXPIRY_IN_DTE_WINDOW",
-            )
-        unsettled_front = [
-            str(exp)
-            for exp in front_df["expiry"].unique().to_list()
-            if not is_leg_settled(str(exp), bar.ts_utc)
-        ]
-        if not unsettled_front:
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: "
-                "selected expiry already reached settlement cutoff.",
-                raise_on_error=raise_on_error,
-                skip_reason="ALREADY_SETTLED",
-            )
-
-        front_df = front_df.filter(pl.col("expiry").is_in(unsettled_front))
-        front_expiry = _pick_front_expiry(
-            front_df,
-            target_dte_min=config.target_dte_min,
-            target_dte_max=config.target_dte_max,
-        )
-        enriched_df = enrich_filtered_greeks(
-            front_df,
-            risk_free_rate=config.risk_free_rate,
-        )
-        walls = compute_walls(enriched_df, top_n=config.walls_top_n)
+    scope, scope_notes, scope_skip = _prepare_entry_scope(
+        bar,
+        config,
+        is_diagonal=False,
+        raise_on_error=raise_on_error,
+        fast_cache=fast_cache,
+        bar_idx=bar_idx,
+    )
+    if scope is None:
+        return None, scope_notes, scope_skip
+    front_expiry, enriched_df, walls, _und, df_spot, all_rows = scope
+    if not all_rows and df_spot <= 0.0:
         _und, _df_spot, all_rows = prepare_rows(enriched_df)
 
     _, call_wall, put_wall = find_wall_for_expiry(walls, front_expiry)
@@ -1082,6 +1143,228 @@ def _entry_candidate_cache_key(
     )
 
 
+def _evaluate_explicit_legs_for_entry(
+    bar: DailyChainBar,
+    bar_ctx: BarContext,
+    config: BacktestConfig,
+    legs: Sequence[StrategyLegInput],
+    *,
+    raise_on_error: bool,
+    fast_cache: FastBarCache | None,
+    bar_idx: int | None,
+) -> tuple[StrategyEvaluationResponse | None, list[str], str | None]:
+    if not legs:
+        raise BacktestValidationError("At least one option leg is required.")
+    if any(is_leg_settled(leg.expiry, bar.ts_utc) for leg in legs):
+        _, notes, skip_code = _fail_or_skip(
+            f"Cannot enter trade on {bar.market_date}: one or more legs are already expired.",
+            raise_on_error=raise_on_error,
+            skip_reason="ALREADY_SETTLED",
+        )
+        return None, notes, skip_code
+    if fast_cache is not None and bar_idx is not None:
+        matched_raw, _ = fast_cache.lookup_legs_fast(
+            bar_idx,
+            legs,
+            price_basis=config.price_basis,
+            close_price_mode=config.close_price_mode,
+            risk_free_rate=config.risk_free_rate,
+        )
+    else:
+        matched_raw, _ = lookup_legs_on_bar(
+            bar,
+            legs,
+            price_basis=config.price_basis,
+            close_price_mode=config.close_price_mode,
+            risk_free_rate=config.risk_free_rate,
+        )
+    if len(matched_raw) < len(legs):
+        missing_desc = ", ".join(
+            f"{leg.expiry} {leg.strike:g}{leg.right}"
+            for i, leg in enumerate(legs)
+            if i not in matched_raw
+        )
+        _, notes, skip_code = _fail_or_skip(
+            f"Contract(s) not found on {bar.market_date}: {missing_desc}",
+            raise_on_error=raise_on_error,
+            skip_reason="MISSING_CONTRACT",
+        )
+        return None, notes, skip_code
+    leg_rows = [dict(matched_raw[i][0]) for i in range(len(legs))]
+    for row in leg_rows:
+        row["underlying_price"] = bar_ctx.spot
+    leg_df = pl.DataFrame(leg_rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
+    walls = compute_walls(bar.df, top_n=config.walls_top_n) if bar.df.height > 0 else None
+    ev_strategy_kind = _to_strategy_kind(config.strategy_kind)
+    try:
+        ev = evaluate_strategy(
+            leg_df,
+            strategy_kind=ev_strategy_kind,
+            legs=list(legs),
+            qty_multiplier=config.qty,
+            risk_free_rate=config.risk_free_rate,
+            walls_report=walls,
+            include_curves=False,
+            include_pop=False,
+        )
+    except ValueError as exc:
+        _, notes, skip_code = _fail_or_skip(
+            f"Strategy evaluation failed on {bar.market_date}: {exc}",
+            raise_on_error=raise_on_error,
+            skip_reason="STRATEGY_BUILD_ERROR",
+        )
+        return None, notes, skip_code
+    return ev, [], None
+
+
+def _evaluate_preset_for_entry(
+    bar: DailyChainBar,
+    config: BacktestConfig,
+    *,
+    eff_min_credit: float | None,
+    eff_min_ror: float | None,
+    raise_on_error: bool,
+    fast_cache: FastBarCache | None,
+    bar_idx: int | None,
+) -> tuple[StrategyEvaluationResponse | None, list[str], str | None]:
+    if config.strategy_kind == "CUSTOM":
+        raise BacktestValidationError("CUSTOM strategy requires explicit legs.")
+    if bar.df.height == 0:
+        _, notes, skip_code = _fail_or_skip(
+            f"Skipped entry on {bar.market_date}: empty option chain.",
+            raise_on_error=raise_on_error,
+            skip_reason="EMPTY_CHAIN",
+        )
+        return None, notes, skip_code
+    is_diagonal = config.strategy_kind == "DIAGONAL_SPREAD"
+    scope, scope_notes, scope_skip = _prepare_entry_scope(
+        bar,
+        config,
+        is_diagonal=is_diagonal,
+        raise_on_error=raise_on_error,
+        fast_cache=fast_cache,
+        bar_idx=bar_idx,
+    )
+    if scope is None:
+        return None, scope_notes, scope_skip
+    front_expiry, enriched_df, walls, underlying, spot, prepared = scope
+    prepared_chain: tuple[str, float, list[PreparedRow]] | None = (
+        (underlying, spot, prepared)
+        if (fast_cache is not None and bar_idx is not None and spot > 0.0)
+        else None
+    )
+    ev_strategy_kind = _to_strategy_kind(config.strategy_kind)
+    try:
+        ev = evaluate_strategy(
+            enriched_df,
+            strategy_kind=ev_strategy_kind,
+            target_expiry=front_expiry,
+            qty_multiplier=config.qty,
+            risk_free_rate=config.risk_free_rate,
+            walls_report=walls,
+            min_net_credit_dollars=eff_min_credit,
+            min_ror_pct=eff_min_ror,
+            entry_price_basis=config.price_basis,
+            include_curves=False,
+            include_pop=False,
+            prepared_chain=prepared_chain,
+        )
+    except StrategyFilterError as exc:
+        _, notes, skip_code = _fail_or_skip(
+            f"Skipped entry on {bar.market_date}: {exc}",
+            raise_on_error=raise_on_error,
+            skip_reason=exc.skip_reason,
+        )
+        return None, notes, skip_code
+    except ValueError as exc:
+        reason = (
+            "INSUFFICIENT_WINGS"
+            if "Insufficient wing strikes" in str(exc)
+            else "STRATEGY_BUILD_ERROR"
+        )
+        _, notes, skip_code = _fail_or_skip(
+            f"Skipped entry on {bar.market_date}: {exc}",
+            raise_on_error=raise_on_error,
+            skip_reason=reason,
+        )
+        return None, notes, skip_code
+    return ev, [], None
+
+
+def _price_entry_legs(
+    bar: DailyChainBar,
+    ev: StrategyEvaluationResponse,
+    config: BacktestConfig,
+    *,
+    raise_on_error: bool,
+    fast_cache: FastBarCache | None,
+    bar_idx: int | None,
+) -> tuple[tuple[float, float, list[EvaluatedLeg], list[str]] | None, list[str], str | None]:
+    if fast_cache is not None and bar_idx is not None:
+        entry_rows, _ = fast_cache.lookup_legs_fast(
+            bar_idx,
+            ev.legs,
+            price_basis=config.price_basis,
+            close_price_mode=config.close_price_mode,
+            risk_free_rate=config.risk_free_rate,
+            need_greeks=False,
+        )
+    else:
+        entry_rows, _ = lookup_legs_on_bar(
+            bar,
+            ev.legs,
+            price_basis=config.price_basis,
+            close_price_mode=config.close_price_mode,
+            risk_free_rate=config.risk_free_rate,
+        )
+    entry_cash_mid = 0.0
+    entry_cash_nat = 0.0
+    updated_legs: list[EvaluatedLeg] = []
+    entry_flags: list[str] = []
+
+    for idx, leg in enumerate(ev.legs):
+        found_entry = entry_rows.get(idx)
+        if found_entry is None:
+            _, notes, skip_code = _fail_or_skip(
+                f"Skipped entry on {bar.market_date}: missing leg "
+                f"{leg.expiry} {leg.strike:g}{leg.right}.",
+                raise_on_error=raise_on_error,
+                skip_reason="MISSING_CONTRACT",
+            )
+            return None, notes, skip_code
+        raw_row, _ = found_entry
+        res = resolve_row_prices(
+            raw_row,
+            side=leg.side,
+            price_basis=config.price_basis,
+            close_price_mode=config.close_price_mode,
+        )
+        if res.price_used is None or res.no_last_print:
+            reason_flag = FLAG_NO_LAST_PRINT if res.no_last_print else FLAG_MISSING_PRICE
+            _, notes, skip_code = _fail_or_skip(
+                f"Skipped entry on {bar.market_date}: unusable price ({reason_flag}) for "
+                f"{leg.expiry} {leg.strike:g}{leg.right}.",
+                raise_on_error=raise_on_error,
+                skip_reason="UNUSABLE_ENTRY_PRICE",
+            )
+            return None, notes, skip_code
+        cash_sign = -1.0 if leg.side == "BUY" else 1.0
+        entry_cash_mid += cash_sign * float(leg.qty) * 100.0 * res.price_used
+        nat_open = res.natural_open_price if res.natural_open_price is not None else res.price_used
+        entry_cash_nat += cash_sign * float(leg.qty) * 100.0 * nat_open
+        if res.used_fallback:
+            entry_flags.append("LEG_FALLBACK_PRICE")
+        updated_legs.append(
+            leg.model_copy(
+                update={
+                    "mid": round(res.price_used, 4),
+                    "natural_fill": round(nat_open, 4),
+                }
+            )
+        )
+    return (entry_cash_mid, entry_cash_nat, updated_legs, entry_flags), [], None
+
+
 def _build_entry_candidate_uncached(
     bar: DailyChainBar,
     bar_ctx: BarContext,
@@ -1145,168 +1428,28 @@ def _build_entry_candidate_uncached(
         else None
     )
 
-    eval_notes: list[str] = []
     if legs is not None:
-        if not legs:
-            raise BacktestValidationError("At least one option leg is required.")
-        if any(is_leg_settled(leg.expiry, bar.ts_utc) for leg in legs):
-            return _fail_or_skip(
-                f"Cannot enter trade on {bar.market_date}: one or more legs are already expired.",
-                raise_on_error=raise_on_error,
-                skip_reason="ALREADY_SETTLED",
-            )
-        if fast_cache is not None and bar_idx is not None:
-            matched_raw, _ = fast_cache.lookup_legs_fast(
-                bar_idx,
-                legs,
-                price_basis=config.price_basis,
-                close_price_mode=config.close_price_mode,
-                risk_free_rate=config.risk_free_rate,
-            )
-        else:
-            matched_raw, _ = lookup_legs_on_bar(
-                bar,
-                legs,
-                price_basis=config.price_basis,
-                close_price_mode=config.close_price_mode,
-                risk_free_rate=config.risk_free_rate,
-            )
-        if len(matched_raw) < len(legs):
-            missing_desc = ", ".join(
-                f"{leg.expiry} {leg.strike:g}{leg.right}"
-                for i, leg in enumerate(legs)
-                if i not in matched_raw
-            )
-            return _fail_or_skip(
-                f"Contract(s) not found on {bar.market_date}: {missing_desc}",
-                raise_on_error=raise_on_error,
-                skip_reason="MISSING_CONTRACT",
-            )
-        leg_rows = [dict(matched_raw[i][0]) for i in range(len(legs))]
-        for row in leg_rows:
-            row["underlying_price"] = bar_ctx.spot
-        leg_df = pl.DataFrame(leg_rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
-        walls = compute_walls(bar.df, top_n=config.walls_top_n) if bar.df.height > 0 else None
-        ev_strategy_kind = _to_strategy_kind(config.strategy_kind)
-        try:
-            ev = evaluate_strategy(
-                leg_df,
-                strategy_kind=ev_strategy_kind,
-                legs=list(legs),
-                qty_multiplier=config.qty,
-                risk_free_rate=config.risk_free_rate,
-                walls_report=walls,
-                include_curves=False,
-                include_pop=False,
-            )
-        except ValueError as exc:
-            return _fail_or_skip(
-                f"Strategy evaluation failed on {bar.market_date}: {exc}",
-                raise_on_error=raise_on_error,
-                skip_reason="STRATEGY_BUILD_ERROR",
-            )
+        ev, ev_notes, ev_skip = _evaluate_explicit_legs_for_entry(
+            bar,
+            bar_ctx,
+            config,
+            legs,
+            raise_on_error=raise_on_error,
+            fast_cache=fast_cache,
+            bar_idx=bar_idx,
+        )
     else:
-        if config.strategy_kind == "CUSTOM":
-            raise BacktestValidationError("CUSTOM strategy requires explicit legs.")
-        if bar.df.height == 0:
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: empty option chain.",
-                raise_on_error=raise_on_error,
-                skip_reason="EMPTY_CHAIN",
-            )
-        prepared_chain: tuple[str, float, list[PreparedRow]] | None = None
-        if fast_cache is not None and bar_idx is not None:
-            scope = fast_cache.get_entry_scope(
-                bar_idx,
-                dte_min=config.target_dte_min,
-                dte_max=config.target_dte_max,
-                risk_free_rate=config.risk_free_rate,
-                walls_top_n=config.walls_top_n,
-                is_diagonal=(config.strategy_kind == "DIAGONAL_SPREAD"),
-            )
-            if scope is None:
-                return _resolve_empty_scope_outcome(bar, config, raise_on_error=raise_on_error)
-            front_expiry, enriched_df, walls, underlying, spot, prepared = scope
-            if spot > 0.0:
-                prepared_chain = (underlying, spot, prepared)
-        else:
-            front_df = filter_df_for_dte_window(
-                bar.df, config.target_dte_min, config.target_dte_max
-            )
-            if front_df.height == 0:
-                return _fail_or_skip(
-                    f"Skipped entry on {bar.market_date}: no contracts in "
-                    f"[{config.target_dte_min}, {config.target_dte_max}] DTE.",
-                    raise_on_error=raise_on_error,
-                    skip_reason="NO_EXPIRY_IN_DTE_WINDOW",
-                )
-            unsettled_front = [
-                str(exp)
-                for exp in front_df["expiry"].unique().to_list()
-                if not is_leg_settled(str(exp), bar.ts_utc)
-            ]
-            if not unsettled_front:
-                return _fail_or_skip(
-                    f"Skipped entry on {bar.market_date}: "
-                    "selected expiry already reached settlement cutoff.",
-                    raise_on_error=raise_on_error,
-                    skip_reason="ALREADY_SETTLED",
-                )
-            front_df = front_df.filter(pl.col("expiry").is_in(unsettled_front))
-            front_expiry = _pick_front_expiry(
-                front_df,
-                target_dte_min=config.target_dte_min,
-                target_dte_max=config.target_dte_max,
-            )
-            if config.strategy_kind == "DIAGONAL_SPREAD":
-                raw_scope = filter_df_for_dte_window(
-                    bar.df, config.target_dte_min, max(config.target_dte_max, 120)
-                )
-                unsettled_scope = [
-                    str(exp)
-                    for exp in raw_scope["expiry"].unique().to_list()
-                    if not is_leg_settled(str(exp), bar.ts_utc)
-                ]
-                scope_df = raw_scope.filter(pl.col("expiry").is_in(unsettled_scope))
-            else:
-                scope_df = front_df
-            enriched_df = enrich_filtered_greeks(scope_df, risk_free_rate=config.risk_free_rate)
-            walls = compute_walls(enriched_df, top_n=config.walls_top_n)
-        ev_strategy_kind = _to_strategy_kind(config.strategy_kind)
-        try:
-            ev = evaluate_strategy(
-                enriched_df,
-                strategy_kind=ev_strategy_kind,
-                target_expiry=front_expiry,
-                qty_multiplier=config.qty,
-                risk_free_rate=config.risk_free_rate,
-                walls_report=walls,
-                min_net_credit_dollars=eff_min_credit,
-                min_ror_pct=eff_min_ror,
-                entry_price_basis=config.price_basis,
-                include_curves=False,
-                include_pop=False,
-                prepared_chain=prepared_chain,
-            )
-        except StrategyFilterError as exc:
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: {exc}",
-                raise_on_error=raise_on_error,
-                skip_reason=exc.skip_reason,
-            )
-        except ValueError as exc:
-            reason = (
-                "INSUFFICIENT_WINGS"
-                if "Insufficient wing strikes" in str(exc)
-                else "STRATEGY_BUILD_ERROR"
-            )
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: {exc}",
-                raise_on_error=raise_on_error,
-                skip_reason=reason,
-            )
-
-    eval_notes.extend(ev.rationale)
+        ev, ev_notes, ev_skip = _evaluate_preset_for_entry(
+            bar,
+            config,
+            eff_min_credit=eff_min_credit,
+            eff_min_ror=eff_min_ror,
+            raise_on_error=raise_on_error,
+            fast_cache=fast_cache,
+            bar_idx=bar_idx,
+        )
+    if ev is None:
+        return None, ev_notes, ev_skip
 
     if any(is_leg_settled(leg.expiry, bar.ts_utc) for leg in ev.legs):
         return _fail_or_skip(
@@ -1316,66 +1459,17 @@ def _build_entry_candidate_uncached(
             skip_reason="ALREADY_SETTLED",
         )
 
-    if fast_cache is not None and bar_idx is not None:
-        entry_rows, _ = fast_cache.lookup_legs_fast(
-            bar_idx,
-            ev.legs,
-            price_basis=config.price_basis,
-            close_price_mode=config.close_price_mode,
-            risk_free_rate=config.risk_free_rate,
-            need_greeks=False,
-        )
-    else:
-        entry_rows, _ = lookup_legs_on_bar(
-            bar,
-            ev.legs,
-            price_basis=config.price_basis,
-            close_price_mode=config.close_price_mode,
-            risk_free_rate=config.risk_free_rate,
-        )
-    entry_cash_mid = 0.0
-    entry_cash_nat = 0.0
-    updated_legs: list[EvaluatedLeg] = []
-    entry_flags: list[str] = []
-
-    for idx, leg in enumerate(ev.legs):
-        found_entry = entry_rows.get(idx)
-        if found_entry is None:
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: missing leg "
-                f"{leg.expiry} {leg.strike:g}{leg.right}.",
-                raise_on_error=raise_on_error,
-                skip_reason="MISSING_CONTRACT",
-            )
-        raw_row, _ = found_entry
-        res = resolve_row_prices(
-            raw_row,
-            side=leg.side,
-            price_basis=config.price_basis,
-            close_price_mode=config.close_price_mode,
-        )
-        if res.price_used is None or res.no_last_print:
-            reason_flag = FLAG_NO_LAST_PRINT if res.no_last_print else FLAG_MISSING_PRICE
-            return _fail_or_skip(
-                f"Skipped entry on {bar.market_date}: unusable price ({reason_flag}) for "
-                f"{leg.expiry} {leg.strike:g}{leg.right}.",
-                raise_on_error=raise_on_error,
-                skip_reason="UNUSABLE_ENTRY_PRICE",
-            )
-        cash_sign = -1.0 if leg.side == "BUY" else 1.0
-        entry_cash_mid += cash_sign * float(leg.qty) * 100.0 * res.price_used
-        nat_open = res.natural_open_price if res.natural_open_price is not None else res.price_used
-        entry_cash_nat += cash_sign * float(leg.qty) * 100.0 * nat_open
-        if res.used_fallback:
-            entry_flags.append("LEG_FALLBACK_PRICE")
-        updated_legs.append(
-            leg.model_copy(
-                update={
-                    "mid": round(res.price_used, 4),
-                    "natural_fill": round(nat_open, 4),
-                }
-            )
-        )
+    priced, price_notes, price_skip = _price_entry_legs(
+        bar,
+        ev,
+        config,
+        raise_on_error=raise_on_error,
+        fast_cache=fast_cache,
+        bar_idx=bar_idx,
+    )
+    if priced is None:
+        return None, price_notes, price_skip
+    entry_cash_mid, entry_cash_nat, updated_legs, entry_flags = priced
 
     entry_cash_mid_r = round(entry_cash_mid, 2)
     entry_cash_nat_r = round(entry_cash_nat, 2)
@@ -1435,7 +1529,7 @@ def _build_entry_candidate_uncached(
             max_loss_dollars=max_loss_dollars,
             max_loss_unbounded=ev.risk.max_loss_unbounded,
             initial_step=initial_step,
-            selection_notes=deduplicate_flags(eval_notes),
+            selection_notes=deduplicate_flags(ev.rationale),
             flags=all_flags,
         ),
         [],

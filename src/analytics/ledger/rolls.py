@@ -20,6 +20,7 @@ from src.analytics.ledger.classifier import (
     format_legs_strike_summary,
     format_step_summary,
     format_utc_iso,
+    option_contract_key,
 )
 from src.analytics.ledger.models import CampaignStatus, LedgerStrategyType, RollAction, RollStep
 from src.storage.ledger_schema import LedgerEventCode, LedgerSide
@@ -60,7 +61,7 @@ class OptLot:
     @property
     def contract_key(self) -> OptionContractKey:
         """Return canonical contract tuple `(underlying, expiry, strike, right)`."""
-        return (self.underlying, self.expiry, self.strike, self.right)
+        return option_contract_key(self)
 
 
 @dataclass(slots=True)
@@ -364,7 +365,7 @@ def _match_stk_execution(
     realized_total = 0.0
 
     opp_queue = stk_queues[close_dir]
-    has_assigned_lots = ex.event_code == "TRADE" and any(
+    has_assigned_lots = ex.event_code in ("TRADE", "EXERCISED") and any(
         lot.open_event_code in ("ASSIGNED", "EXERCISED") for lot in opp_queue
     )
     if has_assigned_lots:
@@ -577,13 +578,22 @@ def _preferred_campaign_ids_for_stock(
     ep_order_ids: set[str],
     opt_queues: dict[OptionContractKey, deque[OptLot]],
 ) -> frozenset[str]:
-    if not stk_ex.ib_order_id or stk_ex.ib_order_id not in ep_order_ids:
+    same_order = bool(stk_ex.ib_order_id and stk_ex.ib_order_id in ep_order_ids)
+    is_exercise = stk_ex.event_code == "EXERCISED"
+    if not same_order and not is_exercise:
         return frozenset()
     cids: set[str] = set()
     for opt_ex in ep:
-        if opt_ex.ib_order_id != stk_ex.ib_order_id:
-            continue
         if opt_ex.expiry is None or opt_ex.strike is None or opt_ex.right is None:
+            continue
+        order_match = same_order and opt_ex.ib_order_id == stk_ex.ib_order_id
+        exercise_match = (
+            is_exercise
+            and opt_ex.event_code == "EXERCISED"
+            and _expected_assignment_stock_side(opt_ex.right, "EXERCISED") == stk_ex.side
+            and abs(opt_ex.strike - stk_ex.price) <= 0.05
+        )
+        if not (order_match or exercise_match):
             continue
         opt_q = opt_queues.get((opt_ex.underlying, opt_ex.expiry, opt_ex.strike, opt_ex.right))
         if not opt_q:
@@ -622,6 +632,666 @@ def _record_assign_events(
         _link_open_stk_lots_to_assign(camp, rec, stk_queues)
 
 
+def _advance_stock_fills_for_episode(
+    stk_execs: Sequence[NormalizedExecution],
+    stk_idx: int,
+    *,
+    ep: Sequence[NormalizedExecution],
+    ep_max_dt: datetime,
+    ep_order_ids: set[str],
+    opt_queues: dict[OptionContractKey, deque[OptLot]],
+    stk_queues: dict[Literal["LONG", "SHORT"], deque[StkLot]],
+    stk_realizations: list[StkRealization],
+    exec_attribution: dict[str, ExecutionAttribution],
+    pre_ledger_shares: list[float],
+) -> int:
+    n_stk = len(stk_execs)
+    while stk_idx < n_stk:
+        stk_ex = stk_execs[stk_idx]
+        dt_diff = (stk_ex.executed_at_dt - ep_max_dt).total_seconds()
+        is_buywrite_pair = (stk_ex.side == "BOT" and 0.0 < dt_diff <= 2.0) or (
+            stk_ex.ib_order_id is not None and stk_ex.ib_order_id in ep_order_ids
+        )
+        if dt_diff <= 0.0 or is_buywrite_pair:
+            preferred_cids = _preferred_campaign_ids_for_stock(stk_ex, ep, ep_order_ids, opt_queues)
+            _match_stk_execution(
+                stk_ex,
+                stk_queues,
+                stk_realizations,
+                exec_attribution,
+                pre_ledger_shares=pre_ledger_shares,
+                preferred_campaign_ids=preferred_cids,
+            )
+            stk_idx += 1
+        else:
+            break
+    return stk_idx
+
+
+def _match_episode_option_lots(
+    ep: Sequence[NormalizedExecution],
+    *,
+    opt_queues: dict[OptionContractKey, deque[OptLot]],
+    exec_attribution: dict[str, ExecutionAttribution],
+    lot_seq: int,
+) -> tuple[list[_CloseSlice], list[OptLot], list[AggregatedLeg], int]:
+    close_slices: list[_CloseSlice] = []
+    new_open_lots: list[OptLot] = []
+    new_open_legs_raw: list[AggregatedLeg] = []
+
+    for ex in ep:
+        assert ex.expiry is not None and ex.strike is not None and ex.right is not None
+        ckey: OptionContractKey = (ex.underlying, ex.expiry, ex.strike, ex.right)
+        q = opt_queues[ckey]
+        is_lifecycle_close = ex.event_code in ("EXPIRED", "ASSIGNED", "EXERCISED")
+        expected_lot_dir: Literal["LONG", "SHORT"] = "SHORT" if ex.side == "BOT" else "LONG"
+
+        close_qty_target = 0.0
+        open_qty_target = 0.0
+        if is_lifecycle_close or ex.open_close == "C":
+            close_qty_target = ex.quantity
+        elif ex.open_close == "O":
+            open_qty_target = ex.quantity
+        else:
+            # open_close is None (e.g. GATEWAY_LIVE): match opposite open lots first.
+            avail_opp = sum(
+                lot.remaining_qty
+                for lot in q
+                if lot.direction == expected_lot_dir and lot.remaining_qty > _EPS
+            )
+            close_qty_target = min(ex.quantity, avail_opp)
+            open_qty_target = max(0.0, ex.quantity - close_qty_target)
+
+        ex_realized = 0.0
+        ex_campaign_id: str | None = None
+
+        if close_qty_target > _EPS:
+            rem_close = close_qty_target
+            # Prefer opposite direction lots; fallback for lifecycle closes if same side.
+            for target_dir in (
+                (expected_lot_dir,)
+                if not is_lifecycle_close
+                else (expected_lot_dir, "LONG" if expected_lot_dir == "SHORT" else "SHORT")
+            ):
+                if rem_close <= _EPS:
+                    break
+                kept: deque[OptLot] = deque()
+                while q:
+                    lot = q.popleft()
+                    if lot.direction != target_dir or rem_close <= _EPS:
+                        kept.append(lot)
+                        continue
+                    matched = min(rem_close, lot.remaining_qty)
+                    lot_ratio = matched / lot.initial_qty if lot.initial_qty > _EPS else 0.0
+                    ex_ratio = matched / ex.quantity if ex.quantity > _EPS else 0.0
+                    open_cash = lot.open_cashflow_total * lot_ratio
+                    close_cash = ex.proceeds_ex_fee * ex_ratio
+                    pnl = open_cash + close_cash
+                    open_fee = lot.open_fee_total * lot_ratio
+                    close_fee = ex.commission_base * ex_ratio
+
+                    lot.remaining_qty -= matched
+                    lot.open_fee_remaining = max(0.0, lot.open_fee_remaining - open_fee)
+                    rem_close -= matched
+                    ex_realized += pnl
+                    ex_campaign_id = lot.campaign_id
+
+                    close_slices.append(
+                        _CloseSlice(
+                            campaign_id=lot.campaign_id,
+                            leg=AggregatedLeg(
+                                underlying=ex.underlying,
+                                expiry=ex.expiry,
+                                strike=ex.strike,
+                                right=ex.right,
+                                side=ex.side,
+                                quantity=matched,
+                                price=ex.price,
+                                cashflow_ex_fee=close_cash,
+                                fees=close_fee,
+                                multiplier=ex.multiplier,
+                                conid=ex.conid or lot.conid,
+                                symbol=ex.symbol,
+                            ),
+                            realized_pnl_ex_fee=pnl,
+                            event_code=ex.event_code,
+                            exec_id=ex.exec_id,
+                        )
+                    )
+                    if lot.remaining_qty > _EPS:
+                        kept.append(lot)
+                opt_queues[ckey] = kept
+                q = opt_queues[ckey]
+
+            # Unmatched close (opened prior to history window) — do not open phantom short/long!
+            if rem_close > _EPS:
+                ex_ratio = rem_close / ex.quantity if ex.quantity > _EPS else 0.0
+                unmatched_pnl = (
+                    ex.realized_pnl_ib * ex_ratio if ex.realized_pnl_ib is not None else 0.0
+                )
+                ex_realized += unmatched_pnl
+                close_slices.append(
+                    _CloseSlice(
+                        campaign_id=None,
+                        leg=AggregatedLeg(
+                            underlying=ex.underlying,
+                            expiry=ex.expiry,
+                            strike=ex.strike,
+                            right=ex.right,
+                            side=ex.side,
+                            quantity=rem_close,
+                            price=ex.price,
+                            cashflow_ex_fee=ex.proceeds_ex_fee * ex_ratio,
+                            fees=ex.commission_base * ex_ratio,
+                            multiplier=ex.multiplier,
+                            conid=ex.conid,
+                            symbol=ex.symbol,
+                        ),
+                        realized_pnl_ex_fee=unmatched_pnl,
+                        event_code=ex.event_code,
+                        exec_id=ex.exec_id,
+                    )
+                )
+
+        if open_qty_target > _EPS:
+            lot_seq += 1
+            ex_ratio = open_qty_target / ex.quantity if ex.quantity > _EPS else 1.0
+            open_cash = ex.proceeds_ex_fee * ex_ratio
+            open_fee = ex.commission_base * ex_ratio
+            new_lot = OptLot(
+                lot_id=lot_seq,
+                exec_id=ex.exec_id,
+                underlying=ex.underlying,
+                expiry=ex.expiry,
+                strike=ex.strike,
+                right=ex.right,
+                multiplier=ex.multiplier,
+                direction="LONG" if ex.side == "BOT" else "SHORT",
+                initial_qty=open_qty_target,
+                remaining_qty=open_qty_target,
+                open_cashflow_total=open_cash,
+                open_fee_total=open_fee,
+                open_fee_remaining=open_fee,
+                conid=ex.conid,
+                symbol=ex.symbol,
+                opened_at=ex.executed_at,
+                opened_at_dt=ex.executed_at_dt,
+            )
+            q.append(new_lot)
+            new_open_lots.append(new_lot)
+            new_open_legs_raw.append(
+                AggregatedLeg(
+                    underlying=ex.underlying,
+                    expiry=ex.expiry,
+                    strike=ex.strike,
+                    right=ex.right,
+                    side=ex.side,
+                    quantity=open_qty_target,
+                    price=ex.price,
+                    cashflow_ex_fee=open_cash,
+                    fees=open_fee,
+                    multiplier=ex.multiplier,
+                    conid=ex.conid,
+                    symbol=ex.symbol,
+                )
+            )
+
+        exec_attribution[ex.exec_id] = ExecutionAttribution(
+            realized_pnl_ex_fee=ex_realized,
+            strategy_type="CUSTOM_COMBO",
+            campaign_id=ex_campaign_id,
+        )
+
+    return close_slices, new_open_lots, new_open_legs_raw, lot_seq
+
+
+def _try_apply_simultaneous_roll(
+    *,
+    ep: Sequence[NormalizedExecution],
+    ep_max_dt: datetime,
+    ep_ib_order_id: str | None,
+    slices_by_camp: dict[str | None, list[_CloseSlice]],
+    open_legs: list[AggregatedLeg],
+    open_strategy: LedgerStrategyType | None,
+    new_open_lots: Sequence[OptLot],
+    campaigns_by_id: dict[str, CampaignRecord],
+    lots_by_campaign: dict[str, list[OptLot]],
+    exec_attribution: dict[str, ExecutionAttribution],
+) -> bool:
+    linked_campaigns = [cid for cid in slices_by_camp if cid is not None]
+    if not (
+        len(linked_campaigns) == 1
+        and None not in slices_by_camp
+        and open_legs
+        and open_strategy is not None
+    ):
+        return False
+    target_cid = linked_campaigns[0]
+    assert target_cid is not None
+    camp = campaigns_by_id[target_cid]
+    camp_slices = slices_by_camp[target_cid]
+    closed_legs = aggregate_legs([s.leg for s in camp_slices])
+    same_order = ep_ib_order_id is not None and all(e.ib_order_id == ep_ib_order_id for e in ep)
+    if not _are_roll_compatible(
+        camp.strategy_type,
+        closed_legs,
+        open_strategy,
+        open_legs,
+        same_order=same_order,
+    ):
+        return False
+    for lot in new_open_lots:
+        lot.campaign_id = camp.campaign_id
+        lots_by_campaign[camp.campaign_id].append(lot)
+    for ex in ep:
+        exec_attribution[ex.exec_id].campaign_id = camp.campaign_id
+        exec_attribution[ex.exec_id].strategy_type = camp.strategy_type
+
+    roll_contracts = max(leg.quantity for leg in open_legs)
+    step_cash = sum(s.leg.cashflow_ex_fee for s in camp_slices) + sum(
+        leg.cashflow_ex_fee for leg in open_legs
+    )
+    step_realized = sum(s.realized_pnl_ex_fee for s in camp_slices)
+    step_fees = sum(s.leg.fees for s in camp_slices) + sum(leg.fees for leg in open_legs)
+    roll_label = compute_roll_label(closed_legs, open_legs)
+    summary = format_step_summary(
+        "ROLL",
+        open_legs,
+        cashflow_ex_fee=step_cash,
+        contracts=roll_contracts,
+        roll_old_legs=closed_legs,
+        already_aggregated=True,
+    )
+    exp_val = max(leg.expiry for leg in open_legs)
+    ts_iso = format_utc_iso(ep_max_dt)
+    camp.steps.append(
+        RollStep(
+            step_index=len(camp.steps) + 1,
+            executed_at=ts_iso,
+            action="ROLL",
+            roll_label=roll_label,
+            summary=summary,
+            expiry=exp_val,
+            strike_summary=format_legs_strike_summary(open_legs, already_aggregated=True),
+            contracts=roll_contracts,
+            cashflow_ex_fee=step_cash,
+            realized_pnl_ex_fee=step_realized,
+            fees=step_fees,
+            ib_order_id=ep_ib_order_id,
+        )
+    )
+    camp.last_activity_at = ts_iso
+    camp.last_activity_at_dt = ep_max_dt
+    camp.active_legs = _legs_from_open_lots(lots_by_campaign[camp.campaign_id])
+    camp.current_summary = format_legs_position_label(
+        camp.active_legs or open_legs, already_aggregated=True
+    )
+    camp.contracts_total = max(
+        camp.contracts_total,
+        _campaign_open_contracts(lots_by_campaign[camp.campaign_id]),
+    )
+    camp.terminal_event = None
+    camp.last_roll_candidate_close = None
+    return True
+
+
+def _process_campaign_close_slice(
+    cid: str | None,
+    camp_slices: Sequence[_CloseSlice],
+    *,
+    underlying: str,
+    net_shares: float,
+    ep_min_dt: datetime,
+    ep_max_dt: datetime,
+    ep_ib_order_id: str | None,
+    stk_queues: dict[Literal["LONG", "SHORT"], deque[StkLot]],
+    campaigns: list[CampaignRecord],
+    campaigns_by_id: dict[str, CampaignRecord],
+    lots_by_campaign: dict[str, list[OptLot]],
+    exec_attribution: dict[str, ExecutionAttribution],
+    camp_seq: int,
+) -> int:
+    closed_legs = aggregate_legs([s.leg for s in camp_slices])
+    step_cash = sum(s.leg.cashflow_ex_fee for s in camp_slices)
+    step_realized = sum(s.realized_pnl_ex_fee for s in camp_slices)
+    step_fees = sum(s.leg.fees for s in camp_slices)
+    closed_contracts = max(leg.quantity for leg in closed_legs)
+    event_codes = {s.event_code for s in camp_slices}
+
+    if cid is None:
+        # Pre-window orphan close: create a standalone closed campaign record.
+        camp_seq += 1
+        orphan_cid = f"{underlying}-{camp_seq:04d}"
+        implied_open_legs = _invert_legs_for_classification(closed_legs)
+        orphan_strategy = classify_option_legs(implied_open_legs, available_stk_shares=net_shares)
+        action: RollAction = (
+            "ASSIGN"
+            if "ASSIGNED" in event_codes
+            else (
+                "EXPIRE"
+                if "EXPIRED" in event_codes
+                else ("EXERCISE" if "EXERCISED" in event_codes else "CLOSE")
+            )
+        )
+        ts_iso = format_utc_iso(ep_max_dt)
+        pos_lbl = format_legs_position_label(closed_legs, already_aggregated=True)
+        step = RollStep(
+            step_index=1,
+            executed_at=ts_iso,
+            action=action,
+            summary=format_step_summary(
+                action,
+                closed_legs,
+                cashflow_ex_fee=step_cash,
+                contracts=closed_contracts,
+                already_aggregated=True,
+            ),
+            expiry=max(leg.expiry for leg in closed_legs),
+            strike_summary=format_legs_strike_summary(closed_legs, already_aggregated=True),
+            contracts=closed_contracts,
+            cashflow_ex_fee=step_cash,
+            realized_pnl_ex_fee=step_realized,
+            fees=step_fees,
+            ib_order_id=ep_ib_order_id,
+        )
+        orphan_camp = CampaignRecord(
+            campaign_id=orphan_cid,
+            underlying=underlying,
+            strategy_type=orphan_strategy,
+            opened_at=ts_iso,
+            opened_at_dt=ep_min_dt,
+            last_activity_at=ts_iso,
+            last_activity_at_dt=ep_max_dt,
+            initial_summary=pos_lbl,
+            current_summary=pos_lbl,
+            contracts_total=closed_contracts,
+            steps=[step],
+            active_legs=[],
+            terminal_event=action,
+        )
+        for s in camp_slices:
+            exec_attribution[s.exec_id].campaign_id = orphan_cid
+            exec_attribution[s.exec_id].strategy_type = orphan_strategy
+        _record_assign_events(
+            orphan_camp,
+            action=action,
+            underlying=underlying,
+            closed_legs=closed_legs,
+            ep_max_dt=ep_max_dt,
+            ep_ib_order_id=ep_ib_order_id,
+            stk_queues=stk_queues,
+        )
+        campaigns.append(orphan_camp)
+        campaigns_by_id[orphan_cid] = orphan_camp
+        return camp_seq
+
+    camp = campaigns_by_id[cid]
+    open_after = _campaign_open_contracts(lots_by_campaign[cid])
+    if "ASSIGNED" in event_codes:
+        action = "ASSIGN"
+    elif "EXPIRED" in event_codes:
+        action = "EXPIRE"
+    elif "EXERCISED" in event_codes:
+        action = "EXERCISE"
+    else:
+        action = "TRIM" if open_after > _EPS else "CLOSE"
+
+    ts_iso = format_utc_iso(ep_max_dt)
+    camp.steps.append(
+        RollStep(
+            step_index=len(camp.steps) + 1,
+            executed_at=ts_iso,
+            action=action,
+            summary=format_step_summary(
+                action,
+                closed_legs,
+                cashflow_ex_fee=step_cash,
+                contracts=closed_contracts,
+                already_aggregated=True,
+            ),
+            expiry=max(leg.expiry for leg in closed_legs),
+            strike_summary=format_legs_strike_summary(closed_legs, already_aggregated=True),
+            contracts=closed_contracts,
+            cashflow_ex_fee=step_cash,
+            realized_pnl_ex_fee=step_realized,
+            fees=step_fees,
+            ib_order_id=ep_ib_order_id,
+        )
+    )
+    camp.last_activity_at = ts_iso
+    camp.last_activity_at_dt = ep_max_dt
+    remaining_active = _legs_from_open_lots(lots_by_campaign[cid])
+    camp.active_legs = remaining_active
+    if remaining_active:
+        camp.current_summary = format_legs_position_label(remaining_active, already_aggregated=True)
+    else:
+        camp.current_summary = format_legs_position_label(closed_legs, already_aggregated=True)
+
+    _record_assign_events(
+        camp,
+        action=action,
+        underlying=underlying,
+        closed_legs=closed_legs,
+        ep_max_dt=ep_max_dt,
+        ep_ib_order_id=ep_ib_order_id,
+        stk_queues=stk_queues,
+    )
+
+    if open_after <= _EPS:
+        camp.terminal_event = action
+    if action in ("CLOSE", "TRIM") and (open_after <= _EPS or len(camp.active_legs) <= 1):
+        camp.last_roll_candidate_close = _PendingRollClose(
+            closed_at_dt=ep_max_dt,
+            closed_legs=closed_legs,
+            contracts=closed_contracts,
+            cashflow=step_cash,
+        )
+    else:
+        camp.last_roll_candidate_close = None
+
+    for s in camp_slices:
+        exec_attribution[s.exec_id].campaign_id = cid
+        exec_attribution[s.exec_id].strategy_type = camp.strategy_type
+    return camp_seq
+
+
+def _process_episode_opens(
+    *,
+    underlying: str,
+    open_legs: list[AggregatedLeg],
+    open_strategy: LedgerStrategyType,
+    new_open_lots: Sequence[OptLot],
+    ep_min_dt: datetime,
+    ep_max_dt: datetime,
+    ep_ib_order_id: str | None,
+    roll_max_gap_hours: float,
+    campaigns: list[CampaignRecord],
+    campaigns_by_id: dict[str, CampaignRecord],
+    lots_by_campaign: dict[str, list[OptLot]],
+    exec_attribution: dict[str, ExecutionAttribution],
+    camp_seq: int,
+) -> int:
+    open_contracts = max(leg.quantity for leg in open_legs)
+    open_cash = sum(leg.cashflow_ex_fee for leg in open_legs)
+    open_fees = sum(leg.fees for leg in open_legs)
+    ts_iso = format_utc_iso(ep_max_dt)
+
+    # 3a. Search for 1-day roll candidate.
+    best_camp: CampaignRecord | None = None
+    best_score: tuple[float, float] = (float("inf"), float("inf"))
+    if roll_max_gap_hours > 0.0:
+        max_gap_td = timedelta(hours=roll_max_gap_hours)
+        for cand in campaigns:
+            pending = cand.last_roll_candidate_close
+            if pending is None:
+                continue
+            gap_td = ep_min_dt - pending.closed_at_dt
+            if gap_td < timedelta(0) or gap_td > max_gap_td:
+                continue
+            if not _are_roll_compatible(
+                cand.strategy_type,
+                pending.closed_legs,
+                open_strategy,
+                open_legs,
+                same_order=False,
+            ):
+                continue
+            q1, q2 = pending.contracts, open_contracts
+            if min(q1, q2) <= _EPS or max(q1, q2) > 4.0 * min(q1, q2) + _EPS:
+                continue
+            score = (abs(q1 - q2), gap_td.total_seconds())
+            if score < best_score:
+                best_score = score
+                best_camp = cand
+
+    if best_camp is not None and best_camp.last_roll_candidate_close is not None:
+        pending = best_camp.last_roll_candidate_close
+        for lot in new_open_lots:
+            lot.campaign_id = best_camp.campaign_id
+            lots_by_campaign[best_camp.campaign_id].append(lot)
+            exec_attribution[lot.exec_id].campaign_id = best_camp.campaign_id
+            exec_attribution[lot.exec_id].strategy_type = best_camp.strategy_type
+
+        roll_label = compute_roll_label(pending.closed_legs, open_legs)
+        summary = format_step_summary(
+            "ROLL",
+            open_legs,
+            cashflow_ex_fee=pending.cashflow + open_cash,
+            contracts=open_contracts,
+            roll_old_legs=pending.closed_legs,
+            already_aggregated=True,
+        )
+        best_camp.steps.append(
+            RollStep(
+                step_index=len(best_camp.steps) + 1,
+                executed_at=ts_iso,
+                action="ROLL",
+                roll_label=roll_label,
+                summary=summary,
+                expiry=max(leg.expiry for leg in open_legs),
+                strike_summary=format_legs_strike_summary(open_legs, already_aggregated=True),
+                contracts=open_contracts,
+                cashflow_ex_fee=open_cash,
+                realized_pnl_ex_fee=0.0,
+                fees=open_fees,
+                ib_order_id=ep_ib_order_id,
+            )
+        )
+        best_camp.last_activity_at = ts_iso
+        best_camp.last_activity_at_dt = ep_max_dt
+        best_camp.active_legs = _legs_from_open_lots(lots_by_campaign[best_camp.campaign_id])
+        best_camp.current_summary = format_legs_position_label(
+            best_camp.active_legs or open_legs,
+            already_aggregated=True,
+        )
+        best_camp.contracts_total = max(
+            best_camp.contracts_total,
+            _campaign_open_contracts(lots_by_campaign[best_camp.campaign_id]),
+        )
+        best_camp.terminal_event = None
+        best_camp.last_roll_candidate_close = None
+        return camp_seq
+
+    # 3b. Check scale-in ADD on an active campaign with identical leg keys & strategy.
+    open_sig = {(leg.contract_key, leg.side) for leg in open_legs}
+    add_camp: CampaignRecord | None = None
+    for cand in reversed(campaigns):
+        if _campaign_open_contracts(lots_by_campaign[cand.campaign_id]) <= _EPS:
+            continue
+        if cand.strategy_type != open_strategy:
+            continue
+        cand_sig = {(leg.contract_key, leg.side) for leg in cand.active_legs}
+        if cand_sig == open_sig:
+            add_camp = cand
+            break
+
+    if add_camp is not None:
+        for lot in new_open_lots:
+            lot.campaign_id = add_camp.campaign_id
+            lots_by_campaign[add_camp.campaign_id].append(lot)
+            exec_attribution[lot.exec_id].campaign_id = add_camp.campaign_id
+            exec_attribution[lot.exec_id].strategy_type = add_camp.strategy_type
+
+        add_camp.steps.append(
+            RollStep(
+                step_index=len(add_camp.steps) + 1,
+                executed_at=ts_iso,
+                action="ADD",
+                summary=format_step_summary(
+                    "ADD",
+                    open_legs,
+                    cashflow_ex_fee=open_cash,
+                    contracts=open_contracts,
+                    already_aggregated=True,
+                ),
+                expiry=max(leg.expiry for leg in open_legs),
+                strike_summary=format_legs_strike_summary(open_legs, already_aggregated=True),
+                contracts=open_contracts,
+                cashflow_ex_fee=open_cash,
+                realized_pnl_ex_fee=0.0,
+                fees=open_fees,
+                ib_order_id=ep_ib_order_id,
+            )
+        )
+        add_camp.last_activity_at = ts_iso
+        add_camp.last_activity_at_dt = ep_max_dt
+        add_camp.active_legs = _legs_from_open_lots(lots_by_campaign[add_camp.campaign_id])
+        add_camp.current_summary = format_legs_position_label(
+            add_camp.active_legs, already_aggregated=True
+        )
+        add_camp.contracts_total += open_contracts
+        add_camp.last_roll_candidate_close = None
+        return camp_seq
+
+    # 3c. New campaign OPEN.
+    camp_seq += 1
+    new_cid = f"{underlying}-{camp_seq:04d}"
+    pos_lbl = format_legs_position_label(open_legs, already_aggregated=True)
+    for lot in new_open_lots:
+        lot.campaign_id = new_cid
+        lots_by_campaign[new_cid].append(lot)
+        exec_attribution[lot.exec_id].campaign_id = new_cid
+        exec_attribution[lot.exec_id].strategy_type = open_strategy
+
+    new_camp = CampaignRecord(
+        campaign_id=new_cid,
+        underlying=underlying,
+        strategy_type=open_strategy,
+        opened_at=ts_iso,
+        opened_at_dt=ep_min_dt,
+        last_activity_at=ts_iso,
+        last_activity_at_dt=ep_max_dt,
+        initial_summary=pos_lbl,
+        current_summary=pos_lbl,
+        contracts_total=open_contracts,
+        active_legs=list(open_legs),
+        steps=[
+            RollStep(
+                step_index=1,
+                executed_at=ts_iso,
+                action="OPEN",
+                summary=format_step_summary(
+                    "OPEN",
+                    open_legs,
+                    cashflow_ex_fee=open_cash,
+                    contracts=open_contracts,
+                    already_aggregated=True,
+                ),
+                expiry=max(leg.expiry for leg in open_legs),
+                strike_summary=format_legs_strike_summary(open_legs, already_aggregated=True),
+                contracts=open_contracts,
+                cashflow_ex_fee=open_cash,
+                realized_pnl_ex_fee=0.0,
+                fees=open_fees,
+                ib_order_id=ep_ib_order_id,
+            )
+        ],
+    )
+    campaigns.append(new_camp)
+    campaigns_by_id[new_cid] = new_camp
+    return camp_seq
+
+
 def build_underlying_ledger(
     underlying: str,
     execs: Sequence[NormalizedExecution],
@@ -632,7 +1302,11 @@ def build_underlying_ledger(
     """Reconstruct campaigns, rolls, FIFO option/stock lots, and attributions for one ticker."""
     stk_execs = sorted(
         (ex for ex in execs if ex.asset_class == "STK"),
-        key=lambda ex: (ex.executed_at_dt, ex.seq_index),
+        key=lambda ex: (
+            ex.executed_at_dt,
+            0 if ex.open_close == "O" else 1,
+            ex.seq_index,
+        ),
     )
     opt_execs = sorted(
         (ex for ex in execs if ex.asset_class == "OPT"),
@@ -668,202 +1342,29 @@ def build_underlying_ledger(
         ep_order_ids = {e.ib_order_id for e in ep if e.ib_order_id}
         ep_ib_order_id = next(iter(ep_order_ids)) if len(ep_order_ids) == 1 else None
 
-        # Advance stock fills up to episode timestamp (+ <=2s or shared ib_order_id buy-writes).
-        while stk_idx < n_stk:
-            stk_ex = stk_execs[stk_idx]
-            dt_diff = (stk_ex.executed_at_dt - ep_max_dt).total_seconds()
-            is_buywrite_pair = (stk_ex.side == "BOT" and 0.0 < dt_diff <= 2.0) or (
-                stk_ex.ib_order_id is not None and stk_ex.ib_order_id in ep_order_ids
-            )
-            if dt_diff <= 0.0 or is_buywrite_pair:
-                preferred_cids = _preferred_campaign_ids_for_stock(
-                    stk_ex, ep, ep_order_ids, opt_queues
-                )
-                _match_stk_execution(
-                    stk_ex,
-                    stk_queues,
-                    stk_realizations,
-                    exec_attribution,
-                    pre_ledger_shares=pre_ledger_shares,
-                    preferred_campaign_ids=preferred_cids,
-                )
-                stk_idx += 1
-            else:
-                break
+        stk_idx = _advance_stock_fills_for_episode(
+            stk_execs,
+            stk_idx,
+            ep=ep,
+            ep_max_dt=ep_max_dt,
+            ep_order_ids=ep_order_ids,
+            opt_queues=opt_queues,
+            stk_queues=stk_queues,
+            stk_realizations=stk_realizations,
+            exec_attribution=exec_attribution,
+            pre_ledger_shares=pre_ledger_shares,
+        )
 
-        # Separate closing slices and new opening lots via FIFO per leg in episode.
-        close_slices: list[_CloseSlice] = []
-        new_open_lots: list[OptLot] = []
-        new_open_legs_raw: list[AggregatedLeg] = []
-
-        for ex in ep:
-            assert ex.expiry is not None and ex.strike is not None and ex.right is not None
-            ckey: OptionContractKey = (ex.underlying, ex.expiry, ex.strike, ex.right)
-            q = opt_queues[ckey]
-            is_lifecycle_close = ex.event_code in ("EXPIRED", "ASSIGNED", "EXERCISED")
-            expected_lot_dir: Literal["LONG", "SHORT"] = "SHORT" if ex.side == "BOT" else "LONG"
-
-            close_qty_target = 0.0
-            open_qty_target = 0.0
-            if is_lifecycle_close or ex.open_close == "C":
-                close_qty_target = ex.quantity
-            elif ex.open_close == "O":
-                open_qty_target = ex.quantity
-            else:
-                # open_close is None (e.g. GATEWAY_LIVE): match opposite open lots first.
-                avail_opp = sum(
-                    lot.remaining_qty
-                    for lot in q
-                    if lot.direction == expected_lot_dir and lot.remaining_qty > _EPS
-                )
-                close_qty_target = min(ex.quantity, avail_opp)
-                open_qty_target = max(0.0, ex.quantity - close_qty_target)
-
-            ex_realized = 0.0
-            ex_campaign_id: str | None = None
-
-            if close_qty_target > _EPS:
-                rem_close = close_qty_target
-                # Prefer opposite direction lots; fallback for lifecycle closes if same side.
-                for target_dir in (
-                    (expected_lot_dir,)
-                    if not is_lifecycle_close
-                    else (expected_lot_dir, "LONG" if expected_lot_dir == "SHORT" else "SHORT")
-                ):
-                    if rem_close <= _EPS:
-                        break
-                    # Walk FIFO queue matching target_dir.
-                    kept: deque[OptLot] = deque()
-                    while q:
-                        lot = q.popleft()
-                        if lot.direction != target_dir or rem_close <= _EPS:
-                            kept.append(lot)
-                            continue
-                        matched = min(rem_close, lot.remaining_qty)
-                        lot_ratio = matched / lot.initial_qty if lot.initial_qty > _EPS else 0.0
-                        ex_ratio = matched / ex.quantity if ex.quantity > _EPS else 0.0
-                        open_cash = lot.open_cashflow_total * lot_ratio
-                        close_cash = ex.proceeds_ex_fee * ex_ratio
-                        pnl = open_cash + close_cash
-                        open_fee = lot.open_fee_total * lot_ratio
-                        close_fee = ex.commission_base * ex_ratio
-
-                        lot.remaining_qty -= matched
-                        lot.open_fee_remaining = max(0.0, lot.open_fee_remaining - open_fee)
-                        rem_close -= matched
-                        ex_realized += pnl
-                        ex_campaign_id = lot.campaign_id
-
-                        close_slices.append(
-                            _CloseSlice(
-                                campaign_id=lot.campaign_id,
-                                leg=AggregatedLeg(
-                                    underlying=ex.underlying,
-                                    expiry=ex.expiry,
-                                    strike=ex.strike,
-                                    right=ex.right,
-                                    side=ex.side,
-                                    quantity=matched,
-                                    price=ex.price,
-                                    cashflow_ex_fee=close_cash,
-                                    fees=close_fee,
-                                    multiplier=ex.multiplier,
-                                    conid=ex.conid or lot.conid,
-                                    symbol=ex.symbol,
-                                ),
-                                realized_pnl_ex_fee=pnl,
-                                event_code=ex.event_code,
-                                exec_id=ex.exec_id,
-                            )
-                        )
-                        if lot.remaining_qty > _EPS:
-                            kept.append(lot)
-                    opt_queues[ckey] = kept
-                    q = opt_queues[ckey]
-
-                # Unmatched close (opened prior to history window) — do not open phantom short/long!
-                if rem_close > _EPS:
-                    ex_ratio = rem_close / ex.quantity if ex.quantity > _EPS else 0.0
-                    unmatched_pnl = (
-                        ex.realized_pnl_ib * ex_ratio if ex.realized_pnl_ib is not None else 0.0
-                    )
-                    ex_realized += unmatched_pnl
-                    close_slices.append(
-                        _CloseSlice(
-                            campaign_id=None,
-                            leg=AggregatedLeg(
-                                underlying=ex.underlying,
-                                expiry=ex.expiry,
-                                strike=ex.strike,
-                                right=ex.right,
-                                side=ex.side,
-                                quantity=rem_close,
-                                price=ex.price,
-                                cashflow_ex_fee=ex.proceeds_ex_fee * ex_ratio,
-                                fees=ex.commission_base * ex_ratio,
-                                multiplier=ex.multiplier,
-                                conid=ex.conid,
-                                symbol=ex.symbol,
-                            ),
-                            realized_pnl_ex_fee=unmatched_pnl,
-                            event_code=ex.event_code,
-                            exec_id=ex.exec_id,
-                        )
-                    )
-
-            if open_qty_target > _EPS:
-                lot_seq += 1
-                ex_ratio = open_qty_target / ex.quantity if ex.quantity > _EPS else 1.0
-                open_cash = ex.proceeds_ex_fee * ex_ratio
-                open_fee = ex.commission_base * ex_ratio
-                new_lot = OptLot(
-                    lot_id=lot_seq,
-                    exec_id=ex.exec_id,
-                    underlying=ex.underlying,
-                    expiry=ex.expiry,
-                    strike=ex.strike,
-                    right=ex.right,
-                    multiplier=ex.multiplier,
-                    direction="LONG" if ex.side == "BOT" else "SHORT",
-                    initial_qty=open_qty_target,
-                    remaining_qty=open_qty_target,
-                    open_cashflow_total=open_cash,
-                    open_fee_total=open_fee,
-                    open_fee_remaining=open_fee,
-                    conid=ex.conid,
-                    symbol=ex.symbol,
-                    opened_at=ex.executed_at,
-                    opened_at_dt=ex.executed_at_dt,
-                )
-                q.append(new_lot)
-                new_open_lots.append(new_lot)
-                new_open_legs_raw.append(
-                    AggregatedLeg(
-                        underlying=ex.underlying,
-                        expiry=ex.expiry,
-                        strike=ex.strike,
-                        right=ex.right,
-                        side=ex.side,
-                        quantity=open_qty_target,
-                        price=ex.price,
-                        cashflow_ex_fee=open_cash,
-                        fees=open_fee,
-                        multiplier=ex.multiplier,
-                        conid=ex.conid,
-                        symbol=ex.symbol,
-                    )
-                )
-
-            exec_attribution[ex.exec_id] = ExecutionAttribution(
-                realized_pnl_ex_fee=ex_realized,
-                strategy_type="CUSTOM_COMBO",
-                campaign_id=ex_campaign_id,
-            )
+        close_slices, new_open_lots, new_open_legs_raw, lot_seq = _match_episode_option_lots(
+            ep,
+            opt_queues=opt_queues,
+            exec_attribution=exec_attribution,
+            lot_seq=lot_seq,
+        )
 
         # Compute available uncovered shares AFTER closes, BEFORE classifying new opens.
         net_shares = _current_net_stk_shares(stk_queues, pre_ledger_shares[0])
         already_covered_calls = _open_short_call_contracts(opt_queues)
-        # Subtract newly added short calls in this episode because they are being classified now.
         new_short_call_qty = sum(
             lot.remaining_qty
             for lot in new_open_lots
@@ -881,431 +1382,60 @@ def build_underlying_ledger(
             else None
         )
 
-        # Now resolve Campaign updates across all 3 structural patterns.
         slices_by_camp: dict[str | None, list[_CloseSlice]] = defaultdict(list)
         for sl in close_slices:
             slices_by_camp[sl.campaign_id].append(sl)
 
-        # Check Pattern 1: Simultaneous ROLL (1 campaign closed + new legs opened in same episode).
-        linked_campaigns = [cid for cid in slices_by_camp if cid is not None]
-        if (
-            len(linked_campaigns) == 1
-            and None not in slices_by_camp
-            and open_legs
-            and open_strategy is not None
+        # Pattern 1: Simultaneous ROLL (1 campaign closed + new legs opened in same episode).
+        if _try_apply_simultaneous_roll(
+            ep=ep,
+            ep_max_dt=ep_max_dt,
+            ep_ib_order_id=ep_ib_order_id,
+            slices_by_camp=slices_by_camp,
+            open_legs=open_legs,
+            open_strategy=open_strategy,
+            new_open_lots=new_open_lots,
+            campaigns_by_id=campaigns_by_id,
+            lots_by_campaign=lots_by_campaign,
+            exec_attribution=exec_attribution,
         ):
-            target_cid = linked_campaigns[0]
-            assert target_cid is not None
-            camp = campaigns_by_id[target_cid]
-            camp_slices = slices_by_camp[target_cid]
-            closed_legs = aggregate_legs([s.leg for s in camp_slices])
-            same_order = ep_ib_order_id is not None and all(
-                e.ib_order_id == ep_ib_order_id for e in ep
-            )
-            if _are_roll_compatible(
-                camp.strategy_type,
-                closed_legs,
-                open_strategy,
-                open_legs,
-                same_order=same_order,
-            ):
-                for lot in new_open_lots:
-                    lot.campaign_id = camp.campaign_id
-                    lots_by_campaign[camp.campaign_id].append(lot)
-                for ex in ep:
-                    exec_attribution[ex.exec_id].campaign_id = camp.campaign_id
-                    exec_attribution[ex.exec_id].strategy_type = camp.strategy_type
+            continue
 
-                roll_contracts = max(leg.quantity for leg in open_legs)
-                step_cash = sum(s.leg.cashflow_ex_fee for s in camp_slices) + sum(
-                    leg.cashflow_ex_fee for leg in open_legs
-                )
-                step_realized = sum(s.realized_pnl_ex_fee for s in camp_slices)
-                step_fees = sum(s.leg.fees for s in camp_slices) + sum(
-                    leg.fees for leg in open_legs
-                )
-                roll_label = compute_roll_label(closed_legs, open_legs)
-                summary = format_step_summary(
-                    "ROLL",
-                    open_legs,
-                    cashflow_ex_fee=step_cash,
-                    contracts=roll_contracts,
-                    roll_old_legs=closed_legs,
-                    already_aggregated=True,
-                )
-                exp_val = max(leg.expiry for leg in open_legs)
-                ts_iso = format_utc_iso(ep_max_dt)
-                camp.steps.append(
-                    RollStep(
-                        step_index=len(camp.steps) + 1,
-                        executed_at=ts_iso,
-                        action="ROLL",
-                        roll_label=roll_label,
-                        summary=summary,
-                        expiry=exp_val,
-                        strike_summary=format_legs_strike_summary(
-                            open_legs, already_aggregated=True
-                        ),
-                        contracts=roll_contracts,
-                        cashflow_ex_fee=step_cash,
-                        realized_pnl_ex_fee=step_realized,
-                        fees=step_fees,
-                        ib_order_id=ep_ib_order_id,
-                    )
-                )
-                camp.last_activity_at = ts_iso
-                camp.last_activity_at_dt = ep_max_dt
-                camp.active_legs = _legs_from_open_lots(lots_by_campaign[camp.campaign_id])
-                camp.current_summary = format_legs_position_label(
-                    camp.active_legs or open_legs, already_aggregated=True
-                )
-                camp.contracts_total = max(
-                    camp.contracts_total,
-                    _campaign_open_contracts(lots_by_campaign[camp.campaign_id]),
-                )
-                camp.terminal_event = None
-                camp.last_roll_candidate_close = None
-                continue
-
-        # Pattern 2 (or non-compatible close part): process close slices per campaign.
+        # Pattern 2: process close slices per campaign.
         for cid, camp_slices in slices_by_camp.items():
-            closed_legs = aggregate_legs([s.leg for s in camp_slices])
-            step_cash = sum(s.leg.cashflow_ex_fee for s in camp_slices)
-            step_realized = sum(s.realized_pnl_ex_fee for s in camp_slices)
-            step_fees = sum(s.leg.fees for s in camp_slices)
-            closed_contracts = max(leg.quantity for leg in closed_legs)
-            event_codes = {s.event_code for s in camp_slices}
-
-            if cid is None:
-                # Pre-window orphan close: create a standalone closed campaign record.
-                camp_seq += 1
-                orphan_cid = f"{underlying}-{camp_seq:04d}"
-                implied_open_legs = _invert_legs_for_classification(closed_legs)
-                orphan_strategy = classify_option_legs(
-                    implied_open_legs, available_stk_shares=net_shares
-                )
-                action: RollAction = (
-                    "ASSIGN"
-                    if "ASSIGNED" in event_codes
-                    else (
-                        "EXPIRE"
-                        if "EXPIRED" in event_codes
-                        else ("EXERCISE" if "EXERCISED" in event_codes else "CLOSE")
-                    )
-                )
-                ts_iso = format_utc_iso(ep_max_dt)
-                pos_lbl = format_legs_position_label(closed_legs, already_aggregated=True)
-                step = RollStep(
-                    step_index=1,
-                    executed_at=ts_iso,
-                    action=action,
-                    summary=format_step_summary(
-                        action,
-                        closed_legs,
-                        cashflow_ex_fee=step_cash,
-                        contracts=closed_contracts,
-                        already_aggregated=True,
-                    ),
-                    expiry=max(leg.expiry for leg in closed_legs),
-                    strike_summary=format_legs_strike_summary(closed_legs, already_aggregated=True),
-                    contracts=closed_contracts,
-                    cashflow_ex_fee=step_cash,
-                    realized_pnl_ex_fee=step_realized,
-                    fees=step_fees,
-                    ib_order_id=ep_ib_order_id,
-                )
-                orphan_camp = CampaignRecord(
-                    campaign_id=orphan_cid,
-                    underlying=underlying,
-                    strategy_type=orphan_strategy,
-                    opened_at=ts_iso,
-                    opened_at_dt=ep_min_dt,
-                    last_activity_at=ts_iso,
-                    last_activity_at_dt=ep_max_dt,
-                    initial_summary=pos_lbl,
-                    current_summary=pos_lbl,
-                    contracts_total=closed_contracts,
-                    steps=[step],
-                    active_legs=[],
-                    terminal_event=action,
-                )
-                for s in camp_slices:
-                    exec_attribution[s.exec_id].campaign_id = orphan_cid
-                    exec_attribution[s.exec_id].strategy_type = orphan_strategy
-                _record_assign_events(
-                    orphan_camp,
-                    action=action,
-                    underlying=underlying,
-                    closed_legs=closed_legs,
-                    ep_max_dt=ep_max_dt,
-                    ep_ib_order_id=ep_ib_order_id,
-                    stk_queues=stk_queues,
-                )
-                campaigns.append(orphan_camp)
-                campaigns_by_id[orphan_cid] = orphan_camp
-                continue
-
-            camp = campaigns_by_id[cid]
-            open_after = _campaign_open_contracts(lots_by_campaign[cid])
-            if "ASSIGNED" in event_codes:
-                action = "ASSIGN"
-            elif "EXPIRED" in event_codes:
-                action = "EXPIRE"
-            elif "EXERCISED" in event_codes:
-                action = "EXERCISE"
-            else:
-                action = "TRIM" if open_after > _EPS else "CLOSE"
-
-            ts_iso = format_utc_iso(ep_max_dt)
-            camp.steps.append(
-                RollStep(
-                    step_index=len(camp.steps) + 1,
-                    executed_at=ts_iso,
-                    action=action,
-                    summary=format_step_summary(
-                        action,
-                        closed_legs,
-                        cashflow_ex_fee=step_cash,
-                        contracts=closed_contracts,
-                        already_aggregated=True,
-                    ),
-                    expiry=max(leg.expiry for leg in closed_legs),
-                    strike_summary=format_legs_strike_summary(closed_legs, already_aggregated=True),
-                    contracts=closed_contracts,
-                    cashflow_ex_fee=step_cash,
-                    realized_pnl_ex_fee=step_realized,
-                    fees=step_fees,
-                    ib_order_id=ep_ib_order_id,
-                )
-            )
-            camp.last_activity_at = ts_iso
-            camp.last_activity_at_dt = ep_max_dt
-            remaining_active = _legs_from_open_lots(lots_by_campaign[cid])
-            camp.active_legs = remaining_active
-            if remaining_active:
-                camp.current_summary = format_legs_position_label(
-                    remaining_active, already_aggregated=True
-                )
-            else:
-                camp.current_summary = format_legs_position_label(
-                    closed_legs, already_aggregated=True
-                )
-
-            _record_assign_events(
-                camp,
-                action=action,
+            camp_seq = _process_campaign_close_slice(
+                cid,
+                camp_slices,
                 underlying=underlying,
-                closed_legs=closed_legs,
+                net_shares=net_shares,
+                ep_min_dt=ep_min_dt,
                 ep_max_dt=ep_max_dt,
                 ep_ib_order_id=ep_ib_order_id,
                 stk_queues=stk_queues,
+                campaigns=campaigns,
+                campaigns_by_id=campaigns_by_id,
+                lots_by_campaign=lots_by_campaign,
+                exec_attribution=exec_attribution,
+                camp_seq=camp_seq,
             )
-
-            if open_after <= _EPS:
-                camp.terminal_event = action
-            if action in ("CLOSE", "TRIM") and (open_after <= _EPS or len(camp.active_legs) <= 1):
-                camp.last_roll_candidate_close = _PendingRollClose(
-                    closed_at_dt=ep_max_dt,
-                    closed_legs=closed_legs,
-                    contracts=closed_contracts,
-                    cashflow=step_cash,
-                )
-            else:
-                camp.last_roll_candidate_close = None
-
-            for s in camp_slices:
-                exec_attribution[s.exec_id].campaign_id = cid
-                exec_attribution[s.exec_id].strategy_type = camp.strategy_type
 
         # Pattern 3: Handle remaining `open_legs` (1-day Roll Stitch, Scale-In ADD, or New OPEN).
         if open_legs and open_strategy is not None:
-            open_contracts = max(leg.quantity for leg in open_legs)
-            open_cash = sum(leg.cashflow_ex_fee for leg in open_legs)
-            open_fees = sum(leg.fees for leg in open_legs)
-            ts_iso = format_utc_iso(ep_max_dt)
-
-            # 3a. Search for 1-day roll candidate.
-            best_camp: CampaignRecord | None = None
-            best_score: tuple[float, float] = (float("inf"), float("inf"))
-            if roll_max_gap_hours > 0.0:
-                max_gap_td = timedelta(hours=roll_max_gap_hours)
-                for cand in campaigns:
-                    pending = cand.last_roll_candidate_close
-                    if pending is None:
-                        continue
-                    gap_td = ep_min_dt - pending.closed_at_dt
-                    if gap_td < timedelta(0) or gap_td > max_gap_td:
-                        continue
-                    if not _are_roll_compatible(
-                        cand.strategy_type,
-                        pending.closed_legs,
-                        open_strategy,
-                        open_legs,
-                        same_order=False,
-                    ):
-                        continue
-                    q1, q2 = pending.contracts, open_contracts
-                    if min(q1, q2) <= _EPS or max(q1, q2) > 4.0 * min(q1, q2) + _EPS:
-                        continue
-                    score = (abs(q1 - q2), gap_td.total_seconds())
-                    if score < best_score:
-                        best_score = score
-                        best_camp = cand
-
-            if best_camp is not None and best_camp.last_roll_candidate_close is not None:
-                pending = best_camp.last_roll_candidate_close
-                for lot in new_open_lots:
-                    lot.campaign_id = best_camp.campaign_id
-                    lots_by_campaign[best_camp.campaign_id].append(lot)
-                for lot in new_open_lots:
-                    exec_attribution[lot.exec_id].campaign_id = best_camp.campaign_id
-                    exec_attribution[lot.exec_id].strategy_type = best_camp.strategy_type
-
-                roll_label = compute_roll_label(pending.closed_legs, open_legs)
-                summary = format_step_summary(
-                    "ROLL",
-                    open_legs,
-                    cashflow_ex_fee=pending.cashflow + open_cash,
-                    contracts=open_contracts,
-                    roll_old_legs=pending.closed_legs,
-                    already_aggregated=True,
-                )
-                best_camp.steps.append(
-                    RollStep(
-                        step_index=len(best_camp.steps) + 1,
-                        executed_at=ts_iso,
-                        action="ROLL",
-                        roll_label=roll_label,
-                        summary=summary,
-                        expiry=max(leg.expiry for leg in open_legs),
-                        strike_summary=format_legs_strike_summary(
-                            open_legs, already_aggregated=True
-                        ),
-                        contracts=open_contracts,
-                        cashflow_ex_fee=open_cash,
-                        realized_pnl_ex_fee=0.0,
-                        fees=open_fees,
-                        ib_order_id=ep_ib_order_id,
-                    )
-                )
-                best_camp.last_activity_at = ts_iso
-                best_camp.last_activity_at_dt = ep_max_dt
-                best_camp.active_legs = _legs_from_open_lots(
-                    lots_by_campaign[best_camp.campaign_id]
-                )
-                best_camp.current_summary = format_legs_position_label(
-                    best_camp.active_legs or open_legs,
-                    already_aggregated=True,
-                )
-                best_camp.contracts_total = max(
-                    best_camp.contracts_total,
-                    _campaign_open_contracts(lots_by_campaign[best_camp.campaign_id]),
-                )
-                best_camp.terminal_event = None
-                best_camp.last_roll_candidate_close = None
-                continue
-
-            # 3b. Check scale-in ADD on an active campaign with identical leg keys & strategy.
-            open_sig = {(leg.contract_key, leg.side) for leg in open_legs}
-            add_camp: CampaignRecord | None = None
-            for cand in reversed(campaigns):
-                if _campaign_open_contracts(lots_by_campaign[cand.campaign_id]) <= _EPS:
-                    continue
-                if cand.strategy_type != open_strategy:
-                    continue
-                cand_sig = {(leg.contract_key, leg.side) for leg in cand.active_legs}
-                if cand_sig == open_sig:
-                    add_camp = cand
-                    break
-
-            if add_camp is not None:
-                for lot in new_open_lots:
-                    lot.campaign_id = add_camp.campaign_id
-                    lots_by_campaign[add_camp.campaign_id].append(lot)
-                    exec_attribution[lot.exec_id].campaign_id = add_camp.campaign_id
-                    exec_attribution[lot.exec_id].strategy_type = add_camp.strategy_type
-
-                add_camp.steps.append(
-                    RollStep(
-                        step_index=len(add_camp.steps) + 1,
-                        executed_at=ts_iso,
-                        action="ADD",
-                        summary=format_step_summary(
-                            "ADD",
-                            open_legs,
-                            cashflow_ex_fee=open_cash,
-                            contracts=open_contracts,
-                            already_aggregated=True,
-                        ),
-                        expiry=max(leg.expiry for leg in open_legs),
-                        strike_summary=format_legs_strike_summary(
-                            open_legs, already_aggregated=True
-                        ),
-                        contracts=open_contracts,
-                        cashflow_ex_fee=open_cash,
-                        realized_pnl_ex_fee=0.0,
-                        fees=open_fees,
-                        ib_order_id=ep_ib_order_id,
-                    )
-                )
-                add_camp.last_activity_at = ts_iso
-                add_camp.last_activity_at_dt = ep_max_dt
-                add_camp.active_legs = _legs_from_open_lots(lots_by_campaign[add_camp.campaign_id])
-                add_camp.current_summary = format_legs_position_label(
-                    add_camp.active_legs, already_aggregated=True
-                )
-                add_camp.contracts_total += open_contracts
-                add_camp.last_roll_candidate_close = None
-                continue
-
-            # 3c. New campaign OPEN.
-            camp_seq += 1
-            new_cid = f"{underlying}-{camp_seq:04d}"
-            pos_lbl = format_legs_position_label(open_legs, already_aggregated=True)
-            for lot in new_open_lots:
-                lot.campaign_id = new_cid
-                lots_by_campaign[new_cid].append(lot)
-                exec_attribution[lot.exec_id].campaign_id = new_cid
-                exec_attribution[lot.exec_id].strategy_type = open_strategy
-
-            new_camp = CampaignRecord(
-                campaign_id=new_cid,
+            camp_seq = _process_episode_opens(
                 underlying=underlying,
-                strategy_type=open_strategy,
-                opened_at=ts_iso,
-                opened_at_dt=ep_min_dt,
-                last_activity_at=ts_iso,
-                last_activity_at_dt=ep_max_dt,
-                initial_summary=pos_lbl,
-                current_summary=pos_lbl,
-                contracts_total=open_contracts,
-                active_legs=list(open_legs),
-                steps=[
-                    RollStep(
-                        step_index=1,
-                        executed_at=ts_iso,
-                        action="OPEN",
-                        summary=format_step_summary(
-                            "OPEN",
-                            open_legs,
-                            cashflow_ex_fee=open_cash,
-                            contracts=open_contracts,
-                            already_aggregated=True,
-                        ),
-                        expiry=max(leg.expiry for leg in open_legs),
-                        strike_summary=format_legs_strike_summary(
-                            open_legs, already_aggregated=True
-                        ),
-                        contracts=open_contracts,
-                        cashflow_ex_fee=open_cash,
-                        realized_pnl_ex_fee=0.0,
-                        fees=open_fees,
-                        ib_order_id=ep_ib_order_id,
-                    )
-                ],
+                open_legs=open_legs,
+                open_strategy=open_strategy,
+                new_open_lots=new_open_lots,
+                ep_min_dt=ep_min_dt,
+                ep_max_dt=ep_max_dt,
+                ep_ib_order_id=ep_ib_order_id,
+                roll_max_gap_hours=roll_max_gap_hours,
+                campaigns=campaigns,
+                campaigns_by_id=campaigns_by_id,
+                lots_by_campaign=lots_by_campaign,
+                exec_attribution=exec_attribution,
+                camp_seq=camp_seq,
             )
-            campaigns.append(new_camp)
-            campaigns_by_id[new_cid] = new_camp
 
     # Flush remaining stock fills occurring after the last option episode.
     while stk_idx < n_stk:
@@ -1318,7 +1448,6 @@ def build_underlying_ledger(
         )
         stk_idx += 1
 
-    # Link realized stock assignments/exercises to their option campaigns in a post-pass.
     _link_stock_realizations_to_assignments(campaigns, stk_realizations)
 
     open_opt_lots = [lot for q in opt_queues.values() for lot in q if lot.remaining_qty > _EPS]

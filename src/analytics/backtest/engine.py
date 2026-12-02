@@ -535,6 +535,53 @@ def _apply_wheel_or_cc_exit(
     return opt_net
 
 
+def _record_trade_step_outcome(
+    t: _OpenTradeState,
+    bar: DailyChainBar,
+    bar_ctx: BarContext,
+    step_data: EvaluatedStepData,
+    config: BacktestConfig,
+    run_state: _SimRunState,
+    *,
+    close_comm: float,
+    extra_flags: Sequence[str],
+    mark_unresolved: bool,
+    collect_steps: bool,
+) -> tuple[float | None, float | None]:
+    if collect_steps:
+        stk_shares, stk_basis, stk_mtm = _stock_step_mtm(run_state.stock_lot, bar_ctx.spot)
+        step, gross_pnl, net_pnl = _make_daily_step(
+            bar,
+            bar_ctx,
+            step_data,
+            entry_cash_mid_dollars=t.entry.entry_cash_mid_dollars,
+            entry_basis_dollars=t.entry.entry_basis_dollars,
+            commission_deducted=t.open_commission + close_comm,
+            close_price_mode=config.close_price_mode,
+            extra_flags=list(extra_flags),
+            mark_unresolved=mark_unresolved,
+            stock_shares=stk_shares,
+            stock_cost_basis=stk_basis,
+            stock_unrealized_pnl_dollars=stk_mtm,
+        )
+        t.steps.append(step)
+        step_flags = list(step.flags)
+    else:
+        gross_pnl, net_pnl = _compute_step_pnls(
+            step_data,
+            entry_cash_mid_dollars=t.entry.entry_cash_mid_dollars,
+            commission_deducted=t.open_commission + close_comm,
+            mark_unresolved=mark_unresolved,
+        )
+        step_flags = deduplicate_flags([*step_data.flags, *extra_flags])
+        _record_step_diagnostics(run_state, step_flags, quote_missing=(net_pnl is None))
+    t.last_step_flags = step_flags
+    t.last_step_gross_pnl = gross_pnl
+    t.last_step_net_pnl = net_pnl
+    t.flags = deduplicate_flags([*t.flags, *step_flags])
+    return gross_pnl, net_pnl
+
+
 def _step_open_trade(
     t: _OpenTradeState,
     bar: DailyChainBar,
@@ -564,35 +611,18 @@ def _step_open_trade(
 
     if roll_entry is not None:
         close_comm = round(config.commission_per_contract * float(t.total_contracts), 2)
-        if collect_steps:
-            stk_shares, stk_basis, stk_mtm = _stock_step_mtm(run_state.stock_lot, bar_ctx.spot)
-            step, gross_pnl, net_pnl = _make_daily_step(
-                bar,
-                bar_ctx,
-                step_data,
-                entry_cash_mid_dollars=t.entry.entry_cash_mid_dollars,
-                entry_basis_dollars=t.entry.entry_basis_dollars,
-                commission_deducted=t.open_commission + close_comm,
-                close_price_mode=config.close_price_mode,
-                extra_flags=["ROLLED"],
-                stock_shares=stk_shares,
-                stock_cost_basis=stk_basis,
-                stock_unrealized_pnl_dollars=stk_mtm,
-            )
-            t.steps.append(step)
-            step_flags = list(step.flags)
-        else:
-            gross_pnl, net_pnl = _compute_step_pnls(
-                step_data,
-                entry_cash_mid_dollars=t.entry.entry_cash_mid_dollars,
-                commission_deducted=t.open_commission + close_comm,
-            )
-            step_flags = deduplicate_flags([*step_data.flags, "ROLLED"])
-            _record_step_diagnostics(run_state, step_flags, quote_missing=(net_pnl is None))
-        t.last_step_flags = step_flags
-        t.last_step_gross_pnl = gross_pnl
-        t.last_step_net_pnl = net_pnl
-        t.flags = deduplicate_flags([*t.flags, *step_flags])
+        gross_pnl, net_pnl = _record_trade_step_outcome(
+            t,
+            bar,
+            bar_ctx,
+            step_data,
+            config,
+            run_state,
+            close_comm=close_comm,
+            extra_flags=["ROLLED"],
+            mark_unresolved=False,
+            collect_steps=collect_steps,
+        )
         t.exit_date, t.exit_snapshot_id = bar.market_date, bar.snapshot_id
         t.status = "CLOSED"
         t.exit_value_dollars = step_data.active_close_value_dollars
@@ -629,37 +659,18 @@ def _step_open_trade(
         )
         close_comm = round(config.commission_per_contract * float(contracts), 2)
 
-    if collect_steps:
-        stk_shares, stk_basis, stk_mtm = _stock_step_mtm(run_state.stock_lot, bar_ctx.spot)
-        step, gross_pnl, net_pnl = _make_daily_step(
-            bar,
-            bar_ctx,
-            step_data,
-            entry_cash_mid_dollars=t.entry.entry_cash_mid_dollars,
-            entry_basis_dollars=t.entry.entry_basis_dollars,
-            commission_deducted=t.open_commission + close_comm,
-            close_price_mode=config.close_price_mode,
-            extra_flags=[*exit_dec.flags, *roll_flags],
-            mark_unresolved=exit_dec.unresolved,
-            stock_shares=stk_shares,
-            stock_cost_basis=stk_basis,
-            stock_unrealized_pnl_dollars=stk_mtm,
-        )
-        t.steps.append(step)
-        step_flags = list(step.flags)
-    else:
-        gross_pnl, net_pnl = _compute_step_pnls(
-            step_data,
-            entry_cash_mid_dollars=t.entry.entry_cash_mid_dollars,
-            commission_deducted=t.open_commission + close_comm,
-            mark_unresolved=exit_dec.unresolved,
-        )
-        step_flags = deduplicate_flags([*step_data.flags, *exit_dec.flags, *roll_flags])
-        _record_step_diagnostics(run_state, step_flags, quote_missing=(net_pnl is None))
-    t.last_step_flags = step_flags
-    t.last_step_gross_pnl = gross_pnl
-    t.last_step_net_pnl = net_pnl
-    t.flags = deduplicate_flags([*t.flags, *step_flags])
+    gross_pnl, net_pnl = _record_trade_step_outcome(
+        t,
+        bar,
+        bar_ctx,
+        step_data,
+        config,
+        run_state,
+        close_comm=close_comm,
+        extra_flags=[*exit_dec.flags, *roll_flags],
+        mark_unresolved=exit_dec.unresolved,
+        collect_steps=collect_steps,
+    )
     run_state.notes.extend(exit_dec.notes)
 
     if not exit_dec.should_exit:
@@ -894,227 +905,219 @@ def _emit_equity_point(
     )
 
 
-def _simulate_bars(
+def _init_broker_fill_anchor(
     ordered_bars: Sequence[DailyChainBar],
+    config: BacktestConfig,
+    broker_fill_anchor: BrokerFillAnchor,
+    *,
+    ticker: str,
+    entry_legs: Sequence[StrategyLegInput] | None,
+    trade_id: str | None,
+    collect_steps: bool,
+    state: _SimRunState,
+) -> Sequence[DailyChainBar]:
+    active_bars, anchor_ts_eff, anchor_notes = _prepare_anchor_bars(
+        ordered_bars, broker_fill_anchor
+    )
+    state.notes.extend(anchor_notes)
+    anchor_entry = build_broker_fill_entry(
+        entry_legs or (),
+        config,
+        broker_fill_anchor,
+        reference_bar=active_bars[0],
+    )
+    anchor_bar, anchor_ctx = _build_anchor_bar_and_context(
+        broker_fill_anchor,
+        active_bars[0],
+        anchor_ts_override=anchor_ts_eff,
+    )
+    state.trade_seq += 1
+    resolved_tid = trade_id or f"{ticker}_BT_{state.trade_seq:04d}"
+    t_state = _start_trade_state(
+        resolved_tid,
+        anchor_bar,
+        anchor_ctx,
+        anchor_entry,
+        config,
+        collect_steps=collect_steps,
+        run_state=state,
+    )
+    state.all_trades.append(t_state)
+    state.active_open.append(t_state)
+    _emit_equity_point(
+        state,
+        anchor_bar,
+        anchor_ctx.spot,
+        [*anchor_ctx.flags, *t_state.flags],
+        config,
+    )
+    return active_bars
+
+
+def _process_active_trades_for_bar(
+    state: _SimRunState,
+    bar: DailyChainBar,
+    bar_idx: int,
+    bar_ctx: BarContext,
+    bar_flags: list[str],
     config: BacktestConfig,
     *,
     ticker: str,
     mode: BacktestMode,
-    entry_legs: Sequence[StrategyLegInput] | None = None,
-    broker_fill_anchor: BrokerFillAnchor | None = None,
-    trade_id: str | None = None,
-    fast_cache: FastBarCache | None = None,
-    need_greeks: bool = True,
-    collect_steps: bool = True,
-) -> BacktestSimulationResult:
-    if not ordered_bars:
-        return BacktestSimulationResult(
-            ticker=ticker,
-            mode=mode,
-            config=config,
-            summary=build_portfolio_summary(config, [], [], 0, 0),
-            notes=["No daily bars provided for backtest."],
-            assumptions=list(BACKTEST_ASSUMPTIONS),
-        )
-
-    state = _SimRunState(peak_equity=config.initial_capital)
-    active_bars: Sequence[DailyChainBar] = ordered_bars
-
-    if broker_fill_anchor is not None:
-        active_bars, anchor_ts_eff, anchor_notes = _prepare_anchor_bars(
-            ordered_bars, broker_fill_anchor
-        )
-        state.notes.extend(anchor_notes)
-        anchor_entry = build_broker_fill_entry(
-            entry_legs or (),
+    fast_cache: FastBarCache | None,
+    use_cache: bool,
+    need_greeks: bool,
+    collect_steps: bool,
+) -> None:
+    still_open: list[_OpenTradeState] = []
+    for t in state.active_open:
+        stays_open, realized_delta, rolled_entry = _step_open_trade(
+            t,
+            bar,
+            bar_ctx,
             config,
-            broker_fill_anchor,
-            reference_bar=active_bars[0],
-        )
-        anchor_bar, anchor_ctx = _build_anchor_bar_and_context(
-            broker_fill_anchor,
-            active_bars[0],
-            anchor_ts_override=anchor_ts_eff,
-        )
-        state.trade_seq += 1
-        resolved_tid = trade_id or f"{ticker}_BT_{state.trade_seq:04d}"
-        t_state = _start_trade_state(
-            resolved_tid,
-            anchor_bar,
-            anchor_ctx,
-            anchor_entry,
-            config,
-            collect_steps=collect_steps,
-            run_state=state,
-        )
-        state.all_trades.append(t_state)
-        state.active_open.append(t_state)
-        _emit_equity_point(
             state,
-            anchor_bar,
-            anchor_ctx.spot,
-            [*anchor_ctx.flags, *t_state.flags],
-            config,
+            fast_cache=fast_cache if use_cache else None,
+            bar_idx=bar_idx if use_cache else None,
+            need_greeks=need_greeks,
+            collect_steps=collect_steps,
         )
-
-    for bar_idx, bar in enumerate(active_bars):
-        bar_ctx = (
-            fast_cache.entries[bar_idx].ctx
-            if (fast_cache is not None and broker_fill_anchor is None)
-            else extract_bar_context(bar)
-        )
-        bar_flags: list[str] = list(bar_ctx.flags)
-        if FLAG_NO_USABLE_DAILY_SNAPSHOT in bar_ctx.flags:
-            state.unusable_bars += 1
-
-        still_open: list[_OpenTradeState] = []
-        for t in state.active_open:
-            stays_open, realized_delta, rolled_entry = _step_open_trade(
-                t,
+        state.realized_pnl += realized_delta
+        bar_flags.extend(t.last_step_flags)
+        if t.status == "UNRESOLVED":
+            bar_flags.append("UNRESOLVED_TRADE")
+            state.notes.append(
+                f"{t.trade_id} kept UNRESOLVED on {bar.market_date}: missing settlement spot/leg."
+            )
+        if stays_open:
+            still_open.append(t)
+        elif rolled_entry is not None:
+            if mode == "SYSTEMATIC":
+                record_entry_attempt(bar, bar_idx, state.cadence)
+            state.trade_seq += 1
+            rolled_tid = f"{ticker}_BT_{state.trade_seq:04d}"
+            t_rolled = _start_trade_state(
+                rolled_tid,
                 bar,
                 bar_ctx,
+                rolled_entry,
                 config,
-                state,
-                fast_cache=fast_cache if broker_fill_anchor is None else None,
-                bar_idx=bar_idx if broker_fill_anchor is None else None,
-                need_greeks=need_greeks,
+                wheel_phase=t.wheel_phase,
+                stock_lot=state.stock_lot,
                 collect_steps=collect_steps,
+                run_state=state,
             )
-            state.realized_pnl += realized_delta
-            bar_flags.extend(t.last_step_flags)
-            if t.status == "UNRESOLVED":
-                bar_flags.append("UNRESOLVED_TRADE")
-                state.notes.append(
-                    f"{t.trade_id} kept UNRESOLVED on {bar.market_date}: "
-                    "missing settlement spot/leg."
-                )
-            if stays_open:
-                still_open.append(t)
-            elif rolled_entry is not None:
-                if mode == "SYSTEMATIC":
-                    record_entry_attempt(bar, bar_idx, state.cadence)
-                state.trade_seq += 1
-                rolled_tid = f"{ticker}_BT_{state.trade_seq:04d}"
-                t_rolled = _start_trade_state(
-                    rolled_tid,
-                    bar,
-                    bar_ctx,
-                    rolled_entry,
-                    config,
-                    wheel_phase=t.wheel_phase,
-                    stock_lot=state.stock_lot,
-                    collect_steps=collect_steps,
-                    run_state=state,
-                )
-                state.all_trades.append(t_rolled)
-                still_open.append(t_rolled)
-                bar_flags.extend(t_rolled.flags)
-        state.active_open = still_open
+            state.all_trades.append(t_rolled)
+            still_open.append(t_rolled)
+            bar_flags.extend(t_rolled.flags)
+    state.active_open = still_open
 
-        is_wheel_or_cc = config.strategy_kind in ("COVERED_CALL", "WHEEL")
-        want_entry = (
-            (bar_idx == 0 and broker_fill_anchor is None)
-            if mode == "SINGLE_TRADE"
-            else (
-                False
-                if (is_wheel_or_cc and state.active_open)
-                else should_attempt_entry(
-                    bar, bar_idx, config, len(state.active_open), state.cadence
-                )
-            )
+
+def _attempt_bar_entry(
+    state: _SimRunState,
+    bar: DailyChainBar,
+    bar_idx: int,
+    bar_ctx: BarContext,
+    bar_flags: list[str],
+    config: BacktestConfig,
+    *,
+    ticker: str,
+    mode: BacktestMode,
+    entry_legs: Sequence[StrategyLegInput] | None,
+    trade_id: str | None,
+    fast_cache: FastBarCache | None,
+    use_cache: bool,
+    collect_steps: bool,
+) -> None:
+    entry_wheel_phase: WheelPhase | None = None
+    if config.strategy_kind == "COVERED_CALL":
+        entry_wheel_phase = "CC"
+    elif config.strategy_kind == "WHEEL":
+        entry_wheel_phase = "CC" if state.stock_lot is not None else "CSP"
+
+    entry_res, _entry_notes, skip_reason = build_entry_candidate_outcome(
+        bar,
+        config,
+        legs=entry_legs,
+        raise_on_error=(mode == "SINGLE_TRADE"),
+        ctx=bar_ctx,
+        wheel_phase=entry_wheel_phase,
+        stock_cost_basis=(
+            state.stock_lot.cost_basis if state.stock_lot is not None else bar_ctx.spot
+        ),
+        cycle_credits_per_share=(
+            state.stock_lot.cycle_credits_per_share if state.stock_lot is not None else 0.0
+        ),
+        fast_cache=fast_cache if use_cache else None,
+        bar_idx=bar_idx if use_cache else None,
+    )
+    if entry_res is None:
+        reason_key = skip_reason or "ENTRY_SKIPPED"
+        state.skipped_by_reason[reason_key] = state.skipped_by_reason.get(reason_key, 0) + 1
+        bar_flags.append("ENTRY_SKIPPED")
+        return
+
+    if (
+        config.strategy_kind == "COVERED_CALL"
+        and state.stock_lot is None
+        and bar_ctx.spot is not None
+        and bar_ctx.spot > 0.0
+    ):
+        shares = 100 * config.qty
+        open_comm_est = round(
+            config.commission_per_contract * float(sum(leg.qty for leg in entry_res.legs)),
+            2,
         )
-        if want_entry:
-            entry_wheel_phase: WheelPhase | None = None
-            if config.strategy_kind == "COVERED_CALL":
-                entry_wheel_phase = "CC"
-            elif config.strategy_kind == "WHEEL":
-                entry_wheel_phase = "CC" if state.stock_lot is not None else "CSP"
+        state.stock_lot = _SyntheticStockLot(
+            shares=shares,
+            cost_basis=bar_ctx.spot,
+            acquired_date=bar.market_date,
+            acquired_snapshot_id=bar.snapshot_id,
+            cycle_credits_per_share=round(
+                (entry_res.entry_cash_mid_dollars - open_comm_est) / float(shares), 4
+            ),
+            last_unrealized_pnl=0.0,
+        )
+        entry_res = EntryBuildResult(
+            legs=entry_res.legs,
+            entry_cash_mid_dollars=entry_res.entry_cash_mid_dollars,
+            entry_cash_natural_dollars=entry_res.entry_cash_natural_dollars,
+            entry_basis_dollars=entry_res.entry_basis_dollars,
+            max_profit_dollars=entry_res.max_profit_dollars,
+            max_loss_dollars=entry_res.max_loss_dollars,
+            max_loss_unbounded=entry_res.max_loss_unbounded,
+            initial_step=entry_res.initial_step,
+            selection_notes=deduplicate_flags(
+                [
+                    f"Acquired {shares} synthetic shares @ ${bar_ctx.spot:.2f}.",
+                    *entry_res.selection_notes,
+                ]
+            ),
+            flags=deduplicate_flags([FLAG_SYNTHETIC_STOCK_ENTRY, *entry_res.flags]),
+        )
+    if mode == "SYSTEMATIC":
+        record_entry_attempt(bar, bar_idx, state.cadence)
+    state.trade_seq += 1
+    resolved_tid = (
+        trade_id if (mode == "SINGLE_TRADE" and trade_id) else f"{ticker}_BT_{state.trade_seq:04d}"
+    )
+    t_state = _start_trade_state(
+        resolved_tid,
+        bar,
+        bar_ctx,
+        entry_res,
+        config,
+        wheel_phase=entry_wheel_phase,
+        stock_lot=state.stock_lot,
+        collect_steps=collect_steps,
+        run_state=state,
+    )
+    state.all_trades.append(t_state)
+    state.active_open.append(t_state)
+    bar_flags.extend(t_state.flags)
 
-            entry_res, _entry_notes, skip_reason = build_entry_candidate_outcome(
-                bar,
-                config,
-                legs=entry_legs,
-                raise_on_error=(mode == "SINGLE_TRADE"),
-                ctx=bar_ctx,
-                wheel_phase=entry_wheel_phase,
-                stock_cost_basis=(
-                    state.stock_lot.cost_basis if state.stock_lot is not None else bar_ctx.spot
-                ),
-                cycle_credits_per_share=(
-                    state.stock_lot.cycle_credits_per_share if state.stock_lot is not None else 0.0
-                ),
-                fast_cache=fast_cache if broker_fill_anchor is None else None,
-                bar_idx=bar_idx if broker_fill_anchor is None else None,
-            )
-            if entry_res is not None:
-                if (
-                    config.strategy_kind == "COVERED_CALL"
-                    and state.stock_lot is None
-                    and bar_ctx.spot is not None
-                    and bar_ctx.spot > 0.0
-                ):
-                    shares = 100 * config.qty
-                    open_comm_est = round(
-                        config.commission_per_contract
-                        * float(sum(leg.qty for leg in entry_res.legs)),
-                        2,
-                    )
-                    state.stock_lot = _SyntheticStockLot(
-                        shares=shares,
-                        cost_basis=bar_ctx.spot,
-                        acquired_date=bar.market_date,
-                        acquired_snapshot_id=bar.snapshot_id,
-                        cycle_credits_per_share=round(
-                            (entry_res.entry_cash_mid_dollars - open_comm_est) / float(shares), 4
-                        ),
-                        last_unrealized_pnl=0.0,
-                    )
-                    entry_res = EntryBuildResult(
-                        legs=entry_res.legs,
-                        entry_cash_mid_dollars=entry_res.entry_cash_mid_dollars,
-                        entry_cash_natural_dollars=entry_res.entry_cash_natural_dollars,
-                        entry_basis_dollars=entry_res.entry_basis_dollars,
-                        max_profit_dollars=entry_res.max_profit_dollars,
-                        max_loss_dollars=entry_res.max_loss_dollars,
-                        max_loss_unbounded=entry_res.max_loss_unbounded,
-                        initial_step=entry_res.initial_step,
-                        selection_notes=deduplicate_flags(
-                            [
-                                f"Acquired {shares} synthetic shares @ ${bar_ctx.spot:.2f}.",
-                                *entry_res.selection_notes,
-                            ]
-                        ),
-                        flags=deduplicate_flags([FLAG_SYNTHETIC_STOCK_ENTRY, *entry_res.flags]),
-                    )
-                if mode == "SYSTEMATIC":
-                    record_entry_attempt(bar, bar_idx, state.cadence)
-                state.trade_seq += 1
-                resolved_tid = (
-                    trade_id
-                    if (mode == "SINGLE_TRADE" and trade_id)
-                    else f"{ticker}_BT_{state.trade_seq:04d}"
-                )
-                t_state = _start_trade_state(
-                    resolved_tid,
-                    bar,
-                    bar_ctx,
-                    entry_res,
-                    config,
-                    wheel_phase=entry_wheel_phase,
-                    stock_lot=state.stock_lot,
-                    collect_steps=collect_steps,
-                    run_state=state,
-                )
-                state.all_trades.append(t_state)
-                state.active_open.append(t_state)
-                bar_flags.extend(t_state.flags)
-            else:
-                reason_key = skip_reason or "ENTRY_SKIPPED"
-                state.skipped_by_reason[reason_key] = state.skipped_by_reason.get(reason_key, 0) + 1
-                bar_flags.append("ENTRY_SKIPPED")
 
-        _emit_equity_point(state, bar, bar_ctx.spot, bar_flags, config)
-
+def _append_simulation_summary_notes(state: _SimRunState, *, collect_steps: bool) -> None:
     if state.unusable_bars > 0:
         state.notes.append(
             f"{state.unusable_bars} daily bar(s) had no usable snapshot (NO_USABLE_DAILY_SNAPSHOT)."
@@ -1169,6 +1172,105 @@ def _simulate_bars(
             "Portfolio equity dropped to <= $0.00 (CAPITAL_DEPLETED: position notional losses "
             "exceeded initial_capital; percentage drawdown capped at 100%)."
         )
+
+
+def _simulate_bars(
+    ordered_bars: Sequence[DailyChainBar],
+    config: BacktestConfig,
+    *,
+    ticker: str,
+    mode: BacktestMode,
+    entry_legs: Sequence[StrategyLegInput] | None = None,
+    broker_fill_anchor: BrokerFillAnchor | None = None,
+    trade_id: str | None = None,
+    fast_cache: FastBarCache | None = None,
+    need_greeks: bool = True,
+    collect_steps: bool = True,
+) -> BacktestSimulationResult:
+    if not ordered_bars:
+        return BacktestSimulationResult(
+            ticker=ticker,
+            mode=mode,
+            config=config,
+            summary=build_portfolio_summary(config, [], [], 0, 0),
+            notes=["No daily bars provided for backtest."],
+            assumptions=list(BACKTEST_ASSUMPTIONS),
+        )
+
+    state = _SimRunState(peak_equity=config.initial_capital)
+    use_cache = broker_fill_anchor is None
+    active_bars: Sequence[DailyChainBar] = (
+        _init_broker_fill_anchor(
+            ordered_bars,
+            config,
+            broker_fill_anchor,
+            ticker=ticker,
+            entry_legs=entry_legs,
+            trade_id=trade_id,
+            collect_steps=collect_steps,
+            state=state,
+        )
+        if broker_fill_anchor is not None
+        else ordered_bars
+    )
+
+    is_wheel_or_cc = config.strategy_kind in ("COVERED_CALL", "WHEEL")
+    for bar_idx, bar in enumerate(active_bars):
+        bar_ctx = (
+            fast_cache.entries[bar_idx].ctx
+            if (fast_cache is not None and use_cache)
+            else extract_bar_context(bar)
+        )
+        bar_flags: list[str] = list(bar_ctx.flags)
+        if FLAG_NO_USABLE_DAILY_SNAPSHOT in bar_ctx.flags:
+            state.unusable_bars += 1
+
+        _process_active_trades_for_bar(
+            state,
+            bar,
+            bar_idx,
+            bar_ctx,
+            bar_flags,
+            config,
+            ticker=ticker,
+            mode=mode,
+            fast_cache=fast_cache,
+            use_cache=use_cache,
+            need_greeks=need_greeks,
+            collect_steps=collect_steps,
+        )
+
+        want_entry = (
+            (bar_idx == 0 and use_cache)
+            if mode == "SINGLE_TRADE"
+            else (
+                False
+                if (is_wheel_or_cc and state.active_open)
+                else should_attempt_entry(
+                    bar, bar_idx, config, len(state.active_open), state.cadence
+                )
+            )
+        )
+        if want_entry:
+            _attempt_bar_entry(
+                state,
+                bar,
+                bar_idx,
+                bar_ctx,
+                bar_flags,
+                config,
+                ticker=ticker,
+                mode=mode,
+                entry_legs=entry_legs,
+                trade_id=trade_id,
+                fast_cache=fast_cache,
+                use_cache=use_cache,
+                collect_steps=collect_steps,
+            )
+
+        _emit_equity_point(state, bar, bar_ctx.spot, bar_flags, config)
+
+    _append_simulation_summary_notes(state, collect_steps=collect_steps)
 
     final_trades = [
         _finalize(t, active_bars[-1], config, open_stock_lot=state.stock_lot)

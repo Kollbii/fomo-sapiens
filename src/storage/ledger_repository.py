@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.core.config import PROJECT_ROOT
 from src.core.exceptions import StorageSchemaError
+from src.core.time_utils import utc_now_iso as _utc_now_iso
 from src.storage._atomic import StatSig, atomic_write_bytes, atomic_write_csv, path_stat_sig
 from src.storage.ledger_schema import (
     FLEX_SOURCES,
@@ -30,10 +31,6 @@ from src.storage.ledger_schema import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_utc_iso(ts: str) -> datetime:

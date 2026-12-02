@@ -16,6 +16,7 @@ from typing import Final
 
 from src.core.calendar import et_date
 from src.core.exceptions import StorageSchemaError
+from src.core.time_utils import today_et
 from src.services._concurrency import BlockingRunner
 from src.services.schemas import WatchlistEntry, WatchlistResponse
 from src.storage.csv_repository import CSVRepository
@@ -120,7 +121,7 @@ class WatchlistService:
         return state
 
     def _today_et(self) -> date:
-        return et_date(self.clock())
+        return today_et(self.clock())
 
     def _entries(self, tickers: Sequence[str], today: date) -> tuple[list[WatchlistEntry], bool]:
         try:

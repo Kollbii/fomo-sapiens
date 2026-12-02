@@ -307,10 +307,9 @@
   scroll-margin-top: 58px;
 }
 
-html[data-workspace-mode="desk"] #best-option-card {
-  order: -1;
-}
-
+html[data-show-kpi-strip="false"] .kpi-strip,
+html[data-workspace-mode="screener"] .kpi-strip,
+html[data-workspace-mode="screener"] .chain-panel,
 html[data-workspace-mode="portfolio"] .kpi-strip,
 html[data-workspace-mode="portfolio"] .chain-panel,
 html[data-workspace-mode="backtest"] .kpi-strip,
@@ -481,5 +480,28 @@ html[data-workspace-mode="backtest"] .chain-panel {
   width: 100%;
   min-height: 190px;
   height: 100%;
+}
+
+.chart-canvas.is-idle,
+.chart-canvas--backtest.is-idle,
+.chart-canvas--corridor.is-idle,
+.chart-canvas--ledger.is-idle,
+.chart-canvas--strategy.is-idle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chart-empty-state,
+.ledger-empty-state,
+.strategy-empty-state {
+  padding: 20px;
+  text-align: center;
+  max-width: 440px;
+  margin: 0 auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 

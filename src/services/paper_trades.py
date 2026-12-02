@@ -39,6 +39,7 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
 )
 from src.core.security import TickerValidator
+from src.core.time_utils import ensure_utc, normalize_iso_expiry, today_et, utc_now_iso
 from src.services.schemas import (
     PaperTradesLedgerSyncResponse,
     PaperTradesListResponse,
@@ -90,15 +91,10 @@ def map_ledger_strategy(strategy_type: LedgerStrategyType | str) -> tuple[Strate
 
 
 def _to_iso_expiry(raw: str) -> str:
-    cleaned = raw.strip()
-    if re.fullmatch(r"\d{8}", cleaned):
-        iso = f"{cleaned[:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-        date.fromisoformat(iso)
-        return iso
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
-        date.fromisoformat(cleaned)
-        return cleaned
-    raise ValueError(f"Invalid option expiry {raw!r}")
+    iso = normalize_iso_expiry(raw)
+    if iso is None:
+        raise ValueError(f"Invalid option expiry {raw!r}")
+    return iso
 
 
 def _parse_opened_dt(raw: str | None) -> datetime | None:
@@ -160,14 +156,13 @@ class PaperTradeService:
             )
 
     def _now_utc(self) -> datetime:
-        dt = self.clock()
-        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return ensure_utc(self.clock())
 
     def _now_iso(self) -> str:
-        return self._now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+        return utc_now_iso(self.clock())
 
     def _today_et(self) -> date:
-        return et_date(self._now_utc())
+        return today_et(self.clock())
 
     def ensure_layout(self) -> None:
         """Provision metadata and tracked directories idempotently."""

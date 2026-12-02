@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -44,6 +44,8 @@ from src.analytics.ledger.rolls import (
     build_underlying_ledger,
     resolve_campaign_status,
 )
+from src.core.time_utils import opt_int
+from src.core.time_utils import opt_str as _opt_str
 from src.storage.ledger_schema import (
     LedgerAssetClass,
     LedgerEventCode,
@@ -115,22 +117,8 @@ def _finite_float(value: Any, *, default: float | None = None) -> float | None:
 
 
 def _opt_int(value: Any) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        num = int(value)
-    else:
-        num = int(value)
-    return num if num > 0 else None
-
-
-def _opt_str(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text if text else None
+    num = opt_int(value)
+    return num if num is not None and num > 0 else None
 
 
 def _parse_utc_dt_and_iso(raw: Any) -> tuple[datetime, str]:
@@ -403,59 +391,18 @@ def _resolve_mark(
     return None, "NONE"
 
 
-def _build_open_positions(
+def _append_open_opt_lot_views(
+    open_views: list[LedgerOpenPositionView],
+    matched_opt_keys: set[_OptPosKey],
     *,
-    open_opt_lots_all: list[OptLot],
-    open_stk_lots_all: list[StkLot],
-    positions_list: list[NormalizedPosition],
-    campaigns_by_id: dict[str, CampaignRecord],
-    campaign_open_contracts_map: dict[str, float],
-    include_stock_gain: bool,
+    open_opt_lots_all: Sequence[OptLot],
+    pos_opt_map: Mapping[_OptPosKey, NormalizedPosition],
+    pos_stk_map: Mapping[_StkPosKey, NormalizedPosition],
+    campaigns_by_id: Mapping[str, CampaignRecord],
+    gw_opt_snapshot_ts: str,
     live_marks: dict[int, float] | None,
-    latest_opt_exec_at: dict[_OptPosKey, str] | None = None,
-    latest_stk_exec_at: dict[_StkPosKey, str] | None = None,
-) -> list[LedgerOpenPositionView]:
-    pos_opt_map: dict[_OptPosKey, NormalizedPosition] = {}
-    pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {}
-    for pos in positions_list:
-        if pos.asset_class == "OPT":
-            assert pos.expiry is not None and pos.strike is not None and pos.right is not None
-            pos_opt_map[_opt_pos_key(pos.underlying, pos.expiry, pos.strike, pos.right)] = pos
-        else:
-            pos_stk_map[_stk_pos_key(pos.underlying)] = pos
-
-    gw_opt_snapshot_ts = max(
-        (
-            p.updated_at
-            for p in positions_list
-            if p.source == "GATEWAY_LIVE" and p.asset_class == "OPT" and p.updated_at
-        ),
-        default="",
-    )
-    gw_stk_snapshot_ts = max(
-        (
-            p.updated_at
-            for p in positions_list
-            if p.source == "GATEWAY_LIVE" and p.asset_class == "STK" and p.updated_at
-        ),
-        default="",
-    )
-
-    # Identify active covered-call campaign per underlying for linking covered stock shares.
-    active_cc_by_underlying: dict[str, str] = {}
-    for camp in campaigns_by_id.values():
-        if (
-            camp.strategy_type == "COVERED_CALL"
-            and campaign_open_contracts_map.get(camp.campaign_id, 0.0) > _EPS
-            and camp.underlying not in active_cc_by_underlying
-        ):
-            active_cc_by_underlying[camp.underlying] = camp.campaign_id
-
-    open_views: list[LedgerOpenPositionView] = []
-    matched_opt_keys: set[_OptPosKey] = set()
-    matched_stk_keys: set[_StkPosKey] = set()
-
-    # 1. Option open FIFO lots grouped by contract.
+    latest_opt_exec_at: Mapping[_OptPosKey, str] | None,
+) -> None:
     opt_groups: dict[_OptPosKey, list[OptLot]] = defaultdict(list)
     for lot in open_opt_lots_all:
         opt_groups[_opt_pos_key(lot.underlying, lot.expiry, lot.strike, lot.right)].append(lot)
@@ -480,7 +427,6 @@ def _build_open_positions(
         conid = (pos_row.conid if pos_row is not None else None) or next(
             (lot.conid for lot in lots if lot.conid is not None), None
         )
-        # Cost basis uses position sign: negative for short liability, positive for long asset.
         cost_basis = -sum(
             lot.open_cashflow_total * (lot.remaining_qty / lot.initial_qty)
             for lot in lots
@@ -564,7 +510,16 @@ def _build_open_positions(
             )
         )
 
-    # 2. Unmatched open OPT rows from `positions_df` (opened before execution history).
+
+def _append_unmatched_opt_position_views(
+    open_views: list[LedgerOpenPositionView],
+    matched_opt_keys: set[_OptPosKey],
+    *,
+    pos_opt_map: Mapping[_OptPosKey, NormalizedPosition],
+    pos_stk_map: Mapping[_StkPosKey, NormalizedPosition],
+    live_marks: dict[int, float] | None,
+    latest_opt_exec_at: Mapping[_OptPosKey, str] | None,
+) -> None:
     for key, pos_row in sorted(pos_opt_map.items()):
         if key in matched_opt_keys:
             continue
@@ -627,129 +582,212 @@ def _build_open_positions(
             )
         )
 
-    # 3. Covered / open stock positions when `include_stock_gain=True`.
-    if include_stock_gain:
-        stk_groups: dict[_StkPosKey, list[StkLot]] = defaultdict(list)
-        for stk_lot in open_stk_lots_all:
-            stk_groups[_stk_pos_key(stk_lot.underlying)].append(stk_lot)
 
-        for stk_key, stk_lots in sorted(stk_groups.items()):
-            net_shares = sum(
-                sl.remaining_qty if sl.direction == "LONG" else -sl.remaining_qty for sl in stk_lots
-            )
-            if abs(net_shares) <= _EPS:
-                continue
-            matched_stk_keys.add(stk_key)
-            first_stk = stk_lots[0]
-            pos_row = pos_stk_map.get(stk_key)
-            latest_stk_lot_at = max(sl.executed_at for sl in stk_lots)
-            latest_stk_activity_at = max(
-                latest_stk_lot_at,
-                latest_stk_exec_at.get(stk_key, "") if latest_stk_exec_at else "",
-            )
-            if (
-                pos_row is None
-                and gw_stk_snapshot_ts
-                and latest_stk_activity_at < gw_stk_snapshot_ts
-            ):
-                continue
-            conid = (pos_row.conid if pos_row is not None else None) or next(
-                (sl.conid for sl in stk_lots if sl.conid is not None), None
-            )
-            cost_basis = -sum(
-                sl.open_cashflow_total * (sl.remaining_qty / sl.initial_qty)
-                for sl in stk_lots
-                if sl.initial_qty > _EPS
-            )
-            avg_cost_price = abs(cost_basis) / abs(net_shares)
-            fees = sum(sl.open_fee_remaining for sl in stk_lots)
-            net_shares, cost_basis, avg_cost_price, fees = _reconcile_gateway_position(
-                pos_row=pos_row,
-                latest_lot_at=latest_stk_activity_at,
-                net_qty=net_shares,
-                cost_basis=cost_basis,
+def _append_open_stk_views(
+    open_views: list[LedgerOpenPositionView],
+    *,
+    open_stk_lots_all: Sequence[StkLot],
+    pos_stk_map: Mapping[_StkPosKey, NormalizedPosition],
+    active_cc_by_underlying: Mapping[str, str],
+    gw_stk_snapshot_ts: str,
+    live_marks: dict[int, float] | None,
+    latest_stk_exec_at: Mapping[_StkPosKey, str] | None,
+) -> None:
+    matched_stk_keys: set[_StkPosKey] = set()
+    stk_groups: dict[_StkPosKey, list[StkLot]] = defaultdict(list)
+    for stk_lot in open_stk_lots_all:
+        stk_groups[_stk_pos_key(stk_lot.underlying)].append(stk_lot)
+
+    for stk_key, stk_lots in sorted(stk_groups.items()):
+        net_shares = sum(
+            sl.remaining_qty if sl.direction == "LONG" else -sl.remaining_qty for sl in stk_lots
+        )
+        if abs(net_shares) <= _EPS:
+            continue
+        matched_stk_keys.add(stk_key)
+        first_stk = stk_lots[0]
+        pos_row = pos_stk_map.get(stk_key)
+        latest_stk_lot_at = max(sl.executed_at for sl in stk_lots)
+        latest_stk_activity_at = max(
+            latest_stk_lot_at,
+            latest_stk_exec_at.get(stk_key, "") if latest_stk_exec_at else "",
+        )
+        if pos_row is None and gw_stk_snapshot_ts and latest_stk_activity_at < gw_stk_snapshot_ts:
+            continue
+        conid = (pos_row.conid if pos_row is not None else None) or next(
+            (sl.conid for sl in stk_lots if sl.conid is not None), None
+        )
+        cost_basis = -sum(
+            sl.open_cashflow_total * (sl.remaining_qty / sl.initial_qty)
+            for sl in stk_lots
+            if sl.initial_qty > _EPS
+        )
+        avg_cost_price = abs(cost_basis) / abs(net_shares)
+        fees = sum(sl.open_fee_remaining for sl in stk_lots)
+        net_shares, cost_basis, avg_cost_price, fees = _reconcile_gateway_position(
+            pos_row=pos_row,
+            latest_lot_at=latest_stk_activity_at,
+            net_qty=net_shares,
+            cost_basis=cost_basis,
+            avg_cost_price=avg_cost_price,
+            fees=fees,
+            multiplier=1,
+        )
+        cc_cid = active_cc_by_underlying.get(first_stk.underlying)
+        stk_strategy: LedgerStrategyType = (
+            "COVERED_CALL" if (cc_cid is not None and net_shares >= 100.0 - _EPS) else "STOCK_LOT"
+        )
+        mark_price, mark_source = _resolve_mark(conid, pos_row, live_marks)
+        market_value = (net_shares * mark_price) if mark_price is not None else None
+        unrealized = (market_value - cost_basis) if market_value is not None else None
+
+        open_views.append(
+            LedgerOpenPositionView(
+                position_key=f"STK:{first_stk.underlying}",
+                underlying=first_stk.underlying,
+                asset_class="STK",
+                strategy_type=stk_strategy,
+                symbol=pos_row.symbol if pos_row is not None else first_stk.symbol,
+                expiry=None,
+                strike=None,
+                right=None,
+                quantity=net_shares,
                 avg_cost_price=avg_cost_price,
+                mark_price=mark_price,
+                mark_source=mark_source,
+                cost_basis_ex_fee=cost_basis,
+                market_value=market_value,
+                unrealized_pnl_ex_fee=unrealized,
                 fees=fees,
-                multiplier=1,
+                campaign_id=cc_cid if stk_strategy == "COVERED_CALL" else None,
+                conid=conid,
+                opened_at=min(sl.executed_at for sl in stk_lots),
             )
-            cc_cid = active_cc_by_underlying.get(first_stk.underlying)
-            stk_strategy: LedgerStrategyType = (
-                "COVERED_CALL"
-                if (cc_cid is not None and net_shares >= 100.0 - _EPS)
-                else "STOCK_LOT"
-            )
-            mark_price, mark_source = _resolve_mark(conid, pos_row, live_marks)
-            market_value = (net_shares * mark_price) if mark_price is not None else None
-            unrealized = (market_value - cost_basis) if market_value is not None else None
+        )
 
-            open_views.append(
-                LedgerOpenPositionView(
-                    position_key=f"STK:{first_stk.underlying}",
-                    underlying=first_stk.underlying,
-                    asset_class="STK",
-                    strategy_type=stk_strategy,
-                    symbol=pos_row.symbol if pos_row is not None else first_stk.symbol,
-                    expiry=None,
-                    strike=None,
-                    right=None,
-                    quantity=net_shares,
-                    avg_cost_price=avg_cost_price,
-                    mark_price=mark_price,
-                    mark_source=mark_source,
-                    cost_basis_ex_fee=cost_basis,
-                    market_value=market_value,
-                    unrealized_pnl_ex_fee=unrealized,
-                    fees=fees,
-                    campaign_id=cc_cid if stk_strategy == "COVERED_CALL" else None,
-                    conid=conid,
-                    opened_at=min(sl.executed_at for sl in stk_lots),
-                )
+    for stk_key, pos_row in sorted(pos_stk_map.items()):
+        if stk_key in matched_stk_keys:
+            continue
+        if _should_skip_unmatched_position(
+            pos_row, latest_stk_exec_at.get(stk_key) if latest_stk_exec_at else None
+        ):
+            continue
+        cc_cid = active_cc_by_underlying.get(pos_row.underlying)
+        pos_stk_strategy: LedgerStrategyType = (
+            "COVERED_CALL"
+            if (cc_cid is not None and pos_row.position >= 100.0 - _EPS)
+            else "STOCK_LOT"
+        )
+        cost_basis = pos_row.position * pos_row.avg_cost * pos_row.multiplier
+        mark_price, mark_source = _resolve_mark(pos_row.conid, pos_row, live_marks)
+        market_value = (
+            (pos_row.position * mark_price * pos_row.multiplier) if mark_price is not None else None
+        )
+        unrealized = (market_value - cost_basis) if market_value is not None else None
+        open_views.append(
+            LedgerOpenPositionView(
+                position_key=f"STK:{pos_row.underlying}",
+                underlying=pos_row.underlying,
+                asset_class="STK",
+                strategy_type=pos_stk_strategy,
+                symbol=pos_row.symbol,
+                expiry=None,
+                strike=None,
+                right=None,
+                quantity=pos_row.position,
+                avg_cost_price=pos_row.avg_cost,
+                mark_price=mark_price,
+                mark_source=mark_source,
+                cost_basis_ex_fee=cost_basis,
+                market_value=market_value,
+                unrealized_pnl_ex_fee=unrealized,
+                fees=0.0,
+                campaign_id=cc_cid if pos_stk_strategy == "COVERED_CALL" else None,
+                conid=pos_row.conid,
+                opened_at=_opt_str(pos_row.updated_at),
             )
+        )
 
-        for stk_key, pos_row in sorted(pos_stk_map.items()):
-            if stk_key in matched_stk_keys:
-                continue
-            if _should_skip_unmatched_position(
-                pos_row, latest_stk_exec_at.get(stk_key) if latest_stk_exec_at else None
-            ):
-                continue
-            cc_cid = active_cc_by_underlying.get(pos_row.underlying)
-            pos_stk_strategy: LedgerStrategyType = (
-                "COVERED_CALL"
-                if (cc_cid is not None and pos_row.position >= 100.0 - _EPS)
-                else "STOCK_LOT"
-            )
-            cost_basis = pos_row.position * pos_row.avg_cost * pos_row.multiplier
-            mark_price, mark_source = _resolve_mark(pos_row.conid, pos_row, live_marks)
-            market_value = (
-                (pos_row.position * mark_price * pos_row.multiplier)
-                if mark_price is not None
-                else None
-            )
-            unrealized = (market_value - cost_basis) if market_value is not None else None
-            open_views.append(
-                LedgerOpenPositionView(
-                    position_key=f"STK:{pos_row.underlying}",
-                    underlying=pos_row.underlying,
-                    asset_class="STK",
-                    strategy_type=pos_stk_strategy,
-                    symbol=pos_row.symbol,
-                    expiry=None,
-                    strike=None,
-                    right=None,
-                    quantity=pos_row.position,
-                    avg_cost_price=pos_row.avg_cost,
-                    mark_price=mark_price,
-                    mark_source=mark_source,
-                    cost_basis_ex_fee=cost_basis,
-                    market_value=market_value,
-                    unrealized_pnl_ex_fee=unrealized,
-                    fees=0.0,
-                    campaign_id=cc_cid if pos_stk_strategy == "COVERED_CALL" else None,
-                    conid=pos_row.conid,
-                    opened_at=_opt_str(pos_row.updated_at),
-                )
-            )
+
+def _build_open_positions(
+    *,
+    open_opt_lots_all: list[OptLot],
+    open_stk_lots_all: list[StkLot],
+    positions_list: list[NormalizedPosition],
+    campaigns_by_id: dict[str, CampaignRecord],
+    campaign_open_contracts_map: dict[str, float],
+    include_stock_gain: bool,
+    live_marks: dict[int, float] | None,
+    latest_opt_exec_at: dict[_OptPosKey, str] | None = None,
+    latest_stk_exec_at: dict[_StkPosKey, str] | None = None,
+) -> list[LedgerOpenPositionView]:
+    pos_opt_map: dict[_OptPosKey, NormalizedPosition] = {}
+    pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {}
+    for pos in positions_list:
+        if pos.asset_class == "OPT":
+            assert pos.expiry is not None and pos.strike is not None and pos.right is not None
+            pos_opt_map[_opt_pos_key(pos.underlying, pos.expiry, pos.strike, pos.right)] = pos
+        else:
+            pos_stk_map[_stk_pos_key(pos.underlying)] = pos
+
+    gw_opt_snapshot_ts = max(
+        (
+            p.updated_at
+            for p in positions_list
+            if p.source == "GATEWAY_LIVE" and p.asset_class == "OPT" and p.updated_at
+        ),
+        default="",
+    )
+    gw_stk_snapshot_ts = max(
+        (
+            p.updated_at
+            for p in positions_list
+            if p.source == "GATEWAY_LIVE" and p.asset_class == "STK" and p.updated_at
+        ),
+        default="",
+    )
+
+    active_cc_by_underlying: dict[str, str] = {}
+    for camp in campaigns_by_id.values():
+        if (
+            camp.strategy_type == "COVERED_CALL"
+            and campaign_open_contracts_map.get(camp.campaign_id, 0.0) > _EPS
+            and camp.underlying not in active_cc_by_underlying
+        ):
+            active_cc_by_underlying[camp.underlying] = camp.campaign_id
+
+    open_views: list[LedgerOpenPositionView] = []
+    matched_opt_keys: set[_OptPosKey] = set()
+
+    _append_open_opt_lot_views(
+        open_views,
+        matched_opt_keys,
+        open_opt_lots_all=open_opt_lots_all,
+        pos_opt_map=pos_opt_map,
+        pos_stk_map=pos_stk_map,
+        campaigns_by_id=campaigns_by_id,
+        gw_opt_snapshot_ts=gw_opt_snapshot_ts,
+        live_marks=live_marks,
+        latest_opt_exec_at=latest_opt_exec_at,
+    )
+    _append_unmatched_opt_position_views(
+        open_views,
+        matched_opt_keys,
+        pos_opt_map=pos_opt_map,
+        pos_stk_map=pos_stk_map,
+        live_marks=live_marks,
+        latest_opt_exec_at=latest_opt_exec_at,
+    )
+    if include_stock_gain:
+        _append_open_stk_views(
+            open_views,
+            open_stk_lots_all=open_stk_lots_all,
+            pos_stk_map=pos_stk_map,
+            active_cc_by_underlying=active_cc_by_underlying,
+            gw_stk_snapshot_ts=gw_stk_snapshot_ts,
+            live_marks=live_marks,
+            latest_stk_exec_at=latest_stk_exec_at,
+        )
 
     open_views.sort(key=lambda p: (p.underlying, p.asset_class, p.expiry or "", p.strike or 0.0))
     return open_views
@@ -766,7 +804,11 @@ def _format_chart_date_label(date_str: str, *, include_year: bool) -> str:
     return date_str
 
 
-def _build_stock_roll_steps(reals: Sequence[StkRealization]) -> list[RollStep]:
+def _build_stock_roll_steps(
+    reals: Sequence[StkRealization],
+    *,
+    in_window: Callable[[datetime], bool] | None = None,
+) -> list[RollStep]:
     """Build chronological `RollStep(asset_class='STK')` rows grouped by closing execution."""
     if not reals:
         return []
@@ -781,6 +823,10 @@ def _build_stock_roll_steps(reals: Sequence[StkRealization]) -> list[RollStep]:
         qty = sum(r.quantity for r in grp)
         pnl = sum(r.realized_pnl_ex_fee for r in grp)
         close_fees = sum(r.close_fee_slice for r in grp)
+        open_fees = sum(
+            r.open_fee_slice for r in grp if in_window is None or in_window(r.open_executed_at_dt)
+        )
+        total_fees = close_fees + open_fees
         close_price = grp[0].close_price
         cashflow = (qty * close_price) if close_side == "SLD" else (-qty * close_price)
         if qty > _EPS:
@@ -792,6 +838,9 @@ def _build_stock_roll_steps(reals: Sequence[StkRealization]) -> list[RollStep]:
         else:
             avg_open = grp[0].open_price
         roll_label = "STOCK SOLD" if close_side == "SLD" else "STOCK COVERED"
+        fee_note = (
+            f"; fees ${open_fees:.2f} open + ${close_fees:.2f} close" if open_fees > _EPS else ""
+        )
         steps.append(
             RollStep(
                 step_index=idx,
@@ -799,13 +848,16 @@ def _build_stock_roll_steps(reals: Sequence[StkRealization]) -> list[RollStep]:
                 action="CLOSE",
                 asset_class="STK",
                 roll_label=roll_label,
-                summary=f"{close_side} {qty:g} shs @ ${close_price:.2f} (basis ${avg_open:.2f})",
+                summary=(
+                    f"{close_side} {qty:g} shs @ ${close_price:.2f} "
+                    f"(basis ${avg_open:.2f}{fee_note})"
+                ),
                 expiry=None,
                 strike_summary=f"STK {format_strike(round(avg_open, 2))} -> ${close_price:.2f}",
                 contracts=qty,
                 cashflow_ex_fee=cashflow,
                 realized_pnl_ex_fee=pnl,
-                fees=close_fees,
+                fees=total_fees,
                 ib_order_id=grp[0].ib_order_id,
             )
         )
@@ -859,6 +911,350 @@ def compile_ledger_data(
         available_tickers=available_tickers,
         roll_max_gap_hours=roll_max_gap_hours,
         by_underlying=by_underlying,
+    )
+
+
+def _build_window_campaigns(
+    all_campaigns: Sequence[CampaignRecord],
+    *,
+    stk_reals_by_camp: Mapping[str, list[StkRealization]],
+    campaign_open_contracts_map: Mapping[str, float],
+    camp_mtm_sums: Mapping[str, float],
+    include_stock_gain: bool,
+    view: LedgerView,
+    compiled_mode: bool,
+    in_window: Any,
+    daily_pnl: dict[str, float],
+    daily_premium: dict[str, float],
+    daily_fees: dict[str, float],
+) -> list[LedgerCampaignRow]:
+    window_campaigns: list[LedgerCampaignRow] = []
+    for camp in all_campaigns:
+        steps_in_win = [s for s in camp.steps if in_window(_parse_utc_dt_and_iso(s.executed_at)[0])]
+        camp_stk_reals = stk_reals_by_camp.get(camp.campaign_id, []) if include_stock_gain else []
+        if not steps_in_win and not camp_stk_reals:
+            continue
+
+        contracts_open = campaign_open_contracts_map.get(camp.campaign_id, 0.0)
+        status = resolve_campaign_status(camp, contracts_open)
+
+        net_prem = sum(s.cashflow_ex_fee for s in steps_in_win)
+        opt_realized = sum(s.realized_pnl_ex_fee for s in steps_in_win)
+        opt_fees = sum(s.fees for s in steps_in_win)
+        rolls_in_win = sum(1 for s in steps_in_win if s.action == "ROLL")
+
+        stk_pnl = sum(r.realized_pnl_ex_fee for r in camp_stk_reals) if include_stock_gain else 0.0
+        stk_fees = 0.0
+        if include_stock_gain:
+            for r in camp_stk_reals:
+                stk_fees += r.close_fee_slice
+                if in_window(r.open_executed_at_dt):
+                    stk_fees += r.open_fee_slice
+
+        for s in steps_in_win:
+            d_key = s.executed_at[:10]
+            daily_pnl[d_key] += s.realized_pnl_ex_fee
+            daily_premium[d_key] += s.cashflow_ex_fee
+            daily_fees[d_key] += s.fees
+
+        if include_stock_gain:
+            for r in camp_stk_reals:
+                close_d = r.close_executed_at[:10]
+                daily_pnl[close_d] += r.realized_pnl_ex_fee
+                daily_fees[close_d] += r.close_fee_slice
+                if in_window(r.open_executed_at_dt):
+                    daily_fees[r.open_executed_at[:10]] += r.open_fee_slice
+
+        if include_stock_gain and camp_stk_reals:
+            stk_steps = _build_stock_roll_steps(camp_stk_reals, in_window=in_window)
+            merged_steps = sorted(
+                [*(s.model_copy() for s in steps_in_win), *stk_steps],
+                key=lambda s: (s.executed_at, 0 if s.asset_class == "OPT" else 1),
+            )
+            display_steps = [
+                s.model_copy(update={"step_index": idx})
+                for idx, s in enumerate(merged_steps, start=1)
+            ]
+            last_activity_at = max(
+                camp.last_activity_at,
+                max(r.close_executed_at for r in camp_stk_reals),
+            )
+        else:
+            display_steps = (
+                [s.model_copy() for s in steps_in_win] if compiled_mode else steps_in_win
+            )
+            last_activity_at = camp.last_activity_at
+
+        window_campaigns.append(
+            LedgerCampaignRow(
+                campaign_id=camp.campaign_id,
+                underlying=camp.underlying,
+                strategy_type=camp.strategy_type,
+                status=status,
+                opened_at=camp.opened_at,
+                last_activity_at=last_activity_at,
+                roll_count=rolls_in_win,
+                initial_summary=camp.initial_summary,
+                current_summary=camp.current_summary,
+                contracts_total=camp.contracts_total,
+                contracts_open=contracts_open,
+                net_premium_ex_fee=net_prem,
+                realized_pnl_ex_fee=opt_realized,
+                stock_realized_pnl_ex_fee=stk_pnl,
+                unrealized_mtm_ex_fee=(
+                    camp_mtm_sums.get(camp.campaign_id) if view == "open_mtm" else None
+                ),
+                fees=opt_fees + stk_fees,
+                steps=display_steps,
+            )
+        )
+    return window_campaigns
+
+
+def _append_standalone_stock_campaigns(
+    window_campaigns: list[LedgerCampaignRow],
+    *,
+    standalone_stk_by_u: Mapping[str, list[StkRealization]],
+    filtered_positions: Sequence[NormalizedPosition],
+    open_stk_lots_all: Sequence[StkLot],
+    latest_stk_exec_at: Mapping[_StkPosKey, str],
+    in_window: Any,
+    daily_pnl: dict[str, float],
+    daily_fees: dict[str, float],
+) -> None:
+    pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {
+        _stk_pos_key(pos.underlying): pos for pos in filtered_positions if pos.asset_class == "STK"
+    }
+    gw_stk_snapshot_ts = max(
+        (
+            p.updated_at
+            for p in filtered_positions
+            if p.source == "GATEWAY_LIVE" and p.asset_class == "STK" and p.updated_at
+        ),
+        default="",
+    )
+    for u, reals in sorted(standalone_stk_by_u.items()):
+        stk_pnl = sum(r.realized_pnl_ex_fee for r in reals)
+        stk_fees = 0.0
+        total_qty = sum(r.quantity for r in reals)
+        opened_dt = min(r.open_executed_at_dt for r in reals)
+        closed_dt = max(r.close_executed_at_dt for r in reals)
+        for r in reals:
+            stk_fees += r.close_fee_slice
+            daily_pnl[r.close_executed_at[:10]] += r.realized_pnl_ex_fee
+            daily_fees[r.close_executed_at[:10]] += r.close_fee_slice
+            if in_window(r.open_executed_at_dt):
+                stk_fees += r.open_fee_slice
+                daily_fees[r.open_executed_at[:10]] += r.open_fee_slice
+
+        u_open_lots = [lot for lot in open_stk_lots_all if lot.underlying == u]
+        open_stk_qty = sum(lot.remaining_qty for lot in u_open_lots)
+        stk_key = _stk_pos_key(u)
+        pos_row = pos_stk_map.get(stk_key)
+        latest_stk_activity_at = max(
+            max((lot.executed_at for lot in u_open_lots), default=""),
+            latest_stk_exec_at.get(stk_key, ""),
+        )
+        if (
+            pos_row is not None
+            and pos_row.source == "GATEWAY_LIVE"
+            and pos_row.updated_at >= latest_stk_activity_at
+        ):
+            open_stk_qty = abs(pos_row.position)
+        elif pos_row is None and gw_stk_snapshot_ts and latest_stk_activity_at < gw_stk_snapshot_ts:
+            open_stk_qty = 0.0
+        curr_sum = f"{u} {open_stk_qty:g} shs" if open_stk_qty > _EPS else "Closed"
+        window_campaigns.append(
+            LedgerCampaignRow(
+                campaign_id=f"{u}-STK",
+                underlying=u,
+                strategy_type="STOCK_LOT",
+                status="OPEN" if open_stk_qty > _EPS else "CLOSED",
+                opened_at=format_utc_iso(opened_dt),
+                last_activity_at=format_utc_iso(closed_dt),
+                roll_count=0,
+                initial_summary=f"{u} {total_qty:g} shs",
+                current_summary=curr_sum,
+                contracts_total=total_qty,
+                contracts_open=open_stk_qty,
+                net_premium_ex_fee=0.0,
+                realized_pnl_ex_fee=0.0,
+                stock_realized_pnl_ex_fee=stk_pnl,
+                unrealized_mtm_ex_fee=None,
+                fees=stk_fees,
+                steps=_build_stock_roll_steps(reals, in_window=in_window),
+            )
+        )
+
+
+def _build_ledger_breakdowns(
+    window_campaigns: Sequence[LedgerCampaignRow], group_by: LedgerGroupBy
+) -> list[LedgerBreakdownRow]:
+    if group_by not in ("strategy", "ticker"):
+        return []
+    grouped_camps: dict[str, list[LedgerCampaignRow]] = defaultdict(list)
+    for camp_row in window_campaigns:
+        g_key = camp_row.strategy_type if group_by == "strategy" else camp_row.underlying
+        grouped_camps[g_key].append(camp_row)
+
+    breakdowns: list[LedgerBreakdownRow] = []
+    for g_key, items in grouped_camps.items():
+        closed_items = [c for c in items if c.status != "OPEN"]
+        wins = sum(
+            1 for c in closed_items if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) > _EPS
+        )
+        losses = sum(
+            1 for c in closed_items if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) < -_EPS
+        )
+        win_rate = (100.0 * wins / len(closed_items)) if closed_items else None
+        label = (
+            _STRATEGY_LABELS.get(items[0].strategy_type, g_key) if group_by == "strategy" else g_key
+        )
+        breakdowns.append(
+            LedgerBreakdownRow(
+                key=g_key,
+                label=label,
+                trade_count=len(items),
+                roll_count=sum(c.roll_count for c in items),
+                win_count=wins,
+                loss_count=losses,
+                win_rate_pct=win_rate,
+                net_premium_ex_fee=sum(c.net_premium_ex_fee for c in items),
+                realized_pnl_ex_fee=sum(c.realized_pnl_ex_fee for c in items),
+                stock_realized_pnl_ex_fee=sum(c.stock_realized_pnl_ex_fee for c in items),
+                fees=sum(c.fees for c in items),
+            )
+        )
+    breakdowns.sort(key=lambda b: (-(b.realized_pnl_ex_fee + b.stock_realized_pnl_ex_fee), b.key))
+    return breakdowns
+
+
+def _build_execution_views(
+    filtered_execs: Sequence[NormalizedExecution],
+    exec_attribution: Mapping[str, tuple[float, LedgerStrategyType, str | None]],
+    *,
+    include_stock_gain: bool,
+    in_window: Any,
+) -> list[LedgerExecutionView]:
+    execution_views: list[LedgerExecutionView] = []
+    for ex in reversed(filtered_execs):
+        if not in_window(ex.executed_at_dt):
+            continue
+        if ex.asset_class == "STK" and not include_stock_gain:
+            continue
+        default_strat: LedgerStrategyType = (
+            "STOCK_LOT" if ex.asset_class == "STK" else "CUSTOM_COMBO"
+        )
+        default_attr: tuple[float, LedgerStrategyType, str | None] = (0.0, default_strat, None)
+        realized_val, strat, exec_cid = exec_attribution.get(ex.exec_id, default_attr)
+        execution_views.append(
+            LedgerExecutionView(
+                exec_id=ex.exec_id,
+                ib_order_id=ex.ib_order_id,
+                executed_at=ex.executed_at,
+                underlying=ex.underlying,
+                asset_class=ex.asset_class,
+                symbol=ex.symbol,
+                expiry=ex.expiry,
+                strike=ex.strike,
+                right=ex.right,
+                side=ex.side,
+                quantity=ex.quantity,
+                price=ex.price,
+                proceeds_ex_fee=ex.proceeds_ex_fee,
+                commission=ex.commission_base,
+                realized_pnl_ex_fee=realized_val,
+                open_close=ex.open_close,
+                event_code=ex.event_code,
+                strategy_type=strat,
+                campaign_id=exec_cid,
+                source=ex.source,
+            )
+        )
+    return execution_views
+
+
+def _build_ledger_chart_points(
+    daily_pnl: Mapping[str, float],
+    daily_premium: Mapping[str, float],
+    daily_fees: Mapping[str, float],
+) -> list[LedgerChartPoint]:
+    all_dates = sorted(set(daily_pnl) | set(daily_premium) | set(daily_fees))
+    if not all_dates:
+        return []
+    multi_year = len({d[:4] for d in all_dates}) > 1
+    cum_pnl = 0.0
+    cum_prem = 0.0
+    chart_points: list[LedgerChartPoint] = []
+    for d in all_dates:
+        p_pnl = daily_pnl.get(d, 0.0)
+        p_prem = daily_premium.get(d, 0.0)
+        p_fee = daily_fees.get(d, 0.0)
+        cum_pnl += p_pnl
+        cum_prem += p_prem
+        chart_points.append(
+            LedgerChartPoint(
+                date=d,
+                label=_format_chart_date_label(d, include_year=multi_year),
+                cumulative_realized_ex_fee=cum_pnl,
+                cumulative_premium_ex_fee=cum_prem,
+                period_pnl_ex_fee=p_pnl,
+                fees=p_fee,
+            )
+        )
+    return chart_points
+
+
+def _build_ledger_kpis(
+    *,
+    window_campaigns: Sequence[LedgerCampaignRow],
+    all_campaigns: Sequence[CampaignRecord],
+    campaign_open_contracts_map: Mapping[str, float],
+    open_positions_built: Sequence[LedgerOpenPositionView],
+    view: LedgerView,
+) -> LedgerKPIs:
+    realized_total = sum(c.realized_pnl_ex_fee for c in window_campaigns)
+    stock_total = sum(c.stock_realized_pnl_ex_fee for c in window_campaigns)
+    net_premium_total = sum(c.net_premium_ex_fee for c in window_campaigns)
+    fees_total = sum(c.fees for c in window_campaigns)
+    roll_total = sum(c.roll_count for c in window_campaigns)
+
+    closed_camps = [c for c in window_campaigns if c.status != "OPEN"]
+    closed_count = len(closed_camps)
+    win_camps = sum(
+        1 for c in closed_camps if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) > _EPS
+    )
+    win_rate_pct = (100.0 * win_camps / closed_count) if closed_count > 0 else None
+
+    if view == "open_mtm":
+        open_camp_ids = {
+            camp.campaign_id
+            for camp in all_campaigns
+            if campaign_open_contracts_map.get(camp.campaign_id, 0.0) > _EPS
+        }
+        unmatched_pos = sum(1 for op in open_positions_built if op.campaign_id is None)
+        open_count = len(open_camp_ids) + unmatched_pos
+        valid_mtms = [
+            op.unrealized_pnl_ex_fee
+            for op in open_positions_built
+            if op.unrealized_pnl_ex_fee is not None
+        ]
+        unrealized_mtm: float | None = sum(valid_mtms) if valid_mtms else None
+    else:
+        open_count = sum(1 for c in window_campaigns if c.status == "OPEN")
+        unrealized_mtm = None
+
+    return LedgerKPIs(
+        realized_pnl_ex_fee=realized_total,
+        stock_pnl_ex_fee=stock_total,
+        total_pnl_ex_fee=realized_total + stock_total,
+        net_premium_ex_fee=net_premium_total,
+        fees=fees_total,
+        win_rate_pct=win_rate_pct,
+        closed_count=closed_count,
+        open_count=open_count,
+        roll_count=roll_total,
+        unrealized_mtm_ex_fee=unrealized_mtm,
     )
 
 
@@ -978,7 +1374,6 @@ def build_ledger_report(
                 attr.campaign_id,
             )
 
-    # Track open contract quantity per campaign from open option FIFO lots.
     open_lots_by_camp: dict[str, list[OptLot]] = defaultdict(list)
     for lot in open_opt_lots_all:
         if lot.campaign_id:
@@ -995,7 +1390,6 @@ def build_ledger_report(
                 by_leg[(lot.contract_key, lot.direction)] += lot.remaining_qty
         campaign_open_contracts_map[camp.campaign_id] = max(by_leg.values()) if by_leg else 0.0
 
-    # Build open positions for View 2 (and campaign-level MTM linkage when `view == "open_mtm"`).
     open_positions_built: list[LedgerOpenPositionView] = []
     camp_mtm_sums: dict[str, float] = {}
     if view == "open_mtm":
@@ -1020,7 +1414,6 @@ def build_ledger_report(
     def _in_window(dt: datetime) -> bool:
         return window_start is None or (window_start <= dt <= as_of_utc)
 
-    # Attribute stock realizations in window per campaign (when `include_stock_gain=True`).
     stk_reals_by_camp: dict[str, list[StkRealization]] = defaultdict(list)
     standalone_stk_by_u: dict[str, list[StkRealization]] = defaultdict(list)
     for real in all_stk_realizations:
@@ -1031,324 +1424,56 @@ def build_ledger_report(
         else:
             standalone_stk_by_u[real.underlying].append(real)
 
-    # Build window-attributed `LedgerCampaignRow` list.
-    window_campaigns: list[LedgerCampaignRow] = []
     daily_pnl: dict[str, float] = defaultdict(float)
     daily_premium: dict[str, float] = defaultdict(float)
     daily_fees: dict[str, float] = defaultdict(float)
 
-    for camp in all_campaigns:
-        steps_in_win = [
-            s for s in camp.steps if _in_window(_parse_utc_dt_and_iso(s.executed_at)[0])
-        ]
-        camp_stk_reals = stk_reals_by_camp.get(camp.campaign_id, []) if include_stock_gain else []
-        if not steps_in_win and not camp_stk_reals:
-            continue
+    window_campaigns = _build_window_campaigns(
+        all_campaigns,
+        stk_reals_by_camp=stk_reals_by_camp,
+        campaign_open_contracts_map=campaign_open_contracts_map,
+        camp_mtm_sums=camp_mtm_sums,
+        include_stock_gain=include_stock_gain,
+        view=view,
+        compiled_mode=compiled_data is not None,
+        in_window=_in_window,
+        daily_pnl=daily_pnl,
+        daily_premium=daily_premium,
+        daily_fees=daily_fees,
+    )
 
-        contracts_open = campaign_open_contracts_map.get(camp.campaign_id, 0.0)
-        status = resolve_campaign_status(camp, contracts_open)
-
-        net_prem = sum(s.cashflow_ex_fee for s in steps_in_win)
-        opt_realized = sum(s.realized_pnl_ex_fee for s in steps_in_win)
-        opt_fees = sum(s.fees for s in steps_in_win)
-        rolls_in_win = sum(1 for s in steps_in_win if s.action == "ROLL")
-
-        stk_pnl = sum(r.realized_pnl_ex_fee for r in camp_stk_reals) if include_stock_gain else 0.0
-        stk_fees = 0.0
-        if include_stock_gain:
-            for r in camp_stk_reals:
-                stk_fees += r.close_fee_slice
-                if _in_window(r.open_executed_at_dt):
-                    stk_fees += r.open_fee_slice
-
-        for s in steps_in_win:
-            d_key = s.executed_at[:10]
-            daily_pnl[d_key] += s.realized_pnl_ex_fee
-            daily_premium[d_key] += s.cashflow_ex_fee
-            daily_fees[d_key] += s.fees
-
-        if include_stock_gain:
-            for r in camp_stk_reals:
-                close_d = r.close_executed_at[:10]
-                daily_pnl[close_d] += r.realized_pnl_ex_fee
-                daily_fees[close_d] += r.close_fee_slice
-                if _in_window(r.open_executed_at_dt):
-                    daily_fees[r.open_executed_at[:10]] += r.open_fee_slice
-
-        if include_stock_gain and camp_stk_reals:
-            stk_steps = _build_stock_roll_steps(camp_stk_reals)
-            merged_steps = sorted(
-                [*(s.model_copy() for s in steps_in_win), *stk_steps],
-                key=lambda s: (s.executed_at, 0 if s.asset_class == "OPT" else 1),
-            )
-            display_steps = [
-                s.model_copy(update={"step_index": idx})
-                for idx, s in enumerate(merged_steps, start=1)
-            ]
-            last_activity_at = max(
-                camp.last_activity_at,
-                max(r.close_executed_at for r in camp_stk_reals),
-            )
-        else:
-            display_steps = (
-                [s.model_copy() for s in steps_in_win]
-                if compiled_data is not None
-                else steps_in_win
-            )
-            last_activity_at = camp.last_activity_at
-
-        window_campaigns.append(
-            LedgerCampaignRow(
-                campaign_id=camp.campaign_id,
-                underlying=camp.underlying,
-                strategy_type=camp.strategy_type,
-                status=status,
-                opened_at=camp.opened_at,
-                last_activity_at=last_activity_at,
-                roll_count=rolls_in_win,
-                initial_summary=camp.initial_summary,
-                current_summary=camp.current_summary,
-                contracts_total=camp.contracts_total,
-                contracts_open=contracts_open,
-                net_premium_ex_fee=net_prem,
-                realized_pnl_ex_fee=opt_realized,
-                stock_realized_pnl_ex_fee=stk_pnl,
-                unrealized_mtm_ex_fee=(
-                    camp_mtm_sums.get(camp.campaign_id) if view == "open_mtm" else None
-                ),
-                fees=opt_fees + stk_fees,
-                steps=display_steps,
-            )
-        )
-
-    # Emit standalone `STOCK_LOT` campaign rows when `include_stock_gain=True` & realized.
     if include_stock_gain:
-        pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {
-            _stk_pos_key(pos.underlying): pos
-            for pos in filtered_positions
-            if pos.asset_class == "STK"
-        }
-        gw_stk_snapshot_ts = max(
-            (
-                p.updated_at
-                for p in filtered_positions
-                if p.source == "GATEWAY_LIVE" and p.asset_class == "STK" and p.updated_at
-            ),
-            default="",
+        _append_standalone_stock_campaigns(
+            window_campaigns,
+            standalone_stk_by_u=standalone_stk_by_u,
+            filtered_positions=filtered_positions,
+            open_stk_lots_all=open_stk_lots_all,
+            latest_stk_exec_at=latest_stk_exec_at,
+            in_window=_in_window,
+            daily_pnl=daily_pnl,
+            daily_fees=daily_fees,
         )
-        for u, reals in sorted(standalone_stk_by_u.items()):
-            stk_pnl = sum(r.realized_pnl_ex_fee for r in reals)
-            stk_fees = 0.0
-            total_qty = sum(r.quantity for r in reals)
-            opened_dt = min(r.open_executed_at_dt for r in reals)
-            closed_dt = max(r.close_executed_at_dt for r in reals)
-            for r in reals:
-                stk_fees += r.close_fee_slice
-                daily_pnl[r.close_executed_at[:10]] += r.realized_pnl_ex_fee
-                daily_fees[r.close_executed_at[:10]] += r.close_fee_slice
-                if _in_window(r.open_executed_at_dt):
-                    stk_fees += r.open_fee_slice
-                    daily_fees[r.open_executed_at[:10]] += r.open_fee_slice
-
-            u_open_lots = [lot for lot in open_stk_lots_all if lot.underlying == u]
-            open_stk_qty = sum(lot.remaining_qty for lot in u_open_lots)
-            stk_key = _stk_pos_key(u)
-            pos_row = pos_stk_map.get(stk_key)
-            latest_stk_activity_at = max(
-                max((lot.executed_at for lot in u_open_lots), default=""),
-                latest_stk_exec_at.get(stk_key, ""),
-            )
-            if (
-                pos_row is not None
-                and pos_row.source == "GATEWAY_LIVE"
-                and pos_row.updated_at >= latest_stk_activity_at
-            ):
-                open_stk_qty = abs(pos_row.position)
-            elif (
-                pos_row is None
-                and gw_stk_snapshot_ts
-                and latest_stk_activity_at < gw_stk_snapshot_ts
-            ):
-                open_stk_qty = 0.0
-            curr_sum = f"{u} {open_stk_qty:g} shs" if open_stk_qty > _EPS else "Closed"
-            window_campaigns.append(
-                LedgerCampaignRow(
-                    campaign_id=f"{u}-STK",
-                    underlying=u,
-                    strategy_type="STOCK_LOT",
-                    status="OPEN" if open_stk_qty > _EPS else "CLOSED",
-                    opened_at=format_utc_iso(opened_dt),
-                    last_activity_at=format_utc_iso(closed_dt),
-                    roll_count=0,
-                    initial_summary=f"{u} {total_qty:g} shs",
-                    current_summary=curr_sum,
-                    contracts_total=total_qty,
-                    contracts_open=open_stk_qty,
-                    net_premium_ex_fee=0.0,
-                    realized_pnl_ex_fee=0.0,
-                    stock_realized_pnl_ex_fee=stk_pnl,
-                    unrealized_mtm_ex_fee=None,
-                    fees=stk_fees,
-                    steps=_build_stock_roll_steps(reals),
-                )
-            )
 
     window_campaigns.sort(key=lambda c: (c.last_activity_at, c.campaign_id), reverse=True)
 
-    # Breakdowns (`strategy` or `ticker`).
-    breakdowns: list[LedgerBreakdownRow] = []
-    if group_by in ("strategy", "ticker"):
-        grouped_camps: dict[str, list[LedgerCampaignRow]] = defaultdict(list)
-        for camp_row in window_campaigns:
-            g_key = camp_row.strategy_type if group_by == "strategy" else camp_row.underlying
-            grouped_camps[g_key].append(camp_row)
-
-        for g_key, items in grouped_camps.items():
-            closed_items = [c for c in items if c.status != "OPEN"]
-            wins = sum(
-                1
-                for c in closed_items
-                if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) > _EPS
-            )
-            losses = sum(
-                1
-                for c in closed_items
-                if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) < -_EPS
-            )
-            win_rate = (100.0 * wins / len(closed_items)) if closed_items else None
-            label = (
-                _STRATEGY_LABELS.get(items[0].strategy_type, g_key)
-                if group_by == "strategy"
-                else g_key
-            )
-            breakdowns.append(
-                LedgerBreakdownRow(
-                    key=g_key,
-                    label=label,
-                    trade_count=len(items),
-                    roll_count=sum(c.roll_count for c in items),
-                    win_count=wins,
-                    loss_count=losses,
-                    win_rate_pct=win_rate,
-                    net_premium_ex_fee=sum(c.net_premium_ex_fee for c in items),
-                    realized_pnl_ex_fee=sum(c.realized_pnl_ex_fee for c in items),
-                    stock_realized_pnl_ex_fee=sum(c.stock_realized_pnl_ex_fee for c in items),
-                    fees=sum(c.fees for c in items),
-                )
-            )
-        breakdowns.sort(
-            key=lambda b: (-(b.realized_pnl_ex_fee + b.stock_realized_pnl_ex_fee), b.key)
+    breakdowns = _build_ledger_breakdowns(window_campaigns, group_by)
+    execution_views = (
+        _build_execution_views(
+            filtered_execs,
+            exec_attribution,
+            include_stock_gain=include_stock_gain,
+            in_window=_in_window,
         )
-
-    # Normalized executions view (`group_by == "executions"`).
-    execution_views: list[LedgerExecutionView] = []
-    if group_by == "executions":
-        for ex in reversed(filtered_execs):
-            if not _in_window(ex.executed_at_dt):
-                continue
-            if ex.asset_class == "STK" and not include_stock_gain:
-                continue
-            default_strat: LedgerStrategyType = (
-                "STOCK_LOT" if ex.asset_class == "STK" else "CUSTOM_COMBO"
-            )
-            default_attr: tuple[float, LedgerStrategyType, str | None] = (
-                0.0,
-                default_strat,
-                None,
-            )
-            realized_val, strat, exec_cid = exec_attribution.get(ex.exec_id, default_attr)
-            execution_views.append(
-                LedgerExecutionView(
-                    exec_id=ex.exec_id,
-                    ib_order_id=ex.ib_order_id,
-                    executed_at=ex.executed_at,
-                    underlying=ex.underlying,
-                    asset_class=ex.asset_class,
-                    symbol=ex.symbol,
-                    expiry=ex.expiry,
-                    strike=ex.strike,
-                    right=ex.right,
-                    side=ex.side,
-                    quantity=ex.quantity,
-                    price=ex.price,
-                    proceeds_ex_fee=ex.proceeds_ex_fee,
-                    commission=ex.commission_base,
-                    realized_pnl_ex_fee=realized_val,
-                    open_close=ex.open_close,
-                    event_code=ex.event_code,
-                    strategy_type=strat,
-                    campaign_id=exec_cid,
-                    source=ex.source,
-                )
-            )
-
-    # Chart points (daily sorted cumulative curve).
-    chart_points: list[LedgerChartPoint] = []
-    all_dates = sorted(set(daily_pnl) | set(daily_premium) | set(daily_fees))
-    if all_dates:
-        multi_year = len({d[:4] for d in all_dates}) > 1
-        cum_pnl = 0.0
-        cum_prem = 0.0
-        for d in all_dates:
-            p_pnl = daily_pnl.get(d, 0.0)
-            p_prem = daily_premium.get(d, 0.0)
-            p_fee = daily_fees.get(d, 0.0)
-            cum_pnl += p_pnl
-            cum_prem += p_prem
-            chart_points.append(
-                LedgerChartPoint(
-                    date=d,
-                    label=_format_chart_date_label(d, include_year=multi_year),
-                    cumulative_realized_ex_fee=cum_pnl,
-                    cumulative_premium_ex_fee=cum_prem,
-                    period_pnl_ex_fee=p_pnl,
-                    fees=p_fee,
-                )
-            )
-
-    # KPIs (strict separation between View 1 realized/cashflow and View 2 unrealized MTM).
-    realized_total = sum(c.realized_pnl_ex_fee for c in window_campaigns)
-    stock_total = sum(c.stock_realized_pnl_ex_fee for c in window_campaigns)
-    net_premium_total = sum(c.net_premium_ex_fee for c in window_campaigns)
-    fees_total = sum(c.fees for c in window_campaigns)
-    roll_total = sum(c.roll_count for c in window_campaigns)
-
-    closed_camps = [c for c in window_campaigns if c.status != "OPEN"]
-    closed_count = len(closed_camps)
-    win_camps = sum(
-        1 for c in closed_camps if (c.realized_pnl_ex_fee + c.stock_realized_pnl_ex_fee) > _EPS
+        if group_by == "executions"
+        else []
     )
-    win_rate_pct = (100.0 * win_camps / closed_count) if closed_count > 0 else None
-
-    if view == "open_mtm":
-        open_camp_ids = {
-            camp.campaign_id
-            for camp in all_campaigns
-            if campaign_open_contracts_map.get(camp.campaign_id, 0.0) > _EPS
-        }
-        unmatched_pos = sum(1 for op in open_positions_built if op.campaign_id is None)
-        open_count = len(open_camp_ids) + unmatched_pos
-        valid_mtms = [
-            op.unrealized_pnl_ex_fee
-            for op in open_positions_built
-            if op.unrealized_pnl_ex_fee is not None
-        ]
-        unrealized_mtm: float | None = sum(valid_mtms) if valid_mtms else None
-    else:
-        open_count = sum(1 for c in window_campaigns if c.status == "OPEN")
-        unrealized_mtm = None
-
-    kpis = LedgerKPIs(
-        realized_pnl_ex_fee=realized_total,
-        stock_pnl_ex_fee=stock_total,
-        total_pnl_ex_fee=realized_total + stock_total,
-        net_premium_ex_fee=net_premium_total,
-        fees=fees_total,
-        win_rate_pct=win_rate_pct,
-        closed_count=closed_count,
-        open_count=open_count,
-        roll_count=roll_total,
-        unrealized_mtm_ex_fee=unrealized_mtm,
+    chart_points = _build_ledger_chart_points(daily_pnl, daily_premium, daily_fees)
+    kpis = _build_ledger_kpis(
+        window_campaigns=window_campaigns,
+        all_campaigns=all_campaigns,
+        campaign_open_contracts_map=campaign_open_contracts_map,
+        open_positions_built=open_positions_built,
+        view=view,
     )
 
     return LedgerAnalyticsReport(

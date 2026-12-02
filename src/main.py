@@ -195,6 +195,7 @@ def create_app(
                 "include_short_dte_for_backtest": (
                     svc.settings.options_chain.include_short_dte_for_backtest
                 ),
+                "risk_free_rate": svc.settings.analytics.risk_free_rate,
                 "feed_summary": _format_feed_summary(svc.settings),
             },
         )

@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
-from typing import ParamSpec, TypeVar
-
 from fastapi import APIRouter, Depends, Path, Query
 
 from src.services.analyzer import AnalyzerService
@@ -22,19 +18,14 @@ from src.services.schemas import (
     PaperTradeStatus,
     RegisterPaperTradeRequest,
 )
+from src.web._stream_helpers import in_thread
 from src.web.api import get_web_service
 
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
+_in_thread = in_thread
 
 _PAPER_TRADE_ID_PATH_PATTERN = r"^[A-Z]{1,5}-\d{8}-[0-9a-f]{8}$"
 
 backtest_router = APIRouter(prefix="/api/backtest", tags=["backtest"])
-
-
-async def _in_thread(fn: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
-    """Offload blocking backtest analytics or store I/O off the event loop."""
-    return await asyncio.to_thread(fn, *args, **kwargs)
 
 
 @backtest_router.get("/entries/{ticker}", response_model=BacktestEntriesResponse)

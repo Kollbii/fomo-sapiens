@@ -7,11 +7,20 @@ import os
 import shutil
 import stat
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import polars as pl
 
 StatSig = tuple[int, int, int, int]
+
+
+def validate_utc_ts(value: str, *, field_name: str = "timestamp") -> str:
+    """Validate an ISO-8601 UTC timestamp string ending with ``'Z'``."""
+    if not value.endswith("Z"):
+        raise ValueError(f"{field_name} must be ISO-8601 UTC ending in 'Z': {value!r}")
+    datetime.fromisoformat(value[:-1] + "+00:00")
+    return value
 
 
 def path_stat_sig(path: Path) -> StatSig | None:

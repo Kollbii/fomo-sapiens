@@ -62,6 +62,7 @@ html[data-theme="print"] {
   --bt-transparent: rgba(0, 0, 0, 0);
   --shadow-card: none;
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.25);
+  --backdrop-scrim: rgba(17, 17, 17, 0.35);
   --alert-pulse-ring: rgba(217, 119, 6, 0.35);
   --alert-pulse-ring-end: rgba(217, 119, 6, 0);
   --hover-tint-subtle: rgba(128, 128, 128, 0.14);
@@ -116,6 +117,7 @@ html[data-theme="terminal"] {
   --bt-transparent: rgba(0, 0, 0, 0);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.45);
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --backdrop-scrim: rgba(10, 13, 18, 0.68);
   --alert-pulse-ring: rgba(245, 158, 11, 0.35);
   --alert-pulse-ring-end: rgba(245, 158, 11, 0);
   --hover-tint-subtle: rgba(148, 163, 184, 0.16);
@@ -139,7 +141,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-.tabular,
 .mono,
 td.num,
 th.num {

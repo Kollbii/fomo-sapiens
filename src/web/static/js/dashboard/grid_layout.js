@@ -2,8 +2,12 @@
 
 import {
   readJsonPref,
+  removePref,
   writeJsonPref,
-} from "./helpers.js";
+} from "./settings_store.js";
+import { schedulePlotlyResize } from "./plotly_helpers.js";
+
+export { schedulePlotlyResize };
 
 var SNAP_COLS = [4, 6, 8, 12];
 var SNAP_HEIGHTS = [290, 350, 410, 470, 530, 590, 650, 720, 800, 880, 960, 1080];
@@ -61,26 +65,6 @@ function computeTargetSnap(gridEl, measuredWidth, measuredHeight) {
   }
   var bestHeight = nearestSnapValue(measuredHeight, SNAP_HEIGHTS);
   return { span: bestSpan, height: bestHeight };
-}
-
-var rafByCanvasId = {};
-export function schedulePlotlyResize(canvasEl) {
-  if (!canvasEl || typeof window.Plotly === "undefined" || !canvasEl.data) return;
-  var cardEl = canvasEl.closest ? canvasEl.closest(".panel-card") : null;
-  if (cardEl && cardEl.classList.contains("is-hidden")) return;
-  var cid = canvasEl.id || "chart";
-  if (rafByCanvasId[cid]) {
-    window.cancelAnimationFrame(rafByCanvasId[cid]);
-  }
-  rafByCanvasId[cid] = window.requestAnimationFrame(function () {
-    var cardNow = canvasEl.closest ? canvasEl.closest(".panel-card") : null;
-    if (cardNow && cardNow.classList.contains("is-hidden")) return;
-    var rect = canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect() : null;
-    if (rect && (rect.width <= 0 || rect.height <= 0)) return;
-    if (window.Plotly && window.Plotly.Plots && canvasEl.data) {
-      window.Plotly.Plots.resize(canvasEl);
-    }
-  });
 }
 
 export function initChartResizeHandling() {
@@ -352,5 +336,34 @@ export function initChartResizeHandling() {
         });
       }
     })(cards[i], i);
+  }
+}
+
+export function resetAllGridLayouts() {
+  removePref(GRID_LAYOUT_KEY);
+  if (typeof document === "undefined") return;
+  var cards = document.querySelectorAll(".chart-grid .panel-card");
+  for (var i = 0; i < cards.length; i++) {
+    var card = cards[i];
+    card.style.width = "";
+    card.style.maxWidth = "";
+    card.style.height = "";
+    card.classList.remove("is-snapping-drag");
+    card.removeAttribute("data-snap-hint");
+    var defSpan = card.dataset && card.dataset.defaultSpan ? Number(card.dataset.defaultSpan) : null;
+    applyCardSpanClass(card, defSpan);
+    var spanBtn = card.querySelector(".panel-span-btn");
+    if (spanBtn) {
+      var colCount = 6;
+      for (var c = 0; c < SNAP_COLS.length; c++) {
+        if (card.classList.contains("panel-card--span-" + SNAP_COLS[c])) {
+          colCount = SNAP_COLS[c];
+          break;
+        }
+      }
+      spanBtn.textContent = "[" + colCount + "/12]";
+    }
+    var canvasEl = card.querySelector(".chart-canvas");
+    if (canvasEl) schedulePlotlyResize(canvasEl);
   }
 }

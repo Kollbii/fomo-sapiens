@@ -18,6 +18,12 @@ from src.storage.ledger_schema import (
 
 OptionContractKey = tuple[str, str, float, Literal["C", "P"]]
 
+
+def option_contract_key(obj: Any) -> OptionContractKey:
+    """Build canonical `(underlying, expiry, strike, right)` contract key."""
+    return (obj.underlying, obj.expiry, obj.strike, obj.right)
+
+
 _MONTH_ABBR: tuple[str, ...] = (
     "",
     "Jan",
@@ -105,7 +111,7 @@ class AggregatedLeg:
     @property
     def contract_key(self) -> OptionContractKey:
         """Return canonical `(underlying, expiry, strike, right)` contract key."""
-        return (self.underlying, self.expiry, self.strike, self.right)
+        return option_contract_key(self)
 
 
 def compute_initial_stk_shares(

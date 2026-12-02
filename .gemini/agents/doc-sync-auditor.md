@@ -38,7 +38,7 @@ You make docs match code — never the reverse. If the diff contradicts a doc in
 | `src/storage/*` | `docs/DATA_SCHEMA.md` (contract), `docs/reference/IMPLEMENTATION_NOTES.md` §2 |
 | `src/broker/*` | `docs/ARCHITECTURE.md` §3/§5, `docs/DATA_SCHEMA.md` §3 (parser), `docs/reference/IMPLEMENTATION_NOTES.md` §3 |
 | `src/analytics/*` | `docs/ARCHITECTURE.md` §4, `docs/reference/IMPLEMENTATION_NOTES.md` §4, `docs/FUTURE_IMPROVEMENTS.md` |
-| `src/services/*`, `src/web/api.py`, `src/web/errors.py`, `src/main.py` | `docs/reference/IMPLEMENTATION_NOTES.md` §5, `docs/ARCHITECTURE.md` §3.0, `AGENTS.md` §4 API surface |
+| `src/services/*`, `src/web/api.py`, `src/web/backtest_api.py`, `src/web/errors.py`, `src/main.py` | `docs/reference/IMPLEMENTATION_NOTES.md` §5, `docs/ARCHITECTURE.md` §3.0, `AGENTS.md` §4 API surface |
 | `src/web/templates/*`, `src/web/static/*` | `docs/UI_UX_GUIDELINES.md` only when a rule, token, or row changes; element/selector/helper details and cache-buster versions -> `docs/reference/IMPLEMENTATION_NOTES.md` §5.1 |
 | `tests/*` (new test files) | `docs/CODING_STANDARDS.md` §4 |
 | any user-visible change | `CHANGELOG.md` `## [Unreleased]` |
@@ -53,10 +53,15 @@ You make docs match code — never the reverse. If the diff contradicts a doc in
 
 **Owns (may edit):**
 - `AGENTS.md`
+- `CLAUDE.md`
+- `GEMINI.md`
 - `docs/`
 - `CHANGELOG.md`
 - `README.md`
-- .agent/agents/*.md (canonical specs only, then run `make agents-sync`)
+- `.agent/`
+- `scripts/sync_agents.py`
+- `tests/unit/test_docs_consistency.py`
+- `tests/unit/test_agent_specs.py`
 
 **Reads (context diet — nothing else on startup):**
 - git diff output
@@ -74,7 +79,7 @@ Model `gemini-4-hydrogen`, thinking `thinkingLevel=MEDIUM`. No long deliberation
 ## Shared Sub-Agent Protocol (all agents)
 
 **Hard invariants — never violate, never "temporarily" relax:**
-1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`). Never weaken `src/core/security.py`.
+1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`) — the sole scoped exception is `reqExecutionsAsync`/`reqPositionsAsync` inside `src/broker/ledger_sync.py` when `ENABLE_GATEWAY_LEDGER_SYNC=true` (dropping account IDs immediately). Never weaken `src/core/security.py`.
 2. Every user ticker passes `TickerValidator.validate()` before touching file paths or IBKR contracts.
 3. Never request an unfiltered chain: weekly `[dte_min, dte_max]` DTE + `range_pct` + `strike_step` filters, pages `<= 80`, corridor `<= 90` (`88` options + `1` spot = `89 <= 90`, keeping a 10-line buffer below IBKR's 100-line ceiling), every `reqMktData` paired with `cancelMktData` in `finally:`.
 4. Never block the event loop (`time.sleep`, sync sockets). Use `asyncio.sleep` and `*Async` ib-async calls.
@@ -95,5 +100,5 @@ Model `gemini-4-hydrogen`, thinking `thinkingLevel=MEDIUM`. No long deliberation
     contracts_touched: <public functions / API routes / CSV columns / config keys / CSS ids changed, or "none">
     tests: <command + result>
     docs_impact: <which docs/*.md need sync, or "none">
-    next: <suggested next agent: doc-sync-auditor | safety-reviewer | qa-git-runner | <domain agent>>
+    next: <suggested next agent: doc-sync-auditor | safety-reviewer | ux-ui-reviewer | qa-usability-eng | refactoring-specialist | performance-optimizer | qa-git-runner | <domain agent>>
     notes: <blockers, assumptions, risks — 1-3 lines>

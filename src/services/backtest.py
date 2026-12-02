@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -18,11 +17,13 @@ from src.analytics.backtest import (
     BacktestConfig,
     BacktestSimulationResult,
     BrokerFillAnchor,
-    FastBarCache,
     resolve_broker_leg_prices,
     run_robustness_suite,
     run_single_trade_replay,
     run_systematic_backtest,
+)
+from src.analytics.backtest import (
+    FastBarCache as FastBarCache,
 )
 from src.analytics.ledger import LedgerOpenPositionView
 from src.analytics.strategies import EvaluatedLeg, StrategyLegInput
@@ -34,6 +35,7 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
     StorageSchemaError,
 )
+from src.core.time_utils import normalize_iso_expiry as _to_iso_expiry
 from src.services.analyzer import AnalyzerService
 from src.services.paper_trades import PAPER_TRADE_ID_RE
 from src.services.schemas import (
@@ -48,8 +50,10 @@ from src.services.schemas import (
 from src.storage._atomic import path_stat_sig
 from src.storage.backtest_store import (
     DailyChainBar,
-    load_daily_chain_bars,
     load_tracked_quotes_by_date,
+)
+from src.storage.backtest_store import (
+    load_daily_chain_bars as load_daily_chain_bars,
 )
 from src.storage.paper_trade_store import PaperTrade
 from src.storage.quality import evaluate_snapshot
@@ -512,17 +516,6 @@ def run_backtest_robustness(
         cache_hit=cache_hit,
         warnings=warnings,
     )
-
-
-def _to_iso_expiry(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    cleaned = raw.strip()
-    if re.fullmatch(r"\d{8}", cleaned):
-        return f"{cleaned[:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
-        return cleaned
-    return None
 
 
 def _clean_positive(val: object) -> float | None:

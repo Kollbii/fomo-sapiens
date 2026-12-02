@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +16,12 @@ from src.main import create_app
 from src.services.analyzer import AnalyzerService
 from src.services.batch_refresh import BatchRefreshService
 from tests.support.aio import run_virtual_loop
+from tests.support.factories import inline_to_thread as _inline
 from tests.unit.test_batch_refresh_service import _make
 
 BATCH_ID = "ab" * 16
 SEED = list(WatchlistSettings().hardcoded_tickers)
 SECRET = "token=SUPERSECRET at C:\\Users\\someone\\stack.py line 42"
-
-
-async def _inline(func: Callable[[], Any]) -> Any:
-    return func()
 
 
 def _app(

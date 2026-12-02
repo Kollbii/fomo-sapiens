@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from collections.abc import AsyncIterator, Callable
-from typing import Any, Literal, ParamSpec, TypeVar
+from collections.abc import AsyncIterator
+from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -57,17 +56,17 @@ from src.services.schemas import (
     WatchlistResponse,
     WatchlistTickerRequest,
 )
+from src.web._stream_helpers import (
+    build_sse_response,
+    format_sse_error,
+    format_sse_event,
+    in_thread,
+)
+
+_in_thread = in_thread
 
 router = APIRouter(prefix="/api", tags=["options-analyzer"])
 logger = logging.getLogger(__name__)
-
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
-
-
-async def _in_thread(fn: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
-    """Offload blocking disk/CSV/analytics service work off the asyncio event loop."""
-    return await asyncio.to_thread(fn, *args, **kwargs)
 
 
 #: Cap of the JSON `q` query parameter of `GET /api/screener/stream` (120 row ids x 64 chars).
@@ -105,22 +104,6 @@ def _parse_priority_legs_query(raw: str | None) -> list[CorridorLegRef]:
         right_lit: Literal["C", "P"] = "C" if right_upper == "C" else "P"
         refs.append(CorridorLegRef(expiry=exp_str, strike=strike_val, right=right_lit))
     return refs
-
-
-class _ClosingStreamingResponse(StreamingResponse):
-    """`StreamingResponse` that always closes its body generator (frees IBKR lines on cancel)."""
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            aclose = getattr(self.body_iterator, "aclose", None)
-            if aclose is not None:
-                await aclose()
-
-
-def _format_sse_event(event: str, payload: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
 async def get_web_service(request: Request) -> AnalyzerService:
@@ -326,56 +309,26 @@ async def api_corridor_stream(
     async def _event_stream() -> AsyncIterator[str]:
         try:
             async for frame in gen:
-                yield _format_sse_event("frame", frame.model_dump())
+                yield format_sse_event("frame", frame.model_dump())
         except GatewayTimeoutError as exc:
             safe = describe_error(exc, ibkr=svc.settings.ibkr)
-            yield _format_sse_event(
-                "error",
-                {"error_code": safe.code, "status": 503, "message": safe.message},
-            )
+            yield format_sse_error(safe.code, 503, safe.message)
         except GatewayConnectionError as exc:
-            yield _format_sse_event(
-                "error",
-                {
-                    "error_code": "GATEWAY_OFFLINE",
-                    "status": 503,
-                    "message": (
-                        f"{exc} — IBKR Gateway connection lost during live corridor stream."
-                    ),
-                },
+            yield format_sse_error(
+                "GATEWAY_OFFLINE",
+                503,
+                f"{exc} — IBKR Gateway connection lost during live corridor stream.",
             )
         except CorridorBusyError as exc:
-            yield _format_sse_event(
-                "error",
-                {
-                    "error_code": "REFRESH_BUSY",
-                    "status": 409,
-                    "message": str(exc),
-                },
-            )
+            yield format_sse_error("REFRESH_BUSY", 409, str(exc))
         except (OptionChainFetchError, PacingViolationError) as exc:
-            yield _format_sse_event(
-                "error",
-                {
-                    "error_code": "CORRIDOR_STREAM_ERROR",
-                    "status": 502,
-                    "message": str(exc),
-                },
-            )
+            yield format_sse_error("CORRIDOR_STREAM_ERROR", 502, str(exc))
         except asyncio.CancelledError:
             raise
         finally:
             await gen.aclose()
 
-    return _ClosingStreamingResponse(
-        _event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return build_sse_response(_event_stream())
 
 
 @router.post("/screener/run", response_model=ScreenerRunResponse)
@@ -427,14 +380,9 @@ async def api_screener_stream(
         max_frames=max_frames,
     )
 
-    def _error(code: str, status: int, message: str) -> str:
-        return _format_sse_event(
-            "error", {"error_code": code, "status": status, "message": message}
-        )
-
     async def _event_stream() -> AsyncIterator[str]:
         try:
-            yield _format_sse_event(
+            yield format_sse_event(
                 "open",
                 {
                     "stream_id": stream.stream_id,
@@ -444,36 +392,28 @@ async def api_screener_stream(
             )
             async for frame in stream:
                 if frame.stopped:
-                    yield _format_sse_event("stopped", frame.model_dump())
+                    yield format_sse_event("stopped", frame.model_dump())
                     break
-                yield _format_sse_event("frame", frame.model_dump())
+                yield format_sse_event("frame", frame.model_dump())
         except GatewayTimeoutError as exc:
             safe = describe_error(exc, ibkr=svc.settings.ibkr)
-            yield _error(safe.code, 503, safe.message)
+            yield format_sse_error(safe.code, 503, safe.message)
         except GatewayConnectionError as exc:
             safe = describe_error(exc, ibkr=svc.settings.ibkr)
-            yield _error("GATEWAY_OFFLINE", 503, safe.message)
+            yield format_sse_error("GATEWAY_OFFLINE", 503, safe.message)
         except ScreenerLiveBusyError as exc:
-            yield _error("REFRESH_BUSY", 409, str(exc))
+            yield format_sse_error("REFRESH_BUSY", 409, str(exc))
         except (OptionChainFetchError, PacingViolationError) as exc:
-            yield _error("SCREENER_STREAM_ERROR", 502, describe_error(exc).message)
+            yield format_sse_error("SCREENER_STREAM_ERROR", 502, describe_error(exc).message)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("live screener stream failed unexpectedly")
-            yield _error(GENERIC_ERROR_CODE, 500, GENERIC_ERROR_MESSAGE)
+            yield format_sse_error(GENERIC_ERROR_CODE, 500, GENERIC_ERROR_MESSAGE)
         finally:
             await stream.aclose()
 
-    return _ClosingStreamingResponse(
-        _event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return build_sse_response(_event_stream())
 
 
 @router.post("/screener/stream/reallocate", response_model=ScreenerLiveReallocateResponse)

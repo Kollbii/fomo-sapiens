@@ -63,6 +63,7 @@ from src.storage.csv_repository import CSVRepository, make_snapshot_id
 from src.storage.ledger_schema import LedgerPositionRow
 from src.storage.schema import OptionContractRow
 from tests.support.aio import noop_sleep, run_coro, run_virtual_loop
+from tests.support.factories import inline_to_thread as _inline
 from tests.support.ib_fakes import FakeChainIB
 
 _T = TypeVar("_T")
@@ -134,10 +135,6 @@ _ROWS: dict[str, RowDef] = {
 _BULL_PUT = "AAA:BULL_PUT_SPREAD"
 
 LineKey = tuple[Any, ...]
-
-
-async def _inline(func: Callable[[], _T]) -> _T:
-    return func()
 
 
 def _chain(ticker: str, ts: datetime, *, half_width: int = 5) -> list[dict[str, Any]]:

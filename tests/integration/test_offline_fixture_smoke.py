@@ -57,7 +57,8 @@ def test_offline_ui_and_chain_render_from_golden_snapshot(fixture_repo: CSVRepos
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
                 index = await http.get("/")
                 assert index.status_code == 200
-                assert "editorial-banner-slot" in index.text
+                assert 'id="settings-drawer"' in index.text
+                assert 'data-workspace-mode="screener"' in index.text
                 assert 'id="backtest-card"' in index.text
                 assert 'id="best-option-card"' in index.text
                 assert 'id="trade-ledger-card"' in index.text

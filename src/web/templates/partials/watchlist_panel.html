@@ -1,0 +1,46 @@
+<div class="wl-picker" id="watchlist-picker">
+  <button
+    type="button"
+    id="watchlist-toggle"
+    class="btn wl-picker__toggle"
+    aria-haspopup="true"
+    aria-expanded="false"
+    aria-controls="watchlist-panel"
+  >
+    <span id="watchlist-active-logo" class="wl-logo wl-logo--toggle" aria-hidden="true"></span>
+    <span id="watchlist-active" class="wl-picker__active">{{ default_ticker }}</span>
+    <span class="wl-picker__caret" aria-hidden="true">&#9662;</span>
+    <span class="wl-picker__label">Watchlist (<span id="watchlist-count">{{ watchlist | length }}</span>)</span>
+  </button>
+  <div id="watchlist-panel" class="wl-picker__panel" role="group" aria-label="Watchlist" hidden>
+    <div class="wl-picker__search">
+      <label for="watchlist-filter-input" class="sr-only">Filter watchlist tickers</label>
+      <input
+        id="watchlist-filter-input"
+        type="search"
+        class="input-control wl-picker__filter"
+        placeholder="Filter symbols..."
+        autocomplete="off"
+      />
+      <span class="wl-picker__hint">Shift+Click range &bull; Drag box</span>
+    </div>
+    <p id="watchlist-notice" class="wl-picker__notice" role="status" hidden></p>
+    <p id="watchlist-empty" class="wl-picker__empty" hidden>Watchlist is empty. Add a ticker.</p>
+    <ul id="watchlist-rows" class="wl-picker__rows"></ul>
+    <div class="wl-picker__footer">
+      <button type="button" id="watchlist-select-all" class="btn wl-btn-small">All</button>
+      <button type="button" id="watchlist-select-none" class="btn wl-btn-small">None</button>
+      <button type="button" id="watchlist-select-stale" class="btn wl-btn-small">Stale only</button>
+      <a
+        href="https://elbstream.com"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="wl-picker__credit"
+        title="Company logos provided by Elbstream Logo API and cached locally in data/cache/logos/"
+      >Logos: Elbstream</a>
+      <button type="button" id="watchlist-load-selected" class="btn btn-primary btn--network wl-btn-small wl-picker__load" data-action-scope="network" disabled>
+        LOAD SELECTED (<span id="watchlist-selected-count">0</span>)
+      </button>
+    </div>
+  </div>
+</div>

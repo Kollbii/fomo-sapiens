@@ -25,6 +25,7 @@ export function setStickyBarVisible(visible) {
   var show = Boolean(visible);
   dom.stickyContextBar.classList.toggle("is-visible", show);
   dom.stickyContextBar.setAttribute("aria-hidden", show ? "false" : "true");
+  dom.stickyContextBar.inert = !show;
 }
 
 function wireWorkspaceTabGroup(groupEl) {
@@ -90,6 +91,22 @@ export function wireWorkspaceControls() {
 
   if (dom.stickyRefreshBtn) {
     dom.stickyRefreshBtn.addEventListener("click", refreshFromIBKR);
+  }
+
+  if (dom.stickyTicker) {
+    dom.stickyTicker.addEventListener("click", function () {
+      if (typeof window.scrollTo === "function") {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      if (dom.watchlistToggle && typeof dom.watchlistToggle.click === "function") {
+        if (dom.watchlistPanel && dom.watchlistPanel.hidden) {
+          dom.watchlistToggle.click();
+        }
+        if (dom.watchlistFilterInput && typeof dom.watchlistFilterInput.focus === "function") {
+          dom.watchlistFilterInput.focus();
+        }
+      }
+    });
   }
 
   if (dom.stickyTopBtn) {

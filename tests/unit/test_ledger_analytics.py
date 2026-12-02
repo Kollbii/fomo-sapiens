@@ -2937,3 +2937,500 @@ def test_standalone_stock_lot_gateway_reconciliation_and_steps() -> None:
     assert avgo_closed.status == "CLOSED"
     assert avgo_closed.contracts_open == pytest.approx(0.0)
     assert avgo_closed.current_summary == "Closed"
+
+
+def test_bull_put_spread_assigned_then_protective_put_exercised_preserves_dca_lots() -> None:
+    """Exercise of protective put matches the assigned lot before older DCA stock lots."""
+    execs = _exec_df(
+        [
+            # Preexisting DCA buy-and-hold lots (24 shares, $11.30 commissions)
+            {
+                "exec_id": "dca-1",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 10.0,
+                "price": 120.0,
+                "commission": 5.00,
+                "open_close": "O",
+                "executed_at": _ts(60),
+            },
+            {
+                "exec_id": "dca-2",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 14.0,
+                "price": 140.0,
+                "commission": 6.30,
+                "open_close": "O",
+                "executed_at": _ts(20),
+            },
+            # Bull Put Spread +$180 credit ($0.48 commission)
+            {
+                "exec_id": "bps-sp",
+                "ib_order_id": "5001",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 155.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 9.20,
+                "commission": 0.24,
+                "open_close": "O",
+                "executed_at": _ts(15),
+            },
+            {
+                "exec_id": "bps-lp",
+                "ib_order_id": "5001",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 150.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 7.40,
+                "commission": 0.24,
+                "open_close": "O",
+                "executed_at": _ts(15),
+            },
+            # Short $155P assigned ($0 commission)
+            {
+                "exec_id": "bps-assign-opt",
+                "ib_order_id": "7123142800",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 155.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(5),
+            },
+            {
+                "exec_id": "bps-assign-stk",
+                "ib_order_id": "7123142802",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 100.0,
+                "price": 155.0,
+                "commission": 0.0,
+                "open_close": "O",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(5),
+            },
+            # Next day: protective $150P exercised (distinct order IDs for OPT vs STK)
+            {
+                "exec_id": "bps-exer-opt",
+                "ib_order_id": "7133534791",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 150.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "EXERCISED",
+                "executed_at": _ts(4),
+            },
+            {
+                "exec_id": "bps-exer-stk",
+                "ib_order_id": "7133534840",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 100.0,
+                "price": 150.0,
+                "commission": 0.31,
+                "open_close": "C",
+                "event_code": "EXERCISED",
+                "executed_at": _ts(4),
+            },
+        ]
+    )
+    pos = _pos_df(
+        [
+            {
+                "conid": 541265127,
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "position": 24.0,
+                "avg_cost": 131.67,
+                "mark_price": 120.43,
+                "source": "GATEWAY_LIVE",
+                "updated_at": _ts(0, hours_offset=-1.0),
+            }
+        ]
+    )
+
+    rep = build_ledger_report(
+        execs, pos, window="ALL", ticker="CRDO", include_stock_gain=True, as_of=AS_OF
+    )
+    assert len(rep.campaigns) == 1
+    camp = rep.campaigns[0]
+    assert camp.strategy_type == "BULL_PUT_SPREAD"
+    assert camp.status == "CLOSED"
+    assert camp.realized_pnl_ex_fee == pytest.approx(180.0)
+    assert camp.stock_realized_pnl_ex_fee == pytest.approx(-500.0)
+    assert camp.fees == pytest.approx(0.79)
+    assert sum(s.fees for s in camp.steps) == pytest.approx(camp.fees)
+    assert [s.action for s in camp.steps] == ["OPEN", "ASSIGN", "EXERCISE", "CLOSE"]
+    assert camp.steps[3].asset_class == "STK"
+    assert camp.steps[3].roll_label == "STOCK SOLD"
+    assert camp.steps[3].strike_summary == "STK $155 -> $150.00"
+    assert camp.steps[3].fees == pytest.approx(0.31)
+
+    rep_mtm = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        ticker="CRDO",
+        view="open_mtm",
+        include_stock_gain=True,
+        as_of=AS_OF,
+    )
+    assert len(rep_mtm.open_positions) == 1
+    stk_open = rep_mtm.open_positions[0]
+    assert stk_open.quantity == pytest.approx(24.0)
+    assert stk_open.cost_basis_ex_fee == pytest.approx(10 * 120.0 + 14 * 140.0)
+    assert stk_open.fees == pytest.approx(11.30)
+
+
+def test_same_timestamp_assigned_and_exercised_spread_and_bear_call_exercise() -> None:
+    """Same-timestamp pin exercises enqueue ASSIGNED opens first and link Bear Call exercises."""
+    pin_ts = _ts(3)
+    execs = _exec_df(
+        [
+            # 1) CRDO: Bull Put Spread with same-timestamp ASSIGNED & EXERCISED; SLD id < BOT id
+            {
+                "exec_id": "pin-dca",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 10.0,
+                "price": 110.0,
+                "commission": 2.00,
+                "open_close": "O",
+                "executed_at": _ts(30),
+            },
+            {
+                "exec_id": "pin-bps-1",
+                "ib_order_id": "6001",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 155.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 9.0,
+                "commission": 0.25,
+                "open_close": "O",
+                "executed_at": _ts(10),
+            },
+            {
+                "exec_id": "pin-bps-2",
+                "ib_order_id": "6001",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 150.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 7.0,
+                "commission": 0.25,
+                "open_close": "O",
+                "executed_at": _ts(10),
+            },
+            # Intentionally order EXERCISED sell id alphabetically before ASSIGNED buy id
+            {
+                "exec_id": "a-exer-stk",
+                "ib_order_id": "9002",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 100.0,
+                "price": 150.0,
+                "commission": 0.30,
+                "open_close": "C",
+                "event_code": "EXERCISED",
+                "executed_at": pin_ts,
+            },
+            {
+                "exec_id": "z-assign-stk",
+                "ib_order_id": "9001",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 100.0,
+                "price": 155.0,
+                "commission": 0.0,
+                "open_close": "O",
+                "event_code": "ASSIGNED",
+                "executed_at": pin_ts,
+            },
+            {
+                "exec_id": "z-assign-opt",
+                "ib_order_id": "9003",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 155.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": pin_ts,
+            },
+            {
+                "exec_id": "a-exer-opt",
+                "ib_order_id": "9004",
+                "underlying": "CRDO",
+                "expiry": "20261127",
+                "strike": 150.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "EXERCISED",
+                "executed_at": pin_ts,
+            },
+            # 2) ORCL: Bear Call Spread short call ASSIGNED -> long call EXERCISED with prior short
+            {
+                "exec_id": "orcl-short-pre",
+                "underlying": "ORCL",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 25.0,
+                "price": 90.0,
+                "commission": 3.50,
+                "open_close": "O",
+                "executed_at": _ts(25),
+            },
+            {
+                "exec_id": "orcl-sc",
+                "ib_order_id": "7001",
+                "underlying": "ORCL",
+                "expiry": "20261127",
+                "strike": 100.0,
+                "right": "C",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 6.0,
+                "commission": 0.30,
+                "open_close": "O",
+                "executed_at": _ts(12),
+            },
+            {
+                "exec_id": "orcl-lc",
+                "ib_order_id": "7001",
+                "underlying": "ORCL",
+                "expiry": "20261127",
+                "strike": 105.0,
+                "right": "C",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 3.5,
+                "commission": 0.30,
+                "open_close": "O",
+                "executed_at": _ts(12),
+            },
+            {
+                "exec_id": "orcl-asg-opt",
+                "ib_order_id": "7010",
+                "underlying": "ORCL",
+                "expiry": "20261127",
+                "strike": 100.0,
+                "right": "C",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(4),
+            },
+            {
+                "exec_id": "orcl-asg-stk",
+                "ib_order_id": "7011",
+                "underlying": "ORCL",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 100.0,
+                "price": 100.0,
+                "commission": 0.0,
+                "open_close": "O",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(4),
+            },
+            {
+                "exec_id": "orcl-ex-opt",
+                "ib_order_id": "7020",
+                "underlying": "ORCL",
+                "expiry": "20261127",
+                "strike": 105.0,
+                "right": "C",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "EXERCISED",
+                "executed_at": _ts(3),
+            },
+            {
+                "exec_id": "orcl-ex-stk",
+                "ib_order_id": "7021",
+                "underlying": "ORCL",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 100.0,
+                "price": 105.0,
+                "commission": 0.40,
+                "open_close": "C",
+                "event_code": "EXERCISED",
+                "executed_at": _ts(3),
+            },
+        ]
+    )
+
+    rep = build_ledger_report(
+        execs, _empty_positions(), window="ALL", include_stock_gain=True, as_of=AS_OF
+    )
+    by_u = {c.underlying: c for c in rep.campaigns}
+
+    crdo = by_u["CRDO"]
+    assert crdo.stock_realized_pnl_ex_fee == pytest.approx(-500.0)
+    assert crdo.fees == pytest.approx(0.80)
+    assert sum(s.fees for s in crdo.steps) == pytest.approx(crdo.fees)
+
+    orcl = by_u["ORCL"]
+    assert orcl.strategy_type == "BEAR_CALL_SPREAD"
+    assert orcl.realized_pnl_ex_fee == pytest.approx(250.0)
+    assert orcl.stock_realized_pnl_ex_fee == pytest.approx(-500.0)
+    assert orcl.fees == pytest.approx(1.00)
+    assert sum(s.fees for s in orcl.steps) == pytest.approx(orcl.fees)
+    stk_step = next(s for s in orcl.steps if s.asset_class == "STK")
+    assert stk_step.roll_label == "STOCK COVERED"
+    assert stk_step.strike_summary == "STK $100 -> $105.00"
+
+
+def test_stock_step_fees_reconcile_open_and_close_fees_in_window() -> None:
+    """Stock timeline step fees always sum to campaign fees across window filters."""
+    execs = _exec_df(
+        [
+            # Covered Call shares bought 20d ago ($1.00 buy fee) and called away 2d ago ($0.50 fee)
+            {
+                "exec_id": "cc-stk-buy",
+                "underlying": "NVDA",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 100.0,
+                "price": 130.0,
+                "commission": 1.00,
+                "open_close": "O",
+                "executed_at": _ts(20),
+            },
+            {
+                "exec_id": "cc-opt-sell",
+                "underlying": "NVDA",
+                "expiry": "20261120",
+                "strike": 140.0,
+                "right": "C",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 2.00,
+                "commission": 0.65,
+                "open_close": "O",
+                "executed_at": _ts(19),
+            },
+            {
+                "exec_id": "cc-opt-asg",
+                "underlying": "NVDA",
+                "expiry": "20261120",
+                "strike": 140.0,
+                "right": "C",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(2),
+            },
+            {
+                "exec_id": "cc-stk-asg",
+                "underlying": "NVDA",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 100.0,
+                "price": 140.0,
+                "commission": 0.50,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(2),
+            },
+            # Standalone stock buy 20d ago ($1.25) and sell 2d ago ($0.75)
+            {
+                "exec_id": "stk-buy",
+                "underlying": "AMD",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 50.0,
+                "price": 150.0,
+                "commission": 1.25,
+                "open_close": "O",
+                "executed_at": _ts(20),
+            },
+            {
+                "exec_id": "stk-sell",
+                "underlying": "AMD",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 50.0,
+                "price": 160.0,
+                "commission": 0.75,
+                "open_close": "C",
+                "executed_at": _ts(2),
+            },
+        ]
+    )
+
+    rep_all = build_ledger_report(
+        execs, _empty_positions(), window="ALL", include_stock_gain=True, as_of=AS_OF
+    )
+    nvda_all = next(c for c in rep_all.campaigns if c.underlying == "NVDA")
+    amd_all = next(c for c in rep_all.campaigns if c.campaign_id == "AMD-STK")
+    assert nvda_all.fees == pytest.approx(2.15)
+    assert sum(s.fees for s in nvda_all.steps) == pytest.approx(nvda_all.fees)
+    nvda_stk_all = next(s for s in nvda_all.steps if s.asset_class == "STK")
+    assert nvda_stk_all.fees == pytest.approx(1.50)
+    assert "fees $1.00 open + $0.50 close" in nvda_stk_all.summary
+
+    assert amd_all.fees == pytest.approx(2.00)
+    assert sum(s.fees for s in amd_all.steps) == pytest.approx(amd_all.fees)
+    assert "fees $1.25 open + $0.75 close" in amd_all.steps[0].summary
+
+    # 1W window excludes the 20d-old stock buys -> open fees excluded from BOTH campaign and step
+    rep_1w = build_ledger_report(
+        execs, _empty_positions(), window="1W", include_stock_gain=True, as_of=AS_OF
+    )
+    nvda_1w = next(c for c in rep_1w.campaigns if c.underlying == "NVDA")
+    amd_1w = next(c for c in rep_1w.campaigns if c.campaign_id == "AMD-STK")
+    assert nvda_1w.fees == pytest.approx(0.50)
+    assert sum(s.fees for s in nvda_1w.steps) == pytest.approx(nvda_1w.fees)
+    assert "open +" not in nvda_1w.steps[-1].summary
+
+    assert amd_1w.fees == pytest.approx(0.75)
+    assert sum(s.fees for s in amd_1w.steps) == pytest.approx(amd_1w.fees)
+    assert "open +" not in amd_1w.steps[0].summary

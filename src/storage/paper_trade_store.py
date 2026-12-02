@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from src.core.calendar import et_date
 from src.core.exceptions import InvalidTickerError, SnapshotNotFoundError, StorageSchemaError
 from src.core.security import TickerValidator
-from src.storage._atomic import atomic_write_bytes, atomic_write_csv
+from src.storage._atomic import atomic_write_bytes, atomic_write_csv, validate_utc_ts
 from src.storage.csv_repository import validate_frame
 from src.storage.schema import (
     COLUMNS,
@@ -61,10 +61,7 @@ def _validate_iso_date(value: str) -> str:
 
 
 def _validate_utc_ts(value: str) -> str:
-    if not value.endswith("Z"):
-        raise ValueError(f"timestamp must be ISO-8601 UTC ending in 'Z': {value!r}")
-    datetime.fromisoformat(value[:-1] + "+00:00")
-    return value
+    return validate_utc_ts(value)
 
 
 def _validate_snapshot_id_token(value: str) -> str:

@@ -1,9 +1,7 @@
 /* IBKR Options Analyzer dashboard — DOM event bindings for controls, panels, table and Strategy Lab. */
 
 import {
-  DEFAULT_PANEL_VISIBILITY,
   STRATEGY_AUTO_POPULATE_KEY,
-  cloneDefaultPanelVisibility,
   dom,
   state,
 } from "./state.js";
@@ -18,13 +16,13 @@ import {
   writePref,
   writeTickerPullPrefs,
 } from "./helpers.js";
+import { updateUiSettings } from "./settings_store.js";
 import {
   renderGreeksChart,
   renderWallsChart,
   syncWallsSplitCheckboxState,
 } from "./charts.js";
 import {
-  applyPanelVisibility,
   ensurePanelVisible,
   isPanelVisible,
   renderAllCharts,
@@ -156,6 +154,8 @@ export function bindEvents() {
       var next = currentTheme() === "terminal" ? "print" : "terminal";
       document.documentElement.setAttribute("data-theme", next);
       writePref("ibkr_options_theme", next);
+      updateUiSettings({ theme: next });
+      document.dispatchEvent(new CustomEvent("ibkr:theme-changed", { detail: { theme: next } }));
       updateThemeToggleLabel();
       if (state.chainData) {
         renderAllCharts(state.chainData);
@@ -223,27 +223,6 @@ export function bindEvents() {
     });
   }
 
-  if (dom.panelVisibilityControls) {
-    dom.panelVisibilityControls.addEventListener("click", function (ev) {
-      var target =
-        ev.target && ev.target.closest ? ev.target.closest("[data-panel-target]") : null;
-      if (!target) return;
-      var panelId = target.getAttribute("data-panel-target");
-      if (!panelId || !Object.prototype.hasOwnProperty.call(DEFAULT_PANEL_VISIBILITY, panelId)) {
-        return;
-      }
-      var nextVis = Object.assign({}, state.panelVisibility);
-      nextVis[panelId] = !isPanelVisible(panelId);
-      applyPanelVisibility(nextVis, { persist: true });
-    });
-  }
-
-  if (dom.panelVisibilityReset) {
-    dom.panelVisibilityReset.addEventListener("click", function () {
-      applyPanelVisibility(cloneDefaultPanelVisibility(), { clearOverrides: true });
-    });
-  }
-
   function onWallsControlChange(ev) {
     if (dom.wallsViewSelect) writePref("ibkr_walls_view", dom.wallsViewSelect.value);
     if (dom.wallsMetricSelect) writePref("ibkr_walls_metric", dom.wallsMetricSelect.value);
@@ -251,6 +230,12 @@ export function bindEvents() {
     if (dom.wallsShowAnomalies) {
       writePref("ibkr_walls_show_anomalies", dom.wallsShowAnomalies.checked);
     }
+    updateUiSettings({
+      wallsView: dom.wallsViewSelect ? dom.wallsViewSelect.value : "ladder",
+      wallsMetric: dom.wallsMetricSelect ? dom.wallsMetricSelect.value : "auto",
+      wallsSplitDte: Boolean(dom.wallsSplitDte && dom.wallsSplitDte.checked),
+      wallsShowAnomalies: dom.wallsShowAnomalies ? Boolean(dom.wallsShowAnomalies.checked) : true,
+    });
     syncWallsSplitCheckboxState();
     if (state.chainData && isPanelVisible("walls")) {
       renderWallsChart(state.chainData, themeVars());
@@ -291,26 +276,13 @@ export function bindEvents() {
     }
   });
 
-  [dom.filterDte, dom.filterRight, dom.filterUnusual].forEach(function (ctrl) {
-    if (ctrl) {
-      ctrl.addEventListener("change", function () {
-        if (ctrl === dom.filterDte && dom.thFilterExpiry) {
-          var dVal = dom.filterDte.value || "ALL";
-          var expVal = dVal === "ALL" || dVal.indexOf("BUCKET:") === 0 ? "" : dVal;
-          dom.thFilterExpiry.value = expVal;
-          state.tableFilters.expiry = expVal;
-        }
-        if (ctrl === dom.filterRight && dom.thFilterRight) {
-          var rVal = dom.filterRight.value === "ALL" ? "" : dom.filterRight.value;
-          dom.thFilterRight.value = rVal;
-          state.tableFilters.right = rVal;
-        }
-        updateHeaderFilterHighlights();
-        syncDteBucketTabs(state.chainData);
-        renderTable(state.chainData);
-      });
-    }
-  });
+  if (dom.filterUnusual) {
+    dom.filterUnusual.addEventListener("change", function () {
+      updateHeaderFilterHighlights();
+      syncDteBucketTabs(state.chainData);
+      renderTable(state.chainData);
+    });
+  }
 
   if (dom.dteBucketTabs) {
     dom.dteBucketTabs.addEventListener("click", function (ev) {
@@ -318,9 +290,7 @@ export function bindEvents() {
         ev.target && ev.target.closest ? ev.target.closest("[data-dte-bucket]") : null;
       if (!btn || btn.disabled) return;
       var bucketVal = btn.getAttribute("data-dte-bucket") || "ALL";
-      if (dom.filterDte) {
-        dom.filterDte.value = bucketVal;
-      }
+      state.tableDteFilter = bucketVal;
       if (dom.thFilterExpiry) {
         dom.thFilterExpiry.value = "";
         state.tableFilters.expiry = "";
@@ -380,11 +350,9 @@ export function bindEvents() {
       var val = String(target.value || "").trim();
       state.tableFilters[col] = val;
 
-      if (col === "expiry" && dom.filterDte) {
-        dom.filterDte.value = val || "ALL";
+      if (col === "expiry") {
+        state.tableDteFilter = val || "ALL";
         syncDteBucketTabs(state.chainData);
-      } else if (col === "right" && dom.filterRight) {
-        dom.filterRight.value = val || "ALL";
       }
 
       updateHeaderFilterHighlights();
@@ -458,10 +426,9 @@ export function bindEvents() {
 
   if (dom.strategyAutoPopulate) {
     dom.strategyAutoPopulate.addEventListener("change", function () {
-      writePref(
-        STRATEGY_AUTO_POPULATE_KEY,
-        dom.strategyAutoPopulate.checked ? "true" : "false"
-      );
+      var enabled = Boolean(dom.strategyAutoPopulate.checked);
+      writePref(STRATEGY_AUTO_POPULATE_KEY, enabled ? "true" : "false");
+      updateUiSettings({ strategyAutoPopulate: enabled });
       if (
         dom.strategyAutoPopulate.checked &&
         state.chainData &&
@@ -519,6 +486,10 @@ export function bindEvents() {
   if (dom.corridorWindowSelect) {
     dom.corridorWindowSelect.addEventListener("change", function () {
       state.corridorWindowUserSet = true;
+      var parsedWin = parseInt(dom.corridorWindowSelect.value, 10);
+      if (!Number.isNaN(parsedWin) && parsedWin >= 1) {
+        updateUiSettings({ corridorWindow: parsedWin });
+      }
       onCorridorControlChange();
     });
   }
@@ -536,6 +507,7 @@ export function bindEvents() {
   }
   if (dom.corridorAutoReprice) {
     dom.corridorAutoReprice.addEventListener("change", function () {
+      updateUiSettings({ corridorAutoReprice: Boolean(dom.corridorAutoReprice.checked) });
       if (
         dom.corridorAutoReprice.checked &&
         state.chainData &&

@@ -21,10 +21,12 @@ from src.analytics.backtest.models import (
     deduplicate_flags,
 )
 from src.analytics.backtest.pricing import (
-    ResolvedLegQuote,
     enrich_filtered_greeks,
     filter_df_for_dte_window,
     resolve_row_prices,
+)
+from src.analytics.backtest.pricing import (
+    row_usable as _row_usable,
 )
 from src.analytics.strategies.chain import PreparedRow, prepare_rows
 from src.analytics.strategies.models import EvaluatedLeg, StrategyLegInput
@@ -56,11 +58,6 @@ def pick_front_expiry(df: pl.DataFrame, *, target_dte_min: int, target_dte_max: 
 
 def _quote_key(expiry: str, strike: float, right: OptionRight) -> QuoteKey:
     return (expiry, round(float(strike), 4), right)
-
-
-def _row_usable(res: ResolvedLegQuote, close_price_mode: ClosePriceMode) -> bool:
-    active = res.price_used if close_price_mode == "MID" else res.natural_close_price
-    return active is not None and not res.no_last_print
 
 
 def _needs_greeks_enrichment(row: dict[str, object]) -> bool:

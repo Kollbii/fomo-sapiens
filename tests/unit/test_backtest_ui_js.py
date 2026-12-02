@@ -2,239 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
-import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD_DIR = REPO_ROOT / "src" / "web" / "static" / "js" / "dashboard"
+from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-import { pathToFileURL } from "node:url";
-import assert from "node:assert/strict";
-
-const ROOT = process.env.DASHBOARD_ROOT;
-const modUrl = (name) => pathToFileURL(`${ROOT}/${name}`).href;
-
-const store = {};
-const fetchCalls = [];
-
-let nextFetchImpl = async (url, init) => {
-  fetchCalls.push({ url: String(url), init: init || {} });
-  return {
-    ok: true,
-    status: 200,
-    text: async () => JSON.stringify({}),
-  };
-};
-
-class FakeClassList {
-  constructor(owner) {
-    this.owner = owner;
-    this._set = new Set();
-  }
-  _syncFromString(str) {
-    this._set = new Set(String(str || "").split(/\\s+/).filter(Boolean));
-  }
-  _syncToOwner() {
-    this.owner._className = Array.from(this._set).join(" ");
-  }
-  add(...names) {
-    for (const n of names) {
-      if (n) this._set.add(String(n));
-    }
-    this._syncToOwner();
-  }
-  remove(...names) {
-    for (const n of names) this._set.delete(String(n));
-    this._syncToOwner();
-  }
-  toggle(name, force) {
-    if (force === true) this._set.add(name);
-    else if (force === false) this._set.delete(name);
-    else if (this._set.has(name)) this._set.delete(name);
-    else this._set.add(name);
-    this._syncToOwner();
-    return this._set.has(name);
-  }
-  contains(name) {
-    return this._set.has(name);
-  }
-}
-
-class FakeStyle {
-  constructor() {
-    this._props = {};
-  }
-  setProperty(name, val) {
-    this._props[String(name)] = String(val);
-  }
-  getPropertyValue(name) {
-    return Object.prototype.hasOwnProperty.call(this._props, name) ? this._props[name] : "";
-  }
-  removeProperty(name) {
-    delete this._props[name];
-  }
-}
-
-function matchesSingleSelector(el, selector) {
-  if (!el || !selector) return false;
-  if (selector.startsWith(".")) {
-    return el.classList && el.classList.contains(selector.slice(1));
-  }
-  if (selector.startsWith("#")) {
-    return el.id === selector.slice(1);
-  }
-  const attrMatch = selector.match(/^\\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\\]]*)["']?)?\\]$/);
-  if (attrMatch) {
-    const val = el.getAttribute ? el.getAttribute(attrMatch[1]) : null;
-    if (val === null) return false;
-    return attrMatch[2] === undefined ? true : val === attrMatch[2];
-  }
-  return el.tagName === selector.toUpperCase();
-}
-
-class FakeNode {
-  constructor(tagName = "div", id = "") {
-    this.tagName = String(tagName).toUpperCase();
-    this.id = id;
-    this._className = "";
-    this.classList = new FakeClassList(this);
-    this.attributes = {};
-    this.style = new FakeStyle();
-    this.dataset = {};
-    this.children = [];
-    this.listeners = {};
-    this.value = "";
-    this.textContent = "";
-    this._innerHTML = "";
-    this.checked = false;
-    this.disabled = false;
-    this.selected = false;
-    this.hidden = false;
-    this.title = "";
-    this.type = "";
-    this.parentNode = null;
-    this._rectFn = null;
-  }
-  get className() {
-    return this._className;
-  }
-  set className(val) {
-    this._className = String(val || "");
-    this.classList._syncFromString(this._className);
-  }
-  get innerHTML() {
-    return this._innerHTML;
-  }
-  set innerHTML(val) {
-    this._innerHTML = String(val || "");
-    if (this._innerHTML === "") {
-      for (const ch of this.children) ch.parentNode = null;
-      this.children = [];
-    }
-  }
-  setAttribute(name, val) {
-    this.attributes[name] = String(val);
-  }
-  getAttribute(name) {
-    return Object.prototype.hasOwnProperty.call(this.attributes, name)
-      ? this.attributes[name]
-      : null;
-  }
-  appendChild(child) {
-    if (!child) return child;
-    if (child.parentNode && child.parentNode !== this) {
-      child.parentNode.removeChild(child);
-    }
-    child.parentNode = this;
-    if (!this.children.includes(child)) {
-      this.children.push(child);
-    }
-    return child;
-  }
-  removeChild(child) {
-    const idx = this.children.indexOf(child);
-    if (idx !== -1) {
-      this.children.splice(idx, 1);
-      child.parentNode = null;
-    }
-    return child;
-  }
-  getBoundingClientRect() {
-    if (typeof this._rectFn === "function") return this._rectFn();
-    return { left: 0, top: 0, right: 1000, bottom: 300, width: 1000, height: 300 };
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners[type]) this.listeners[type] = [];
-    this.listeners[type].push(fn);
-  }
-  removeEventListener(type, fn) {
-    const list = this.listeners[type];
-    if (!list) return;
-    this.listeners[type] = list.filter((f) => f !== fn);
-  }
-  dispatchEvent(ev) {
-    const eventObj = ev || { type: "" };
-    const isPlain = typeof Event === "undefined" || !(eventObj instanceof Event);
-    if (isPlain) {
-      if (!eventObj.target) eventObj.target = this;
-      eventObj.defaultPrevented = Boolean(eventObj.defaultPrevented);
-      eventObj.preventDefault = () => {
-        eventObj.defaultPrevented = true;
-      };
-    }
-    let stopped = false;
-    if (isPlain) {
-      eventObj.stopPropagation = () => {
-        stopped = true;
-      };
-    }
-    let cur = this;
-    while (cur && !stopped) {
-      const handlers = (cur.listeners[eventObj.type] || []).slice();
-      for (const fn of handlers) {
-        if (isPlain) eventObj.currentTarget = cur;
-        fn.call(cur, eventObj);
-      }
-      cur = cur.parentNode;
-    }
-    return !eventObj.defaultPrevented;
-  }
-  closest(selector) {
-    let cur = this;
-    while (cur) {
-      if (matchesSingleSelector(cur, selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelector(selector) {
-    for (const ch of this.children) {
-      if (matchesSingleSelector(ch, selector)) return ch;
-      const deep = ch.querySelector(selector);
-      if (deep) return deep;
-    }
-    return null;
-  }
-  querySelectorAll(selector) {
-    const out = [];
-    for (const ch of this.children) {
-      if (matchesSingleSelector(ch, selector)) out.push(ch);
-      out.push(...ch.querySelectorAll(selector));
-    }
-    return out;
-  }
-}
-
-globalThis.Node = FakeNode;
-globalThis.Element = FakeNode;
-
 const docNode = new FakeNode("#document");
 const htmlEl = new FakeNode("html");
 htmlEl.getAttribute = () => "print";
@@ -341,8 +113,8 @@ makeEl("button", "backtest-match-capital-btn");
 makeEl("section", "backtest-robustness-panel").hidden = true;
 makeEl("span", "bt-rob-depth-badge");
 makeEl("span", "bt-rob-timing");
-makeEl("button", "bt-rob-run-all-btn");
-makeEl("div", "bt-rob-verdicts");
+makeEl("span", "backtest-ticker-badge");
+makeEl("button", "backtest-config-toggle");
 makeEl("div", "bt-rob-tabs");
 makeEl("div", "bt-rob-pane-cohorts");
 makeEl("div", "bt-rob-pane-sensitivity").hidden = true;
@@ -461,27 +233,7 @@ globalThis.window = {
 
 
 def _run_node_scenario(script_body: str) -> dict[str, Any]:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("Node.js binary not found on PATH for JS unit tests")
-    full_script = NODE_HARNESS_PREAMBLE + "\n" + script_body
-    env = os.environ.copy()
-    env["DASHBOARD_ROOT"] = str(DASHBOARD_DIR).replace("\\", "/")
-    proc = subprocess.run(
-        [node_bin, "--input-type=module", "-e", full_script],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.fail(
-            f"Node ES-module test failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
-    return json.loads(lines[-1]) if lines else {}
+    return run_node_scenario(NODE_HARNESS_PREAMBLE, script_body)
 
 
 def test_backtest_tables_splitter_drag_persist_reset_and_keyboard() -> None:
@@ -1096,8 +848,9 @@ def test_backtest_robustness_mode_cadence_hint_and_sensitivity_apply() -> None:
         );
         const badgeTxt = elementsById["bt-rob-depth-badge"].textContent;
         assert.equal(badgeTxt, "LIMITED DEPTH \\u2022 15 BARS");
-        const verdictsHtml = elementsById["bt-rob-verdicts"].innerHTML;
+        const verdictsHtml = elementsById["bt-rob-tabs"].innerHTML;
         assert.ok(verdictsHtml.includes("Time-invariant +$25.00/trade"));
+        assert.ok(verdictsHtml.includes('role="tab"'));
 
         // 4. Single-section re-run preserves existing COHORTS data
         await rob.runRobustnessAudit(["SENSITIVITY"]);
@@ -1117,8 +870,9 @@ def test_backtest_robustness_mode_cadence_hint_and_sensitivity_apply() -> None:
         assert.ok(noticeHtml.includes("Stop Loss % = 75%"));
         assert.ok(!noticeHtml.includes("profit_target_pct"));
 
-        // 5b. Verdict strip renders native <button> cards (no role="button")
-        assert.ok(verdictsHtml.includes('<button type="button" class="bt-rob-verdict-card'));
+        // 5b. Verdict strip renders native <button role="tab"> cards (no role="button")
+        assert.ok(verdictsHtml.includes('id="bt-rob-tab-cohorts" class="bt-rob-verdict-card'));
+        assert.ok(verdictsHtml.includes('role="tab"'));
         assert.ok(!verdictsHtml.includes('role="button"'));
 
         // 6. Selecting COVERED_CALL sets cadence to WHEN_FLAT and sensitivity delta x TP axes

@@ -36,7 +36,7 @@ If tools are missing (`No module named ruff/mypy/pytest`), run `make setup` (`uv
 
 Auto-fix only when the user asked for it: `uv run --no-sync ruff check --fix src tests scripts` and `uv run --no-sync ruff format src tests scripts`. For `agents-check` failures run `make agents-sync`.
 
-Any failure needing a logic change in `src/` → STOP, emit the report with `status: BLOCKED` and `next: <owning domain agent>` (core/storage/broker → `broker-storage-eng`, analytics → `quant-analytics-eng`, web → `ui-frontend-eng`).
+Any failure needing a logic change in `src/` → STOP, emit the report with `status: BLOCKED` and `next: <owning domain agent>` (core/storage/broker/services → `broker-storage-eng`, analytics → `quant-analytics-eng`, web → `ui-frontend-eng`, e2e → `qa-usability-eng`, docs → `doc-sync-auditor`).
 
 ## 2. Doc-Sync Check
 `git status --short`: if `src/`, `config/`, `Makefile`, `pyproject.toml`, or `.agent/` changed without matching `docs/*.md` / `AGENTS.md` updates → `Doc-Sync: NEEDS UPDATE`, `next: doc-sync-auditor`, do not commit.
@@ -54,6 +54,7 @@ Any failure needing a logic change in `src/` → STOP, emit the report with `sta
     Ruff Lint/Format : PASS | FAIL (<first error>)
     Mypy Strict      : PASS | FAIL (<count>, <first error>)
     Read-Only Guard  : PASS | FAIL
+    JS Syntax Check  : PASS | FAIL | SKIPPED
     Agent Specs Sync : PASS | FAIL
     Pytest           : PASS (N passed in Xs) | FAIL (<first failing test>)
     Doc-Sync         : VERIFIED | NEEDS UPDATE
@@ -80,7 +81,7 @@ Model `gemini-4-hydrogen`, thinking `thinkingLevel=LOW`. Do not narrate delibera
 ## Shared Sub-Agent Protocol (all agents)
 
 **Hard invariants — never violate, never "temporarily" relax:**
-1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`). Never weaken `src/core/security.py`.
+1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`) — the sole scoped exception is `reqExecutionsAsync`/`reqPositionsAsync` inside `src/broker/ledger_sync.py` when `ENABLE_GATEWAY_LEDGER_SYNC=true` (dropping account IDs immediately). Never weaken `src/core/security.py`.
 2. Every user ticker passes `TickerValidator.validate()` before touching file paths or IBKR contracts.
 3. Never request an unfiltered chain: weekly `[dte_min, dte_max]` DTE + `range_pct` + `strike_step` filters, pages `<= 80`, corridor `<= 90` (`88` options + `1` spot = `89 <= 90`, keeping a 10-line buffer below IBKR's 100-line ceiling), every `reqMktData` paired with `cancelMktData` in `finally:`.
 4. Never block the event loop (`time.sleep`, sync sockets). Use `asyncio.sleep` and `*Async` ib-async calls.
@@ -101,5 +102,5 @@ Model `gemini-4-hydrogen`, thinking `thinkingLevel=LOW`. Do not narrate delibera
     contracts_touched: <public functions / API routes / CSV columns / config keys / CSS ids changed, or "none">
     tests: <command + result>
     docs_impact: <which docs/*.md need sync, or "none">
-    next: <suggested next agent: doc-sync-auditor | safety-reviewer | qa-git-runner | <domain agent>>
+    next: <suggested next agent: doc-sync-auditor | safety-reviewer | ux-ui-reviewer | qa-usability-eng | refactoring-specialist | performance-optimizer | qa-git-runner | <domain agent>>
     notes: <blockers, assumptions, risks — 1-3 lines>

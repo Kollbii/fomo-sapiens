@@ -2,40 +2,11 @@
 
 from __future__ import annotations
 
-import math
-
+from src.core.time_utils import opt_float as opt_float
+from src.core.time_utils import opt_int as opt_int
 from src.storage.schema import (
     GreeksSource,
 )
-
-
-def opt_float(val: object) -> float | None:
-    if val is None:
-        return None
-    try:
-        num = float(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(num) or math.isinf(num):
-        return None
-    return num
-
-
-def opt_int(val: object) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, int):
-        return val
-    if isinstance(val, float):
-        if math.isnan(val) or math.isinf(val):
-            return None
-        return int(val)
-    if isinstance(val, str):
-        try:
-            return int(val.strip())
-        except ValueError:
-            return None
-    return None
 
 
 def compute_mid(

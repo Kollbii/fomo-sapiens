@@ -32,7 +32,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from src.core.config import StorageSettings, WatchlistSettings, resolve_project_path
 from src.core.exceptions import InvalidTickerError, StorageUnavailableError, WatchlistCapError
 from src.core.security import TickerValidator
-from src.storage._atomic import atomic_copy_file, atomic_write_bytes
+from src.core.time_utils import utc_now_iso
+from src.storage._atomic import atomic_copy_file, atomic_write_bytes, validate_utc_ts
 
 logger = logging.getLogger(__name__)
 
@@ -64,10 +65,7 @@ def resolve_watchlist_path(storage: StorageSettings, root: Path | None = None) -
 
 
 def _validate_utc_ts(value: str) -> str:
-    if not value.endswith("Z"):
-        raise ValueError(f"updated_at must be ISO-8601 UTC ending in 'Z': {value!r}")
-    datetime.fromisoformat(value[:-1] + "+00:00")
-    return value
+    return validate_utc_ts(value, field_name="updated_at")
 
 
 class WatchlistFile(BaseModel):
@@ -274,9 +272,7 @@ class WatchlistStore:
             return _Snapshot(self.seed, "corrupt")
 
     def _now_iso(self) -> str:
-        dt = self.clock()
-        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-        return dt.strftime(_UTC_TS_FORMAT)
+        return utc_now_iso(self.clock())
 
     def _write(self, tickers: Iterable[str], *, backup_corrupt: bool) -> tuple[str, ...]:
         normalized = self._normalize(tickers)

@@ -28,6 +28,20 @@ def js_files(js_dir: Path = JS_DIR) -> list[Path]:
 
 IMPORT_RE = re.compile(r"import\s*\{([^}]*)\}\s*from\s*[\"'](\.[^\"']+)[\"']")
 EXPORT_RE = re.compile(r"^export\s+(?:async\s+)?(?:function\*?|var|let|const|class)\s+(\w+)", re.M)
+REEXPORT_RE = re.compile(r"^export\s*\{([^}]*)\}(?:\s*from\s*[\"'][^\"']+[\"'])?", re.M)
+
+
+def _extract_exported_names(source: str) -> set[str]:
+    names = set(EXPORT_RE.findall(source))
+    for blob in REEXPORT_RE.findall(source):
+        for raw in blob.split(","):
+            part = raw.strip()
+            if not part:
+                continue
+            exported_name = part.split(" as ")[-1].strip()
+            if exported_name:
+                names.add(exported_name)
+    return names
 
 
 def check_module_graph(files: list[Path]) -> list[str]:
@@ -41,7 +55,7 @@ def check_module_graph(files: list[Path]) -> list[str]:
             if not target.is_file():
                 errors.append(f"{rel}: import target not found: {spec}")
                 continue
-            exported = set(EXPORT_RE.findall(target.read_text(encoding="utf-8")))
+            exported = _extract_exported_names(target.read_text(encoding="utf-8"))
             for raw in names_blob.split(","):
                 name = raw.strip().split(" as ")[0].strip()
                 if name and name not in exported:

@@ -12,7 +12,7 @@ import {
 } from "./helpers.js";
 import {
   apiJson,
-} from "./network.js";
+} from "./api_client.js";
 
 export function setBacktestNotice(tone, msg) {
   if (!dom.backtestWarnings) return;

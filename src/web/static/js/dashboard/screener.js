@@ -12,9 +12,12 @@ import {
   parseDashboardDteWindow,
   readJsonPref,
   showBanner,
+  syncPullScopeSummary,
   writeJsonPref,
 } from "./helpers.js";
-import { apiJson, fetchStatus, loadChain } from "./network.js";
+import { apiJson, fetchStatus } from "./api_client.js";
+import { loadChain } from "./network.js";
+import { openSseConnection } from "./sse_client.js";
 import { snapshotEtParts } from "./snapshots.js";
 import {
   evaluateStrategyRequest,
@@ -1242,107 +1245,90 @@ function openLive() {
   S.resumePending = false;
   S.lastSentIds = ids;
   S.liveNotices = [];
-  var es = new window.EventSource(url);
-  S.es = es;
-  updateLiveBadge();
-
-  es.addEventListener("open", function (ev) {
-    // The native `open` event carries no data; the server's named `open` event does.
-    if (S.es !== es || !ev || !ev.data) return;
-    try {
-      var d = JSON.parse(ev.data);
-      S.streamId = String(d.stream_id || "");
-      S.opened = true;
-      S.liveInfo = {
-        linesUsed: 0,
-        linesBudget: Number(d.lines_budget) || 0,
-        optionBudget: Number(d.option_lines_budget) || 0,
-        mdLabel: "",
-      };
-      updateLiveBadge();
-      if (!state.status || !state.status.connected) {
-        fetchStatus();
-      }
-    } catch (_err) {
-      /* ignore malformed open */
-    }
-  });
-
-  es.addEventListener("frame", function (ev) {
-    if (S.es !== es) {
+  var conn = openSseConnection(url, {
+    open: function (ev) {
+      // The native `open` event carries no data; the server's named `open` event does.
+      if (S.es !== conn.source || !ev || !ev.data) return;
       try {
-        es.close();
+        var d = JSON.parse(ev.data);
+        S.streamId = String(d.stream_id || "");
+        S.opened = true;
+        S.liveInfo = {
+          linesUsed: 0,
+          linesBudget: Number(d.lines_budget) || 0,
+          optionBudget: Number(d.option_lines_budget) || 0,
+          mdLabel: "",
+        };
+        updateLiveBadge();
+        if (!state.status || !state.status.connected) {
+          fetchStatus();
+        }
       } catch (_err) {
-        /* ignore */
+        /* ignore malformed open */
       }
-      return;
-    }
-    var d = null;
-    try {
-      d = JSON.parse(ev.data);
-    } catch (_err) {
-      return;
-    }
-    if (S.streamId && d.stream_id && d.stream_id !== S.streamId) return;
-    applyFrame(d);
-  });
-
-  es.addEventListener("stopped", function (ev) {
-    if (S.es !== es) {
-      try {
-        es.close();
-      } catch (_err) {
-        /* ignore */
+    },
+    frame: function (ev) {
+      if (S.es !== conn.source) {
+        conn.close();
+        return;
       }
-      return;
-    }
-    var d = null;
-    try {
-      d = JSON.parse(ev.data);
-    } catch (_err) {
-      d = null;
-    }
-    closeLive({ remote: false, clearOverlay: true });
-    handleStopped(d && d.stop_reason ? String(d.stop_reason) : "");
-  });
-
-  // One handler for the server's named `error` event (has data) and the native connection error
-  // (no data). Either way the EventSource is closed so the browser never auto-reconnects.
-  es.addEventListener("error", function (ev) {
-    var current = S.es === es;
-    try {
-      es.close();
-    } catch (_err) {
-      /* ignore */
-    }
-    if (!current) return;
-    var wasOpen = S.opened;
-    if (ev && ev.data) {
-      var code = "";
-      var msg = "IBKR Gateway error during the live screener stream.";
+      var d = null;
       try {
-        var errObj = JSON.parse(ev.data);
-        if (errObj && errObj.message) msg = String(errObj.message);
-        if (errObj && errObj.error_code) code = String(errObj.error_code);
+        d = JSON.parse(ev.data);
       } catch (_err) {
-        /* ignore */
+        return;
+      }
+      if (S.streamId && d.stream_id && d.stream_id !== S.streamId) return;
+      applyFrame(d);
+    },
+    stopped: function (ev) {
+      if (S.es !== conn.source) {
+        conn.close();
+        return;
+      }
+      var d = null;
+      try {
+        d = JSON.parse(ev.data);
+      } catch (_err) {
+        d = null;
       }
       closeLive({ remote: false, clearOverlay: true });
-      if (code === "REFRESH_BUSY") S.resumePending = true;
+      handleStopped(d && d.stop_reason ? String(d.stop_reason) : "");
+    },
+    error: function (ev) {
+      var current = S.es === conn.source;
+      conn.close();
+      if (!current) return;
+      var wasOpen = S.opened;
+      if (ev && ev.data) {
+        var code = "";
+        var msg = "IBKR Gateway error during the live screener stream.";
+        try {
+          var errObj = JSON.parse(ev.data);
+          if (errObj && errObj.message) msg = String(errObj.message);
+          if (errObj && errObj.error_code) code = String(errObj.error_code);
+        } catch (_err) {
+          /* ignore */
+        }
+        closeLive({ remote: false, clearOverlay: true });
+        if (code === "REFRESH_BUSY") S.resumePending = true;
+        updateLiveBadge();
+        fetchStatus();
+        warn(msg, { errorCode: code || undefined });
+        return;
+      }
+      closeLive({ remote: wasOpen, clearOverlay: true });
       updateLiveBadge();
       fetchStatus();
-      warn(msg, { errorCode: code || undefined });
-      return;
-    }
-    closeLive({ remote: wasOpen, clearOverlay: true });
-    updateLiveBadge();
-    fetchStatus();
-    warn(
-      wasOpen
-        ? "Live screener stream interrupted; IBKR subscriptions cancelled."
-        : "Live screener stream could not be opened (refresh or batch in progress, invalid inputs, or Gateway unreachable)."
-    );
+      warn(
+        wasOpen
+          ? "Live screener stream interrupted; IBKR subscriptions cancelled."
+          : "Live screener stream could not be opened (refresh or batch in progress, invalid inputs, or Gateway unreachable)."
+      );
+    },
   });
+  S.es = conn.source;
+  updateLiveBadge();
 }
 
 function handleStopped(reason) {
@@ -1466,7 +1452,10 @@ async function openInStrategyLab(rowId) {
   if (!eff.legs || !eff.legs.length) return;
   if (dom.dteMaxSelect && S.prefs.dte && dom.dteMaxSelect.value !== S.prefs.dte) {
     var opt = dom.dteMaxSelect.querySelector('option[value="' + S.prefs.dte + '"]');
-    if (opt) dom.dteMaxSelect.value = S.prefs.dte;
+    if (opt) {
+      dom.dteMaxSelect.value = S.prefs.dte;
+      syncPullScopeSummary();
+    }
   }
   var loadedSnap =
     state.chainData && state.chainData.meta ? state.chainData.meta.snapshot_id : "";
@@ -1657,6 +1646,7 @@ function bindEvents() {
   document.addEventListener("ibkr:batch-finished", onDataChanged);
   // Auto-resume after any short refresh_lock holder triggered by the UI finished.
   document.addEventListener("ibkr:lock-released", tryResume);
+  document.addEventListener("ibkr:status-updated", syncScreenerGatewayState);
 
   document.addEventListener("ibkr:panel-visibility", function (ev) {
     var d = ev && ev.detail;
@@ -1675,6 +1665,18 @@ function bindEvents() {
   window.addEventListener("pagehide", function () {
     closeLive({ remote: true, clearOverlay: false });
   });
+}
+
+function syncScreenerGatewayState() {
+  if (!el || !el.live) return;
+  var offline = Boolean(state.status && state.status.connected === false);
+  el.live.disabled = offline && !S.prefs.live;
+  var wrap = el.live.closest ? el.live.closest(".screener-check") : null;
+  if (wrap) {
+    wrap.title = offline
+      ? "Live quotes require IBKR Gateway connection"
+      : "Stream live quotes from IBKR Gateway for the top rows of the current sort (display only)";
+  }
 }
 
 function onDataChanged() {
@@ -1720,6 +1722,7 @@ export function initScreener() {
   renderHead();
   bindEvents();
   renderAll();
+  syncScreenerGatewayState();
   updateLiveBadge();
   if (cardVisible()) runScreener();
   else S.stale = true;

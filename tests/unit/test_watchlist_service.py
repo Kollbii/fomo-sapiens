@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,13 +26,10 @@ from src.storage.watchlist_store import (
     resolve_watchlist_path,
 )
 from tests.support.aio import run_coro
+from tests.support.factories import inline_to_thread as _inline
 
 _FIXTURE_ID = "NVDA_20261111_155004"
 _FIXTURE_TS = "2026-11-11T15:50:04Z"  # 10:50 ET on 2026-11-11
-
-
-async def _inline(func: Callable[[], Any]) -> Any:
-    return func()
 
 
 def _service(

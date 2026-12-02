@@ -1,4 +1,4 @@
-re.PHONY: help setup run docker-up docker-down test coverage lint typecheck security-guard js-check agents-sync agents-check check
+.PHONY: help setup run docker-up docker-down test e2e coverage lint typecheck security-guard js-check agents-sync agents-check check
 
 VENV_DIR ?= .venv
 ifeq ($(OS),Windows_NT)
@@ -11,7 +11,7 @@ export UV_PROJECT_ENVIRONMENT := $(abspath $(VENV_DIR))
 UV_RUN ?= $(UV) run --no-sync
 
 help:
-	@$(UV_RUN) python -c "print('IBKR Options Analyzer - Commands:\n  make setup          Create .venv from uv.lock (runtime + dev) and .env\n  make run            Run FastAPI server on http://127.0.0.1:8000\n  make docker-up      Build and start Docker container\n  make docker-down    Stop Docker container\n  make test           Run pytest suite\n  make coverage       Run pytest with branch coverage report\n  make check          Run lint + typecheck + security-guard + js-check + agents-check + test\n  make agents-sync    Regenerate .claude/ and .gemini/ agents from .agent/')"
+	@$(UV_RUN) python -c "print('IBKR Options Analyzer - Commands:\n  make setup          Create .venv from uv.lock (runtime + dev) and .env\n  make run            Run FastAPI server on http://127.0.0.1:8000\n  make docker-up      Build and start Docker container\n  make docker-down    Stop Docker container\n  make test           Run unit & integration pytest suite\n  make e2e            Run end-user usability & E2E scenario suite (tests/e2e/)\n  make coverage       Run pytest with branch coverage report\n  make check          Run lint + typecheck + security-guard + js-check + agents-check + test\n  make agents-sync    Regenerate .claude/ and .gemini/ agents from .agent/')"
 
 setup:
 	$(UV) sync --locked --extra dev
@@ -46,7 +46,10 @@ agents-check:
 	$(UV_RUN) python scripts/sync_agents.py --check
 
 test:
-	$(UV_RUN) pytest -q --tb=short
+	$(UV_RUN) pytest -q --tb=short --ignore=tests/e2e
+
+e2e:
+	$(UV_RUN) pytest tests/e2e -q --tb=short
 
 coverage:
 	$(UV_RUN) pytest -q --tb=short --cov --cov-report=term

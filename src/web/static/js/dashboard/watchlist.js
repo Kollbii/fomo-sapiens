@@ -17,6 +17,8 @@ import {
 import {
   apiJson,
   fetchStatus,
+} from "./api_client.js";
+import {
   loadChain,
 } from "./network.js";
 import {
@@ -41,6 +43,8 @@ var suppressPostDragCheckChange = false;
 var suppressPostDragTimer = null;
 var shiftHandledSym = null;
 var shiftHandledTimer = null;
+var rowFilterQuery = "";
+var hasExplicitSelection = false;
 
 var SYM_FRESH = "\u25CF";
 var SYM_NONE = "\u25CB";
@@ -228,14 +232,22 @@ function effectiveSelectedCount() {
 function readSelection() {
   var out = {};
   var parsed = readJsonPref(WATCHLIST_SELECTION_KEY, null);
-  var list = parsed && Array.isArray(parsed.unchecked) ? parsed.unchecked : [];
-  for (var i = 0; i < list.length; i++) {
-    if (typeof list[i] === "string") out[list[i]] = true;
+  if (parsed && Array.isArray(parsed.unchecked)) {
+    hasExplicitSelection = true;
+    for (var i = 0; i < parsed.unchecked.length; i++) {
+      if (typeof parsed.unchecked[i] === "string") out[parsed.unchecked[i]] = true;
+    }
+    return out;
+  }
+  hasExplicitSelection = false;
+  for (var j = 0; j < state.watchlist.length; j++) {
+    out[state.watchlist[j]] = true;
   }
   return out;
 }
 
 function writeSelection() {
+  hasExplicitSelection = true;
   var pruned = {};
   for (var i = 0; i < state.watchlist.length; i++) {
     var sym = state.watchlist[i];
@@ -374,6 +386,7 @@ function updateRows() {
     li.querySelector("[data-wl-remove]").disabled = !state.watchlistWritable || inFlight;
     li.classList.toggle("is-active", sym === state.ticker);
     li.classList.toggle("is-marquee", Boolean(marqueeActive && dragState.highlighted && dragState.highlighted[sym]));
+    li.hidden = Boolean(rowFilterQuery && sym.toLowerCase().indexOf(rowFilterQuery) < 0);
   }
 }
 
@@ -411,10 +424,7 @@ function syncControls() {
   var n = effectiveSelectedCount();
   if (dom.watchlistSelectedCount) dom.watchlistSelectedCount.textContent = String(n);
   var loadDisabled = busy || n === 0 || Boolean(state.loading);
-  if (dom.watchlistLoadBarCount) dom.watchlistLoadBarCount.textContent = String(n);
-  [dom.watchlistLoadSelected, dom.watchlistLoadBar].forEach(function (btn) {
-    if (btn) btn.disabled = loadDisabled;
-  });
+  if (dom.watchlistLoadSelected) dom.watchlistLoadSelected.disabled = loadDisabled;
   if (dom.refreshBtn) {
     dom.refreshBtn.disabled = busy || Boolean(state.loading);
     dom.refreshBtn.title = busy ? "Disabled while a watchlist batch load is running" : "";
@@ -485,7 +495,15 @@ function applyWatchlist(body) {
   if (typeof body.allow_custom === "boolean") state.watchlistAllowCustom = body.allow_custom;
   state.watchlistWritable = body.writable !== false;
   state.watchlistNotice = body.notice || "";
-  writeSelection();
+  if (hasExplicitSelection) {
+    writeSelection();
+  } else {
+    var nextUnchecked = {};
+    for (var i = 0; i < state.watchlist.length; i++) {
+      nextUnchecked[state.watchlist[i]] = true;
+    }
+    state.watchlistUnchecked = nextUnchecked;
+  }
   renderRows();
   if (state.watchlistNotice && state.watchlistNotice !== lastNoticeShown) {
     lastNoticeShown = state.watchlistNotice;
@@ -1480,13 +1498,17 @@ export function wireWatchlist() {
       });
     });
   }
-  [dom.watchlistLoadSelected, dom.watchlistLoadBar].forEach(function (btn) {
-    if (btn) {
-      btn.addEventListener("click", function () {
-        startBatch(selectedTickers(), null);
-      });
-    }
-  });
+  if (dom.watchlistLoadSelected) {
+    dom.watchlistLoadSelected.addEventListener("click", function () {
+      startBatch(selectedTickers(), null);
+    });
+  }
+  if (dom.watchlistFilterInput) {
+    dom.watchlistFilterInput.addEventListener("input", function () {
+      rowFilterQuery = String(dom.watchlistFilterInput.value || "").trim().toLowerCase();
+      updateRows();
+    });
+  }
   if (dom.watchlistCancel) {
     dom.watchlistCancel.addEventListener("click", cancelBatch);
   }

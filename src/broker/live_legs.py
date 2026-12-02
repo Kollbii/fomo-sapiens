@@ -36,6 +36,7 @@ from typing import Any, Final
 
 from ib_async import Stock
 
+from src.broker._stream_utils import generic_ticks_for_client, raise_if_stream_busy
 from src.broker.client import IBKRBrokerClient, SleepFn
 from src.broker.contracts import extract_spot
 from src.broker.corridor.lines import (
@@ -56,11 +57,7 @@ from src.broker.corridor.models import (
     CorridorQuoteRow,
     GreeksFallback,
 )
-from src.broker.fetcher import (
-    DELAYED_GENERIC_TICKS,
-    LIVE_OPRA_GENERIC_TICKS,
-    PAGE_PACING_PAUSE_SEC,
-)
+from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.core.config import Settings
 from src.core.exceptions import GatewayConnectionError, PacingViolationError, ScreenerLiveBusyError
 from src.core.security import TickerValidator
@@ -277,9 +274,7 @@ class LiveLegQuoteService:
             del self._sessions[session_id]
 
     def _generic_ticks(self) -> str:
-        if self.client.mode == "LIVE" and not self.client.live_subscription_missing:
-            return LIVE_OPRA_GENERIC_TICKS
-        return DELAYED_GENERIC_TICKS
+        return generic_ticks_for_client(self.client)
 
     def _link_guard(self, since: int) -> LinkGuard:
         def _guard() -> None:
@@ -315,8 +310,7 @@ class LiveLegQuoteService:
             )
 
         def _raise_if_busy() -> None:
-            if is_busy is not None and is_busy():
-                raise ScreenerLiveBusyError(SCREENER_LIVE_BUSY_MESSAGE)
+            raise_if_stream_busy(is_busy, lambda: ScreenerLiveBusyError(SCREENER_LIVE_BUSY_MESSAGE))
 
         _raise_if_busy()
         spec = spec_source()

@@ -17,6 +17,13 @@ from typing import Any
 
 from ib_async import Stock
 
+from src.broker._stream_utils import (
+    generic_ticks_for_client,
+    raise_if_stream_busy,
+)
+from src.broker._stream_utils import (
+    quote_signature as _quote_signature,
+)
 from src.broker.client import IBKRBrokerClient, SleepFn
 from src.broker.contracts import extract_spot
 from src.broker.corridor.lines import (
@@ -37,7 +44,6 @@ from src.broker.corridor.models import (
     GreeksFallback,
     corridor_quote_key,
 )
-from src.broker.fetcher import DELAYED_GENERIC_TICKS, LIVE_OPRA_GENERIC_TICKS
 from src.core.config import Settings
 from src.core.exceptions import (
     CorridorBusyError,
@@ -77,19 +83,6 @@ def _build_frame_quotes(
     return rows
 
 
-def _quote_signature(row: CorridorQuoteRow) -> tuple[Any, ...]:
-    return (
-        row.bid,
-        row.ask,
-        row.mid,
-        row.last,
-        row.volume,
-        row.open_interest,
-        row.iv,
-        row.delta,
-    )
-
-
 class CorridorQuoteService:
     """Manages bounded `<= 90`-contract Wall Corridor snapshots and constant streaming."""
 
@@ -114,9 +107,7 @@ class CorridorQuoteService:
         return len(self._active_sessions)
 
     def _generic_ticks(self) -> str:
-        if self.client.mode == "LIVE" and not self.client.live_subscription_missing:
-            return LIVE_OPRA_GENERIC_TICKS
-        return DELAYED_GENERIC_TICKS
+        return generic_ticks_for_client(self.client)
 
     def _cleanup_session(self, session: _ActiveCorridorSession) -> None:
         session.release(label="corridor")
@@ -362,8 +353,7 @@ class CorridorQuoteService:
         """
 
         def _raise_if_busy() -> None:
-            if is_busy is not None and is_busy():
-                raise CorridorBusyError(CORRIDOR_BUSY_MESSAGE)
+            raise_if_stream_busy(is_busy, lambda: CorridorBusyError(CORRIDOR_BUSY_MESSAGE))
 
         _raise_if_busy()
         # Ensure zero overlapping live streams so IBKR line count stays <= 90

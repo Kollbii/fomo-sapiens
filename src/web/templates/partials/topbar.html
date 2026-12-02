@@ -1,0 +1,32 @@
+<!-- Row 1: Header & Masthead Bar -->
+<header class="topbar" aria-label="Application Header">
+  <div class="brand-group">
+    <h1 class="masthead-title">{{ app_name }}</h1>
+    <span class="masthead-edition">READ-ONLY GATEWAY &bull; {{ ibkr_host }}:{{ ibkr_port }}</span>
+  </div>
+
+  <div class="status-cluster">
+    <span id="gateway-badge" class="badge badge--offline">
+      <span class="badge-dot" aria-hidden="true"></span>
+      <span>CHECKING GATEWAY...</span>
+    </span>
+    <span id="md-type-badge" class="badge badge--info">CHECKING FEED...</span>
+    <span id="greeks-source-badge" class="badge badge--info">GREEKS: &mdash;</span>
+    <button id="theme-toggle" class="btn" type="button" aria-label="Toggle color theme">
+      TERMINAL THEME
+    </button>
+    <button
+      id="settings-gear-btn"
+      class="btn btn--icon"
+      type="button"
+      aria-haspopup="dialog"
+      aria-expanded="false"
+      aria-controls="settings-drawer"
+      aria-label="Open Dashboard Settings"
+      title="Dashboard Settings (Visibility, Appearance, Defaults, AI Prompt)"
+    >
+      <span aria-hidden="true">&#9881;</span>
+      <span>SETTINGS</span>
+    </button>
+  </div>
+</header>

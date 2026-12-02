@@ -322,8 +322,8 @@ def test_ledger_html_surface_and_offline_empty_state(
                 assert r_html.status_code == 200
                 html = r_html.text
 
-                assert 'href="/static/css/ledger.css?v=20261124a"' in html
-                assert 'data-panel-target="trade_ledger"' in html
+                assert 'href="/static/css/ledger.css?v=20261202a"' in html
+                assert 'data-workspace-tab="portfolio"' in html
                 assert 'id="trade-ledger-card"' in html
                 assert 'data-panel-id="trade_ledger"' in html
                 for element_id in (
@@ -351,6 +351,10 @@ def test_ledger_html_surface_and_offline_empty_state(
                 assert r_js.status_code == 200
                 assert "&bull;" not in r_js.text
                 assert "&mdash;" not in r_js.text
+                r_js_chart = await client.get("/static/js/dashboard/ledger_chart.js")
+                assert r_js_chart.status_code == 200
+                assert "&bull;" not in r_js_chart.text
+                assert "&mdash;" not in r_js_chart.text
                 for js_hook in (
                     "computeLedgerDateAxisSpec",
                     "syncLedgerTimelineForCurrentWidth",
@@ -359,7 +363,7 @@ def test_ledger_html_surface_and_offline_empty_state(
                     "ResizeObserver",
                     "plotly_relayout",
                 ):
-                    assert js_hook in r_js.text
+                    assert js_hook in r_js_chart.text
 
                 r_status = await client.get("/api/status")
                 assert r_status.status_code == 200

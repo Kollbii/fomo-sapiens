@@ -10,13 +10,18 @@
 }
 
 .panel-header--ledger {
-  align-items: flex-start;
-  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 
 .panel-controls--ledger {
+  flex: 1 0 100%;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
   gap: 8px;
-  justify-content: flex-end;
+  justify-content: flex-start;
 }
 
 .ledger-seg-group {
@@ -178,58 +183,6 @@
   cursor: col-resize;
 }
 
-.ledger-split-splitter {
-  align-self: stretch;
-  cursor: col-resize;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  touch-action: none;
-  position: relative;
-}
-
-.ledger-split-splitter::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 1px;
-  transform: translateX(-50%);
-  background: var(--border-subtle);
-  transition: background-color 0.12s ease, width 0.12s ease;
-}
-
-.ledger-split-splitter__grip {
-  position: relative;
-  z-index: 1;
-  width: 4px;
-  height: 28px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
-  transition: border-color 0.12s ease, background-color 0.12s ease;
-}
-
-.ledger-split-splitter:hover::before,
-.ledger-split-splitter:focus-visible::before,
-.ledger-split-splitter.is-dragging::before {
-  width: 2px;
-  background: var(--accent-focus);
-}
-
-.ledger-split-splitter:hover .ledger-split-splitter__grip,
-.ledger-split-splitter:focus-visible .ledger-split-splitter__grip,
-.ledger-split-splitter.is-dragging .ledger-split-splitter__grip {
-  border-color: var(--accent-focus);
-  background: var(--accent-focus);
-}
-
-.ledger-split-splitter:focus-visible {
-  outline: 2px solid var(--accent-focus);
-  outline-offset: -2px;
-}
-
 .panel-card--ledger.panel-card--span-4 .ledger-split,
 .panel-card--ledger.panel-card--span-6 .ledger-split {
   grid-template-columns: 1fr;
@@ -265,23 +218,6 @@
   width: 100%;
   height: 100%;
   min-height: 260px;
-}
-
-.chart-canvas--ledger.is-idle {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.ledger-empty-state {
-  padding: 20px;
-  text-align: center;
-  max-width: 440px;
-  margin: 0 auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-muted);
 }
 
 .ledger-table-pane {

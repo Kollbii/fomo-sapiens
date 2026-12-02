@@ -628,12 +628,6 @@
   min-height: 360px;
 }
 
-.chart-canvas--backtest.is-idle {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
 .backtest-tables-grid {
   --bt-trades-col: 62%;
   display: grid;
@@ -647,56 +641,8 @@
   cursor: col-resize;
 }
 
-.backtest-tables-splitter {
-  align-self: stretch;
-  cursor: col-resize;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  touch-action: none;
-  position: relative;
-}
-
 .backtest-tables-splitter::before {
-  content: "";
-  position: absolute;
   top: 24px;
-  bottom: 0;
-  left: 50%;
-  width: 1px;
-  transform: translateX(-50%);
-  background: var(--border-subtle);
-  transition: background-color 0.12s ease, width 0.12s ease;
-}
-
-.backtest-tables-splitter__grip {
-  position: relative;
-  z-index: 1;
-  width: 4px;
-  height: 28px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
-  transition: border-color 0.12s ease, background-color 0.12s ease;
-}
-
-.backtest-tables-splitter:hover::before,
-.backtest-tables-splitter:focus-visible::before,
-.backtest-tables-splitter.is-dragging::before {
-  width: 2px;
-  background: var(--accent-focus);
-}
-
-.backtest-tables-splitter:hover .backtest-tables-splitter__grip,
-.backtest-tables-splitter:focus-visible .backtest-tables-splitter__grip,
-.backtest-tables-splitter.is-dragging .backtest-tables-splitter__grip {
-  border-color: var(--accent-focus);
-  background: var(--accent-focus);
-}
-
-.backtest-tables-splitter:focus-visible {
-  outline: 2px solid var(--accent-focus);
-  outline-offset: -2px;
 }
 
 .panel-card--backtest.panel-card--span-4 .backtest-tables-grid,
@@ -878,13 +824,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.backtest-table td.backtest-flags-cell {
-  text-align: left;
-  white-space: normal;
-  min-width: 140px;
-  color: var(--text-muted);
 }
 
 .backtest-table tbody tr.backtest-trade-row:nth-child(even) {
@@ -1120,12 +1059,6 @@
   color: var(--text-secondary);
 }
 
-.bt-rob-header-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .bt-rob-flow-guide {
   padding: 7px 11px;
   border: 1px solid var(--border-subtle);
@@ -1281,7 +1214,8 @@
 }
 
 .bt-rob-tabs {
-  align-self: flex-start;
+  width: 100%;
+  align-self: stretch;
 }
 
 .bt-rob-pane {

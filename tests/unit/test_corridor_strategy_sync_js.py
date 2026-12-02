@@ -2,170 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
-import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD_DIR = REPO_ROOT / "src" / "web" / "static" / "js" / "dashboard"
+from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-import { pathToFileURL } from "node:url";
-import assert from "node:assert/strict";
-
-const ROOT = process.env.DASHBOARD_ROOT;
-const modUrl = (name) => pathToFileURL(`${ROOT}/${name}`).href;
-
-const store = {};
 const plotlyCalls = [];
-const fetchCalls = [];
 const eventSources = [];
-let nextFetchImpl = async (url, init) => {
-  fetchCalls.push({ url: String(url), init: init || {} });
-  return {
-    ok: true,
-    status: 200,
-    text: async () => JSON.stringify({}),
-  };
-};
-
-class FakeClassList {
-  constructor(owner) {
-    this.owner = owner;
-    this._set = new Set();
-  }
-  _syncFromString(str) {
-    this._set = new Set(String(str || "").split(/\\s+/).filter(Boolean));
-  }
-  _syncToOwner() {
-    this.owner._className = Array.from(this._set).join(" ");
-  }
-  add(...names) {
-    for (const n of names) {
-      if (n) this._set.add(String(n));
-    }
-    this._syncToOwner();
-  }
-  remove(...names) {
-    for (const n of names) this._set.delete(String(n));
-    this._syncToOwner();
-  }
-  toggle(name, force) {
-    if (force === true) this._set.add(name);
-    else if (force === false) this._set.delete(name);
-    else if (this._set.has(name)) this._set.delete(name);
-    else this._set.add(name);
-    this._syncToOwner();
-    return this._set.has(name);
-  }
-  contains(name) {
-    return this._set.has(name);
-  }
-}
-
-class FakeElement {
-  constructor(tagName = "div", id = "") {
-    this.tagName = String(tagName).toUpperCase();
-    this.id = id;
-    this._className = "";
-    this.classList = new FakeClassList(this);
-    this.attributes = {};
-    this.style = {};
-    this.dataset = {};
-    this.children = [];
-    this.options = [];
-    this.listeners = {};
-    this.value = "";
-    this.textContent = "";
-    this._innerHTML = "";
-    this.checked = false;
-    this.disabled = false;
-    this.selected = false;
-    this.title = "";
-    this.type = "";
-    this.min = "";
-    this.max = "";
-    this.parentNode = null;
-  }
-  get className() {
-    return this._className;
-  }
-  set className(val) {
-    this._className = String(val || "");
-    this.classList._syncFromString(this._className);
-  }
-  get innerHTML() {
-    return this._innerHTML;
-  }
-  set innerHTML(val) {
-    this._innerHTML = String(val || "");
-    if (this._innerHTML === "") {
-      this.children = [];
-      this.options = [];
-    }
-  }
-  setAttribute(name, val) {
-    this.attributes[name] = String(val);
-    if (name === "data-strategy-preset") this.dataset.strategyPreset = String(val);
-  }
-  getAttribute(name) {
-    return Object.prototype.hasOwnProperty.call(this.attributes, name)
-      ? this.attributes[name]
-      : null;
-  }
-  appendChild(child) {
-    if (!child) return child;
-    child.parentNode = this;
-    this.children.push(child);
-    if (this.tagName === "SELECT" && child.tagName === "OPTION") {
-      this.options.push(child);
-      if (child.selected || this.options.length === 1) {
-        this.value = child.value;
-      }
-    }
-    return child;
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners[type]) this.listeners[type] = [];
-    this.listeners[type].push(fn);
-  }
-  dispatchEvent(ev) {
-    const eventObj = ev || { type: "" };
-    if (!eventObj.target) eventObj.target = this;
-    let cur = this;
-    while (cur) {
-      const handlers = cur.listeners[eventObj.type] || [];
-      for (const fn of handlers) {
-        fn.call(cur, eventObj);
-      }
-      cur = cur.parentNode;
-    }
-    return true;
-  }
-  closest(selector) {
-    if (
-      selector === "[data-strategy-preset]" &&
-      this.getAttribute("data-strategy-preset") !== null
-    ) {
-      return this;
-    }
-    return null;
-  }
-  querySelector(selector) {
-    if (selector === "option[value='']" || selector === 'option[value=""]') {
-      return this.options.find((o) => o.value === "") || null;
-    }
-    return null;
-  }
-  querySelectorAll() {
-    return [];
-  }
-}
 
 const elementsById = {};
 const trackedIds = [
@@ -415,27 +258,7 @@ function makeSampleChainData() {
 
 
 def _run_node_scenario(script_body: str) -> dict[str, Any]:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.fail("Node.js binary not found on PATH for JS unit tests")
-    full_script = NODE_HARNESS_PREAMBLE + "\n" + script_body
-    env = os.environ.copy()
-    env["DASHBOARD_ROOT"] = str(DASHBOARD_DIR).replace("\\", "/")
-    proc = subprocess.run(
-        [node_bin, "--input-type=module", "-e", full_script],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.fail(
-            f"Node ES-module test failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
-    return json.loads(lines[-1]) if lines else {}
+    return run_node_scenario(NODE_HARNESS_PREAMBLE, script_body, skip_if_missing_node=False)
 
 
 def test_corridor_expiry_resolution_and_auto_labels() -> None:
@@ -541,6 +364,7 @@ def test_subscription_signature_and_one_shot_reconciliation() -> None:
         const corridor = await import(modUrl("corridor.js"));
 
         const data = makeSampleChainData();
+        state.workspaceMode = "desk";
         state.ticker = "NVDA";
         state.snapshotId = "snap-001";
         state.chainData = data;
@@ -620,6 +444,7 @@ def test_stream_sync_debounce_no_eval_loop_and_sse_epoch_race() -> None:
         const corridor = await import(modUrl("corridor.js"));
 
         const data = makeSampleChainData();
+        state.workspaceMode = "desk";
         state.ticker = "NVDA";
         state.snapshotId = "snap-001";
         state.chainData = data;
@@ -771,6 +596,7 @@ def test_ladder_side_badges_tooltips_and_chart_markers() -> None:
         const corridor = await import(modUrl("corridor.js"));
 
         const data = makeSampleChainData();
+        state.workspaceMode = "desk";
         state.ticker = "NVDA";
         state.chainData = data;
         state.strategyLegs = [
@@ -1071,6 +897,7 @@ def test_strategy_lab_and_event_mutation_hooks_sync_corridor() -> None:
         const events = await import(modUrl("events.js"));
 
         const data = makeSampleChainData();
+        state.workspaceMode = "desk";
         state.ticker = "NVDA";
         state.snapshotId = "snap-001";
         state.chainData = data;

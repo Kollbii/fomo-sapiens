@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from ib_async import Option, Stock
 
-from src.broker.client import IBKRBrokerClient, SleepFn, poll_until
+from src.broker.client import IBKRBrokerClient, SleepFn, has_running_event_loop, poll_until
 from src.core.calendar import et_date
 from src.core.config import Settings
 from src.core.exceptions import (
@@ -486,13 +486,7 @@ def extract_spot(ticker: Any) -> float | None:
     return sanitize_price(getattr(ticker, "close", None))
 
 
-def _has_running_event_loop() -> bool:
-    """Return True when executing inside a live asyncio event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
+_has_running_event_loop = has_running_event_loop
 
 
 def _clock_utc(clock: Callable[[], datetime]) -> datetime:

@@ -8,6 +8,9 @@ from typing import Any
 import polars as pl
 from pydantic import BaseModel, ConfigDict
 
+from src.core.time_utils import opt_float as _opt_float
+from src.core.time_utils import opt_int as _opt_int
+
 
 class StrikeProfilePoint(BaseModel):
     """Call/Put aligned quote, Greek, OI, and Volume profile at a single strike."""
@@ -57,14 +60,6 @@ class MultiDTEProfilesReport(BaseModel):
     market_data_type: int
     greeks_source_counts: dict[str, int]
     expiries: list[DTEProfile]
-
-
-def _opt_float(val: Any) -> float | None:
-    return float(val) if val is not None else None
-
-
-def _opt_int(val: Any) -> int | None:
-    return int(val) if val is not None else None
 
 
 def build_multi_dte_profiles(

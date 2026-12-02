@@ -38,7 +38,7 @@ import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final
 
 import polars as pl
@@ -56,6 +56,7 @@ from src.analytics.strategies import (
     repick_strategy_legs,
     repick_window_strikes,
 )
+from src.broker._stream_utils import quote_signature
 from src.broker.client import market_data_type_label
 from src.broker.corridor import CorridorContractSpec, CorridorQuoteRow, strategy_leg_spec_from_row
 from src.broker.live_legs import (
@@ -78,6 +79,7 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
     StorageSchemaError,
 )
+from src.core.time_utils import utc_now_iso as _utc_iso
 from src.services._concurrency import BlockingRunner
 from src.services.corridor import QuoteKey, chain_quote_key, overlay_live_quotes
 from src.services.schemas import (
@@ -133,11 +135,6 @@ def screener_stop_notice(lines: int, context: str) -> str:
         f"Stopped the live Best Option screener stream ({lines} line(s)) {context} to stay "
         "within IBKR's 100-line ceiling."
     )
-
-
-def _utc_iso(now: datetime) -> str:
-    aware = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ------------------------------------------------------------------ internal state
@@ -276,21 +273,7 @@ class _TickerTick:
 
 
 def _quote_signature(q: CorridorQuoteRow) -> tuple[Any, ...]:
-    return (
-        q.bid,
-        q.ask,
-        q.mid,
-        q.last,
-        q.close,
-        q.volume,
-        q.open_interest,
-        q.iv,
-        q.delta,
-        q.gamma,
-        q.theta,
-        q.vega,
-        q.greeks_source,
-    )
+    return quote_signature(q, include_extended=True)
 
 
 def _run_repicks(

@@ -229,20 +229,3 @@
   min-height: 290px;
 }
 
-.chart-canvas--strategy.is-idle {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.strategy-empty-state {
-  padding: 20px;
-  text-align: center;
-  max-width: 440px;
-  margin: 0 auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-muted);
-}
-

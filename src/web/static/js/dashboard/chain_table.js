@@ -14,12 +14,8 @@ import {
   parseDashboardDteWindow,
   readJsonPref,
   removePref,
-  snapDteValueToExpiries,
   writeJsonPref,
 } from "./helpers.js";
-import {
-  appendDteBucketOptions,
-} from "./charts.js";
 
 // ------------------------------------------------------------------ Option Chain Table
 var TABLE_COLUMNS = [
@@ -390,6 +386,7 @@ export function populateTableHeaderFilters(data) {
 
 export function resetAllTableFilters() {
   state.tableFilters = {};
+  state.tableDteFilter = "ALL";
   state.tableSort = { col: null, dir: null };
   writeTableSortPref(state.tableSort);
   if (dom.chainTableHead) {
@@ -399,8 +396,6 @@ export function resetAllTableFilters() {
       ctrls[i].classList.remove("is-filtered");
     }
   }
-  if (dom.filterDte) dom.filterDte.value = "ALL";
-  if (dom.filterRight) dom.filterRight.value = "ALL";
   if (dom.filterUnusual) dom.filterUnusual.checked = false;
   syncDteBucketTabs(state.chainData);
   syncTableHeaderSortUI();
@@ -409,7 +404,7 @@ export function resetAllTableFilters() {
 
 export function syncDteBucketTabs(data) {
   if (!dom.dteBucketTabs) return;
-  var activeVal = dom.filterDte ? dom.filterDte.value : "ALL";
+  var activeVal = state.tableDteFilter || "ALL";
   var dteWin = parseDashboardDteWindow(dom.dteMaxSelect ? dom.dteMaxSelect.value : "120");
   var expiries =
     data && data.profiles && data.profiles.expiries ? data.profiles.expiries : [];
@@ -440,38 +435,20 @@ export function syncDteBucketTabs(data) {
 }
 
 export function populateDteFilter(data) {
-  if (!dom.filterDte) return;
-  var rawPrev = dom.filterDte.value || "ALL";
-  dom.filterDte.innerHTML = '<option value="ALL">All DTEs</option>';
   var expiries =
-    data && data.profiles && data.profiles.expiries ? data.profiles.expiries.slice() : [];
-  expiries.sort(function (a, b) {
-    return a.dte - b.dte;
-  });
-  var previous = snapDteValueToExpiries(rawPrev, expiries, {
-    allowBuckets: true,
-    emptyValue: "ALL",
-  });
-  if (expiries.length) {
-    appendDteBucketOptions(dom.filterDte, expiries, previous);
-    var expGroup = document.createElement("optgroup");
-    expGroup.label = "Expirations";
+    data && data.profiles && data.profiles.expiries ? data.profiles.expiries : [];
+  var curBucket = state.tableDteFilter || "ALL";
+  if (curBucket !== "ALL" && curBucket.indexOf("BUCKET:") === 0) {
+    var hasBucketRows = false;
     for (var i = 0; i < expiries.length; i++) {
-      var exp = expiries[i];
-      var opt = document.createElement("option");
-      opt.value = exp.expiry;
-      opt.textContent = exp.dte + "d (" + formatExpiryIso(exp.expiry) + ")";
-      if (opt.value === previous) opt.selected = true;
-      expGroup.appendChild(opt);
+      if (matchesDteFilterValue(expiries[i].dte, expiries[i].expiry, curBucket)) {
+        hasBucketRows = true;
+        break;
+      }
     }
-    dom.filterDte.appendChild(expGroup);
-  }
-  dom.filterDte.value = previous || "ALL";
-  if (dom.thFilterExpiry && previous !== rawPrev) {
-    var syncedExp = previous === "ALL" || previous.indexOf("BUCKET:") === 0 ? "" : previous;
-    dom.thFilterExpiry.value = syncedExp;
-    state.tableFilters.expiry = syncedExp;
-    updateHeaderFilterHighlights();
+    if (!hasBucketRows) {
+      state.tableDteFilter = "ALL";
+    }
   }
   syncDteBucketTabs(data);
 }
@@ -493,8 +470,7 @@ export function renderTable(data) {
     anomalyMap[item.expiry + "|" + item.strike + "|" + item.right] = item;
   }
 
-  var dteFilter = dom.filterDte && dom.filterDte.value ? dom.filterDte.value : "ALL";
-  var rightFilter = dom.filterRight && dom.filterRight.value ? dom.filterRight.value : "ALL";
+  var dteFilter = state.tableDteFilter || "ALL";
   var unusualOnly = Boolean(dom.filterUnusual && dom.filterUnusual.checked);
   var activeFilterKeys = Object.keys(state.tableFilters).filter(function (k) {
     return Boolean(state.tableFilters[k]);
@@ -505,7 +481,6 @@ export function renderTable(data) {
   for (var i = 0; i < data.contracts.length; i++) {
     var c = data.contracts[i];
     if (!matchesDteFilterValue(c.dte, c.expiry, dteFilter)) continue;
-    if (rightFilter !== "ALL" && c.right !== rightFilter) continue;
     var aKey = c.expiry + "|" + c.strike + "|" + c.right;
     var flagged = anomalyMap[aKey];
     if (unusualOnly && !flagged) continue;

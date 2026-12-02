@@ -31,7 +31,7 @@ import math
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 import polars as pl
@@ -51,6 +51,7 @@ from src.analytics.strategies import (
 from src.core.calendar import et_date
 from src.core.config import Settings
 from src.core.exceptions import InvalidRequestError, SnapshotNotFoundError, StorageSchemaError
+from src.core.time_utils import utc_now_iso as _utc_iso
 from src.services._concurrency import BlockingRunner
 from src.services.error_messages import GENERIC_ERROR_MESSAGE, describe_error
 from src.services.schemas import (
@@ -276,11 +277,6 @@ def _normalize_floor(name: str, value: float | None, upper: float | None = None)
         bound = f"[0, {upper:g}]" if upper is not None else ">= 0"
         raise InvalidRequestError(f"{name} must be finite and {bound} (got {value!r}).")
     return None if value == 0.0 else float(value)
-
-
-def _utc_iso(now: datetime) -> str:
-    aware = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ------------------------------------------------------------------ internal result types

@@ -199,9 +199,13 @@ def _match_row(
     return dict(sub.row(0, named=True))
 
 
-def _row_usable(res: ResolvedLegQuote, close_price_mode: ClosePriceMode) -> bool:
+def row_usable(res: ResolvedLegQuote, close_price_mode: ClosePriceMode) -> bool:
+    """Return True when a resolved leg quote has an active price and is not missing last-print."""
     active = res.price_used if close_price_mode == "MID" else res.natural_close_price
     return active is not None and not res.no_last_print
+
+
+_row_usable = row_usable
 
 
 def lookup_legs_on_bar(

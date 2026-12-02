@@ -82,9 +82,11 @@ The **IBKR Options Analyzer & Dashboard** is a local, single-user, strictly read
     │   │   ├── calendar.py       # 2026-2027 NYSE trading calendar & 15m data delay cutoff
     │   │   ├── config.py
     │   │   ├── exceptions.py
-    │   │   └── security.py
+    │   │   ├── security.py
+    │   │   └── time_utils.py     # shared UTC/ET timestamp formatting & ISO-8601 helpers
     │   ├── broker/
     │   │   ├── __init__.py
+    │   │   ├── _stream_utils.py  # shared paced ticker cancellation & stream cleanup helpers
     │   │   ├── client.py
     │   │   ├── contracts.py
     │   │   ├── corridor/         # <= 90 Wall Corridor (88 opts + 1 spot, 10-line buffer < 100); lines.py = shared line primitives
@@ -117,37 +119,55 @@ The **IBKR Options Analyzer & Dashboard** is a local, single-user, strictly read
     │   │                         # robustness_models, cohorts, sensitivity, walk_forward, monte_carlo, robustness
     │   ├── services/
     │   │   ├── __init__.py
-    │   │   ├── _concurrency.py   # shared BlockingRunner protocol
-    │   │   ├── analyzer.py       # AnalyzerService: refresh_lock, refresh, analytics, Lab, corridor
-    │   │   ├── screener.py       # ScreenerService: cached cross-watchlist best-strategy screen (zero IBKR)
-    │   │   ├── screener_live.py  # ScreenerLiveService: live leg stream, allocation & re-pick
-    │   │   ├── corridor.py       # WallAnchors / BSM GreeksFallback glue, live-quote overlay cache
-    │   │   ├── ledger.py         # LedgerService: Flex/Gateway sync, XML/CSV import, MTM overlay
-    │   │   ├── paper_trades.py   # PaperTradeService: register/stop, ledger sync, post-refresh leg quoting
-    │   │   ├── backtest.py       # daily-bar entries, LRU bar cache & systematic/single-trade/robustness orchestration
-    │   │   └── schemas.py        # request/response models (public API contract)
+    │   │   ├── _concurrency.py        # shared BlockingRunner protocol
+    │   │   ├── analyzer.py            # AnalyzerService facade delegating lock, refresh & analytics
+    │   │   ├── backtest.py            # daily-bar entries, LRU bar cache & simulation/robustness orchestration
+    │   │   ├── batch_refresh.py       # BatchRefreshService sequential watchlist pull coordinator
+    │   │   ├── chain_analytics.py     # ChainAnalyticsService: walls, anomalies, DTE profiles & Lab eval
+    │   │   ├── corridor.py            # WallAnchors / BSM GreeksFallback glue, live-quote overlay cache
+    │   │   ├── error_messages.py      # describe_error structured safe domain error mapping
+    │   │   ├── ledger.py              # LedgerService: Flex/Gateway sync, XML/CSV import, MTM overlay
+    │   │   ├── logos.py               # LogoService: disk-cached ticker logos & single-flight fetch
+    │   │   ├── paper_trades.py        # PaperTradeService: register/stop, ledger sync, post-refresh leg quoting
+    │   │   ├── refresh_coordinator.py # RefreshCoordinator: lock-guarded IBKR refresh & spot envelope
+    │   │   ├── screener.py            # ScreenerService: cached cross-watchlist best-strategy screen (zero IBKR)
+    │   │   ├── screener_live.py       # ScreenerLiveService: live leg stream, allocation & re-pick
+    │   │   ├── watchlist.py           # WatchlistService: watchlist CRUD & snapshot freshness
+    │   │   └── schemas/               # split Pydantic request/response contracts (backtest, chain,
+    │   │                              # common, corridor, ledger, screener, strategy, watchlist)
     │   └── web/
     │       ├── __init__.py
-    │       ├── api.py            # thin FastAPI routes + SSE
-    │       ├── backtest_api.py   # /api/backtest/* & paper-trades routes
-    │       ├── errors.py         # domain exception -> JSON mapping
+    │       ├── _stream_helpers.py     # shared _ClosingStreamingResponse & SSE helpers
+    │       ├── api.py                 # thin FastAPI routes + SSE
+    │       ├── backtest_api.py        # /api/backtest/* & paper-trades routes
+    │       ├── errors.py              # domain exception -> JSON mapping
     │       ├── templates/
     │       │   ├── base.html
-    │       │   └── index.html
+    │       │   ├── index.html
+    │       │   ├── macros.html
+    │       │   └── partials/          # 13 Jinja2 row/card partials (incl. settings_drawer.html)
     │       └── static/
-    │           ├── css/          # tokens, layout, controls, charts, corridor, strategy_lab,
-    │           │                 # ledger, snapshot_picker, backtest, screener, chain_table, responsive
-    │           └── js/dashboard/ # 23 native ES modules: main.js entry + state, helpers, badges,
-    │                             # charts, panels, chain_table, snapshots, strategy_lab,
-    │                             # corridor, ledger, backtest, backtest_charts, backtest_paper,
-    │                             # backtest_robustness, backtest_tables, network, events, ai_prompt,
-    │                             # grid_layout, watchlist, screener, workspace
+    │           ├── css/               # 13 stylesheets: tokens, layout, controls, charts, corridor,
+    │           │                      # strategy_lab, ledger, snapshot_picker, backtest, screener,
+    │           │                      # chain_table, settings, responsive
+    │           └── js/dashboard/      # 44 native ES modules: main.js entry + state, settings_store,
+    │                                  # settings_drawer, helpers, format, expiry, badges, banners,
+    │                                  # api_client, sse_client, logos, plotly_helpers, split_pane,
+    │                                  # charts, charts_walls, charts_secondary, panels, chain_table,
+    │                                  # snapshots, strategy_lab, corridor, corridor_render, ledger,
+    │                                  # ledger_chart, ledger_tables, backtest, backtest_charts,
+    │                                  # backtest_config, backtest_paper, backtest_robustness,
+    │                                  # backtest_rob_cohorts, backtest_rob_helpers, backtest_rob_mc,
+    │                                  # backtest_rob_sensitivity, backtest_rob_wfo, backtest_tables,
+    │                                  # network, events, ai_prompt, grid_layout, watchlist,
+    │                                  # screener, workspace
     └── tests/
         ├── conftest.py          # fixtures_dir, fixture_repo
-        ├── support/             # aio.py (run_coro, run_virtual_loop, noop_sleep), ib_fakes.py
+        ├── support/             # aio.py, ib_fakes.py, factories.py
         ├── fixtures/snapshots/  # golden Mode 1 CSV archives
-        ├── unit/
-        └── integration/
+        ├── unit/                # unit & Node ES-module tests (incl. _js_dom_harness.py)
+        ├── integration/         # FastAPI & storage integration suites
+        └── e2e/                 # qa-usability-eng offline ASGI/Playwright user-journey tests
 
 ---
 

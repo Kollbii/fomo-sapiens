@@ -10,6 +10,9 @@ import {
 import {
   themeVars,
 } from "./helpers.js";
+import {
+  registerPanelLifecycle,
+} from "./panels.js";
 
 function signedDollar(val) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
@@ -63,11 +66,6 @@ export function renderBacktestEmptyPlaceholder(messageHtml) {
     (messageHtml ||
       "Configure rules and click <strong>RUN BACKTEST</strong> to simulate daily portfolio rules or replay a single trade.") +
     "</div>";
-}
-
-export function purgeBacktestChart() {
-  setChartCaption("Portfolio Equity & Drawdown");
-  renderBacktestEmptyPlaceholder();
 }
 
 function selectedTradeForChart(sim) {
@@ -515,3 +513,15 @@ export function renderBacktestChart(result, theme) {
     renderSystematicChart(sim, t);
   }
 }
+
+registerPanelLifecycle("backtest", {
+  onShow: function (theme) {
+    if (
+      state.backtestMode !== "ROBUSTNESS" &&
+      state.backtestResult &&
+      state.backtestResult.simulation
+    ) {
+      renderBacktestChart(state.backtestResult, theme);
+    }
+  },
+});

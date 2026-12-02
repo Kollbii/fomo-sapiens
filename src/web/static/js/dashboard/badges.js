@@ -6,12 +6,9 @@ import {
   state,
 } from "./state.js";
 import {
-  activeStatusMdType,
   applyMdTypeBadge,
   configuredDefaultMdType,
-  configuredDteWindowLabel,
   configuredFallbackMdType,
-  configuredFeedBannerSummary,
   configuredMarketDataMode,
   fmtInt,
   fmtMoney,
@@ -117,48 +114,6 @@ export function renderChainBadges(meta) {
       applyMdTypeBadge(bootstrap.defaultMarketDataType);
     } else if (meta && meta.market_data_type) {
       applyMdTypeBadge(meta.market_data_type);
-    }
-  }
-  if (dom.editorialBannerCopy) {
-    if (!meta) {
-      dom.editorialBannerCopy.textContent =
-        "Immutable CSV Archive \u2022 " +
-        configuredFeedBannerSummary() +
-        " \u2022 Weekly Expirations (" +
-        configuredDteWindowLabel() +
-        " DTE)";
-    } else {
-      var dteSpanTxt =
-        meta.dtes && meta.dtes.length
-          ? meta.dtes[0] +
-            "\u2013" +
-            meta.dtes[meta.dtes.length - 1] +
-            "d (" +
-            meta.dtes.length +
-            " wk exp)"
-          : configuredDteWindowLabel() + " DTE";
-      var verifiedSuffix =
-        meta.exchange_native_verified && meta.exchange_validated_strike_count
-          ? " \u2022 " + meta.exchange_validated_strike_count + " IBKR strikes"
-          : "";
-      var snapMd =
-        meta.market_data_type !== null && meta.market_data_type !== undefined
-          ? Number(meta.market_data_type)
-          : null;
-      var activeMd = activeStatusMdType();
-      var isOffline = !(state.status && state.status.connected);
-      var snapFeedSuffix =
-        snapMd && (isOffline || snapMd !== activeMd) ? " \u2022 Snap T" + snapMd : "";
-      dom.editorialBannerCopy.textContent =
-        meta.underlying +
-        " (" +
-        meta.market_date +
-        ") \u2022 Pulled Scope: " +
-        formatPullScopeSummary(meta) +
-        " \u2022 Expirations: " +
-        dteSpanTxt +
-        verifiedSuffix +
-        snapFeedSuffix;
     }
   }
   if (dom.greeksBadge) {

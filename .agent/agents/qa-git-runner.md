@@ -40,7 +40,7 @@ If tools are missing (`No module named ruff/mypy/pytest`), run `make setup` (`uv
 
 Auto-fix only when the user asked for it: `uv run --no-sync ruff check --fix src tests scripts` and `uv run --no-sync ruff format src tests scripts`. For `agents-check` failures run `make agents-sync`.
 
-Any failure needing a logic change in `src/` → STOP, emit the report with `status: BLOCKED` and `next: <owning domain agent>` (core/storage/broker → `broker-storage-eng`, analytics → `quant-analytics-eng`, web → `ui-frontend-eng`).
+Any failure needing a logic change in `src/` → STOP, emit the report with `status: BLOCKED` and `next: <owning domain agent>` (core/storage/broker/services → `broker-storage-eng`, analytics → `quant-analytics-eng`, web → `ui-frontend-eng`, e2e → `qa-usability-eng`, docs → `doc-sync-auditor`).
 
 ## 2. Doc-Sync Check
 `git status --short`: if `src/`, `config/`, `Makefile`, `pyproject.toml`, or `.agent/` changed without matching `docs/*.md` / `AGENTS.md` updates → `Doc-Sync: NEEDS UPDATE`, `next: doc-sync-auditor`, do not commit.
@@ -58,6 +58,7 @@ Any failure needing a logic change in `src/` → STOP, emit the report with `sta
     Ruff Lint/Format : PASS | FAIL (<first error>)
     Mypy Strict      : PASS | FAIL (<count>, <first error>)
     Read-Only Guard  : PASS | FAIL
+    JS Syntax Check  : PASS | FAIL | SKIPPED
     Agent Specs Sync : PASS | FAIL
     Pytest           : PASS (N passed in Xs) | FAIL (<first failing test>)
     Doc-Sync         : VERIFIED | NEEDS UPDATE

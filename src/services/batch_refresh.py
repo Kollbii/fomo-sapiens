@@ -47,6 +47,7 @@ from src.core.exceptions import (
     GatewayTimeoutError,
     InvalidRequestError,
 )
+from src.core.time_utils import utc_now_iso
 from src.services.analyzer import AnalyzerService, TickerRefreshOutcome
 from src.services.error_messages import GATEWAY_TIMEOUT_CODE, describe_error
 from src.services.schemas import (
@@ -286,7 +287,7 @@ class BatchRefreshService:
                     include_short_dte=include_short,
                 ),
                 items=[_BatchItem(ticker=s) for s in symbols],
-                started_at_utc=self.analyzer._utc_now_iso(),
+                started_at_utc=utc_now_iso(self.analyzer.fetcher.clock()),
                 cancel_signal=loop.create_future(),
             )
             task = loop.create_task(self._run(batch), name=f"batch-refresh-{batch.batch_id}")
@@ -826,7 +827,7 @@ class BatchRefreshService:
             else:
                 batch.state = "cancelled" if batch.count("cancelled") > 0 else "completed"
             try:
-                batch.finished_at_utc = self.analyzer._utc_now_iso()
+                batch.finished_at_utc = utc_now_iso(self.analyzer.fetcher.clock())
             except Exception:  # pragma: no cover - defensive (broken injected clock)
                 logger.exception("batch %s: clock failed while finishing", batch.batch_id)
         finally:

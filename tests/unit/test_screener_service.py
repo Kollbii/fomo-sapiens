@@ -8,17 +8,17 @@ NVDA fixture plus BSM-priced synthetic chains; ranking / status edge cases use a
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
 from pydantic import ValidationError
 
-import src.services.analyzer as analyzer_module
+import src.services.chain_analytics as chain_analytics_module
 from src.analytics.bsm_fallback import bsm_price
 from src.analytics.strategies import (
     PRESET_STRATEGIES,
@@ -63,8 +63,7 @@ from src.storage.csv_repository import CSVRepository, make_snapshot_id
 from src.storage.schema import OptionRight
 from src.storage.watchlist_store import WatchlistStore, resolve_watchlist_path
 from tests.support.aio import noop_sleep, run_coro
-
-_T = TypeVar("_T")
+from tests.support.factories import inline_to_thread as _inline
 
 _FIXTURE_ID = "NVDA_20261111_155004"
 _TS = datetime(2026, 11, 11, 15, 30, tzinfo=UTC)  # 10:30 ET on 2026-11-11
@@ -76,10 +75,6 @@ _SYNTH: dict[str, tuple[float, float, float]] = {
     "PLTR": (33.8, 0.55, 1.0),
     "MRVL": (88.2, 0.50, 2.5),
 }
-
-
-async def _inline(func: Callable[[], _T]) -> _T:
-    return func()
 
 
 class _Clock:
@@ -367,7 +362,7 @@ def test_suggest_strategies_error_contract_unchanged(
     def _boom(_df: pl.DataFrame, *, strategy_kind: str, **_: Any) -> StrategyEvaluationResponse:
         raise ValueError(f"boom {strategy_kind}")
 
-    monkeypatch.setattr(analyzer_module, "evaluate_strategy_engine", _boom)
+    monkeypatch.setattr(chain_analytics_module, "evaluate_strategy_engine", _boom)
     with pytest.raises(InvalidRequestError) as every:
         svc.suggest_strategies(StrategySuggestRequest(ticker="AVGO"))
     assert str(every.value) == "; ".join(f"{k}: boom {k}" for k in PRESET_STRATEGIES)

@@ -212,8 +212,10 @@ function computeScopedWallsForPrompt(activeExpiries, spot, contractByKey) {
   };
 }
 
-function buildWallsAiPrompt(data) {
+export function buildWallsAiPrompt(data, langOverride) {
   if (!data || !data.meta || !data.profiles) return "";
+  var langRaw = String(langOverride || state.aiPromptLanguage || "en").toLowerCase();
+  var isPl = langRaw === "pl";
   var meta = data.meta;
   var walls = data.walls || {};
   var spot = Number(meta.underlying_price || 0);
@@ -276,7 +278,7 @@ function buildWallsAiPrompt(data) {
     Math.abs(Number(meta.requested_strike_step) - Number(meta.strike_step)) > 1e-6
   ) {
     stepLabel +=
-      " (żądano $" +
+      (isPl ? " (żądano $" : " (requested $") +
       promptNum(
         meta.requested_strike_step,
         Number(meta.requested_strike_step) % 1 === 0 ? 0 : 2
@@ -322,12 +324,12 @@ function buildWallsAiPrompt(data) {
   var mdLabel = mdNames[resolvedMdType] || "TYPE " + resolvedMdType;
 
   var scopeTitle = isSingleDte
-    ? "WYBRANE WYGAŚNIĘCIE (SINGLE DTE): " +
+    ? (isPl ? "WYBRANE WYGAŚNIĘCIE (SINGLE DTE): " : "SELECTED EXPIRY (SINGLE DTE): ") +
       activeExpiries[0].dte +
       " DTE (" +
       promptExpiryIso(activeExpiries[0].expiry) +
       ")"
-    : "WSZYSTKIE TYGODNIOWE WYGAŚNIĘCIA (" +
+    : (isPl ? "WSZYSTKIE TYGODNIOWE WYGAŚNIĘCIA (" : "ALL WEEKLY EXPIRATIONS (") +
       configuredDteWindowLabel() +
       " DTE): " +
       activeExpiries
@@ -483,7 +485,7 @@ function buildWallsAiPrompt(data) {
     "]";
 
   function fmtTopList(items) {
-    if (!items.length) return "brak niezerowych pozycji (0)";
+    if (!items.length) return isPl ? "brak niezerowych pozycji (0)" : "no non-zero positions (0)";
     return items
       .map(function (item, idx) {
         var sign = item.dist_pct >= 0 ? "+" : "";
@@ -495,7 +497,7 @@ function buildWallsAiPrompt(data) {
           " (" +
           sign +
           promptNum(item.dist_pct, 1) +
-          "% od Spot, kontr.: " +
+          (isPl ? "% od Spot, kontr.: " : "% vs Spot, ctr: ") +
           promptInt(item.value) +
           ", " +
           formatPromptGreeksInline(item.iv, item.delta, item.gamma, item.theta) +
@@ -558,14 +560,14 @@ function buildWallsAiPrompt(data) {
       formatPromptGreeksInline(aIv, aDelta, aGamma, aTheta) +
       " [" +
       aSrc +
-      "] | Flagi: " +
+      (isPl ? "] | Flagi: " : "] | Flags: ") +
       (a.reasons && a.reasons.length ? a.reasons.join(", ") : "VOLUME")
     );
   };
 
   function formatLadderLines(sc) {
     var out = [
-      "Strike | OdSpot% | Call_OI | Put_OI | Net_OI(C-P) | Call_Vol | Put_Vol | Call_IV% | Put_IV% | C_Δ | P_Δ | C_Γ | P_Γ | C_Θ | P_Θ",
+      "Strike | vsSpot% | Call_OI | Put_OI | Net_OI(C-P) | Call_Vol | Put_Vol | Call_IV% | Put_IV% | C_Δ | P_Δ | C_Γ | P_Γ | C_Θ | P_Θ",
     ];
     for (var m = 0; m < sc.ladder.length; m++) {
       out.push(formatLadderRow(sc.ladder[m]));
@@ -663,7 +665,7 @@ function buildWallsAiPrompt(data) {
         promptInt(expSc.totalPutOi) +
         " | P/C (OI): " +
         expPcOi +
-        " | udział Call w OI: " +
+        (isPl ? " | udział Call w OI: " : " | Call OI share: ") +
         expCallShare,
       "- Call Vol: " +
         promptInt(expSc.totalCallVol) +
@@ -675,78 +677,144 @@ function buildWallsAiPrompt(data) {
       "- Top 3 Put Walls (OI): " + fmtTopList(expSc.topPutOi),
       "- Top 3 Call Walls (Vol): " + fmtTopList(expSc.topCallVol),
       "- Top 3 Put Walls (Vol): " + fmtTopList(expSc.topPutVol),
-      "- Anomalie (Vol > OI / Z-Score), " + exp.dte + "d:",
+      (isPl ? "- Anomalie (Vol > OI / Z-Score), " : "- Anomalies (Vol > OI / Z-Score), ") +
+        exp.dte +
+        "d:",
       expAnoms.length
         ? expAnoms.slice(0, 6).map(formatAnomalyLine).join("\n")
-        : "  brak wykrytych anomalii dla tego wygaśnięcia.",
-      "- Drabina strike'ów (Greki: " + greeksSourceSummary + "):",
+        : isPl
+          ? "  brak wykrytych anomalii dla tego wygaśnięcia."
+          : "  no anomalies detected for this expiry.",
+      (isPl ? "- Drabina strike'ów (Greki: " : "- Strike ladder (Greeks: ") +
+        greeksSourceSummary +
+        "):",
       formatLadderLines(expSc).join("\n"),
     ];
     expiryBlocks.push(block.join("\n"));
   }
 
-  var lines = [
-    "ROLA: Jesteś praktycznym analitykiem rynku opcji (struktura terminowa, wielu wygaśnięć naraz).",
-    "ZADANIE WEWNĘTRZNE (zrób przed napisaniem odpowiedzi):",
-    "1) Przeanalizuj głęboko WSZYSTKIE poniższe wygaśnięcia razem: porównaj ATM IV między datami (kształt struktury terminowej: contango / backwardation), migrację ścian Put/Call między datami (czy ściany rosną, przesuwają się wyżej/niżej, czy się kumulują), rozkład Gamma i Theta w czasie, układ P/C OI i Volume oraz anomalie Vol > OI i Z-Score.",
-    "2) Uwzględnij kontekst dnia dzisiejszego (" + todayIso + ", UTC: " + (meta.snapshot_ts_utc || "n/a") + ") i aktualnego otoczenia rynkowego/makro/sektorowego dla " + undName + " (jeśli nie masz dostępu do bieżących wiadomości lub daty wyników, zaznacz to w 1 zdaniu zamiast zgadywać).",
-    "3) Szukaj zależności między wygaśnięciami: czy ta sama ściana powtarza się w kilku datach (silny poziom), czy anomalie koncentrują się w jednej dacie, gdzie Theta jest najdroższa, a gdzie Gamma najbardziej wrażliwa.",
+  if (isPl) {
+    return [
+      "ROLA: Jesteś praktycznym analitykiem rynku opcji (struktura terminowa, wielu wygaśnięć naraz).",
+      "ZADANIE WEWNĘTRZNE (zrób przed napisaniem odpowiedzi):",
+      "1) Przeanalizuj głęboko WSZYSTKIE poniższe wygaśnięcia razem: porównaj ATM IV między datami (kształt struktury terminowej: contango / backwardation), migrację ścian Put/Call między datami (czy ściany rosną, przesuwają się wyżej/dół, czy się kumulują), rozkład Gamma i Theta w czasie, układ P/C OI i Volume oraz anomalie Vol > OI i Z-Score.",
+      "2) Uwzględnij kontekst dnia dzisiejszego (" + todayIso + ", UTC: " + (meta.snapshot_ts_utc || "n/a") + ") i aktualnego otoczenia rynkowego/makro/sektorowego dla " + undName + " (jeśli nie masz dostępu do bieżących wiadomości lub daty wyników, zaznacz to w 1 zdaniu zamiast zgadywać).",
+      "3) Szukaj zależności między wygaśnięciami: czy ta sama ściana powtarza się w kilku datach (silny poziom), czy anomalie koncentrują się w jednej dacie, gdzie Theta jest najdroższa, a gdzie Gamma najbardziej wrażliwa.",
+      "",
+      "ŚCISŁE ZASADY ODPOWIEDZI:",
+      "- JĘZYK: wyłącznie PROSTY, CODZIENNY POLSKI (zero ciężkiego żargonu; każde pojęcie typu Call Wall/Put Wall/IV/Delta/Gamma/Theta/struktura terminowa wyjaśnij od razu w prostych, ludzkich słowach).",
+      "- FORMAT: BEZ ŚCIANY TEKSTU. Tylko krótkie wypunktowania dokładnie według 5-punktowego szablonu poniżej; w każdej sekcji porównuj wygaśnięcia (np. 'Expiry 1 vs Expiry 3'), nie opisuj każdego osobno od zera.",
+      "- OBOWIĄZKOWO WYJAŚNIJ GREKI (SEKCJA 3): dokładnie 3 krótkie punkty (Delta, Gamma, Theta; max 2 zdania na każdy) z odniesieniem do różnic między wygaśnięciami.",
+      "- LIMIT DŁUGOŚCI: MAKSYMALNIE 450-600 słów łącznie. Dokładnie, konkretnie, zero ogólników i powtórzeń danych.",
+      "",
+      "=== SEKCJA 1: KONTEKST OGÓLNY ===",
+      "- Ticker: " + undName + " | Cena Spot: $" + promptNum(spot, 2),
+      "- Data rynkowa: " + todayIso + " | Timestamp UTC: " + (meta.snapshot_ts_utc || "n/a") + " | Snapshot ID: " + (meta.snapshot_id || "n/a"),
+      "- Tryb danych IBKR: " + mdLabel + " | Źródło Greeks/IV: " + greeksLabel + " | Śr. ATM IV (wszystkie daty): " + avgAtmIvLabel,
+      "- Śr. Greeks ATM (" + greeksSourceSummary + "): " + atmGreeksSummary,
+      "- Zakres pobrania: Range " + rangeLabel + " | Step $ " + stepLabel + " | Baza ścian: " + effectiveBasis,
+      "- Zakres DTE: " + scopeTitle,
+      "- Łącznie: Call OI " + promptInt(scoped.totalCallOi) + " | Put OI " + promptInt(scoped.totalPutOi) + " | P/C (OI) " + pcOiRatio + " | Call Vol " + promptInt(scoped.totalCallVol) + " | Put Vol " + promptInt(scoped.totalPutVol) + " | P/C (Vol) " + pcVolRatio + " | Anomalie: " + totalAnomalyCount,
+      "",
+      "=== SEKCJA 2: STRUKTURA TERMINOWA - PORÓWNANIE WYGAŚNIĘĆ (Expiry 1-" + activeExpiries.length + ") ===",
+      dteSummaryLines.join("\n"),
+      "",
+      "=== SEKCJA 3: SZCZEGÓŁY WG WYGAŚNIĘCIA (ściany, Greki, anomalie, drabina) ===",
+      expiryBlocks.join("\n\n"),
+      "",
+      "=== WYMAGANA STRUKTURA ODPOWIEDZI (SKOPIUJ DOKŁADNIE TE 5 NAGŁÓWKÓW, BEZ DŁUGICH AKAPITÓW) ===",
+      "### 1. Kontekst i Struktura Terminowa",
+      "- **Obecna pozycja ($" + promptNum(spot, 2) + "):** 1 krótkie zdanie - gdzie stoi kurs względem ścian z różnych dat i jaki widać klimat (spokój / presja wzrostowa / defensywa).",
+      "- **Struktura terminowa IV:** 1-2 punkty - ATM IV rośnie czy maleje z datą (Expiry 1 vs ostatnie), co to mówi o oczekiwaniach rynku (np. strach krótkoterminowy vs spokój dalej).",
+      "- **Kontekst dnia (" + todayIso + ") i świata:** 1-2 krótkie punkty o sytuacji rynkowej/sektorowej dla " + undName + " (lub wzmianka, jeśli brak live kalendarza, np. daty wyników).",
+      "- **Jakość danych:** 1 punkt - źródło Greków (" + greeksSourceSummary + "), baza ścian (" + effectiveBasis + ", " + mdLabel + "), czy " + stepLabel + " i " + rangeLabel + " dają pełny obraz.",
+      "",
+      "### 2. Porównanie Walli (Expirations 1-" + activeExpiries.length + ")",
+      "- **Call Wall (opór) w czasie:** główne poziomy $ w kolejnych datach i dystans %; czy ściana migruje w górę/dół, czy powtarza się (silny opór).",
+      "- **Put Wall (wsparcie) w czasie:** analogicznie dla wsparcia; gdzie leży najmocniejsze wsparcie wspólne dla kilku dat.",
+      "- **Przewaga stron (P/C):** 1 wniosek porównujący P/C OI i Volume między datami (która data jest najbardziej defensywna / agresywna).",
+      "",
+      "### 3. Analiza Greków (Delta, Gamma, Theta)",
+      "- **Delta (wpływ ruchu kursu):** max 2 zdania - jak mocno reagują opcje przy ścianach i czy różni się to między bliską a dalszą datą.",
+      "- **Gamma (przyspieszenie):** max 2 zdania - w której dacie Gamma jest największa przy kursie i co to znaczy dla gwałtownych ruchów.",
+      "- **Theta (ucieczka czasu):** max 2 zdania - gdzie czas ucieka najszybciej i kto zyskuje (kupujący vs sprzedający opcje).",
+      "",
+      "### 4. Wykryte Anomalie",
+      "- Maksymalnie 3 punkty o najsilniejszych sygnałach (data, C/P, strike $, Vol vs OI, Delta/Gamma/Theta - ostrożny zakład przy kursie czy tani los na loterię) i prosty wniosek, czy anomalie układają się w jedną spójną tezę między datami (albo wprost: brak istotnych anomalii).",
+      "",
+      "### 5. Top 3 strategie opcyjne pod ten układ",
+      "Wybierz 3 najlepiej pasujące do struktury terminowej, ścian i IV (możesz użyć kalendarza/diagonali łączących różne daty). Dla każdej napisz TYLKO te podpunkty:",
+      "1. **[Nazwa strategii - konkretne strike'i $ i daty YYYY-MM-DD z danych]**",
+      "   - *Dlaczego pasuje:* 1 krótkie zdanie (jak wykorzystuje ściany / IV / różnicę między datami).",
+      "   - *Scenariusz i ryzyko:* kiedy zarabia vs konkretny poziom $, gdzie teza się psuje.",
+      "2. **[Nazwa strategii - konkretne strike'i $ i daty YYYY-MM-DD z danych]**",
+      "   - *Dlaczego pasuje:* 1 krótkie zdanie.",
+      "   - *Scenariusz i ryzyko:* kiedy zarabia vs konkretny poziom $, gdzie teza się psuje.",
+      "3. **[Nazwa strategii - konkretne strike'i $ i daty YYYY-MM-DD z danych]**",
+      "   - *Dlaczego pasuje:* 1 krótkie zdanie.",
+      "   - *Scenariusz i ryzyko:* kiedy zarabia vs konkretny poziom $, gdzie teza się psuje.",
+    ].join("\n");
+  }
+
+  return [
+    "ROLE: You are a practical options market structure analyst evaluating multi-expiration term structure.",
+    "INTERNAL CHECKLIST (complete before drafting):",
+    "1) Analyze ALL expirations below together: compare ATM IV across dates (contango vs backwardation), Put/Call Wall migration across maturities, Gamma and Theta term decay, Put/Call OI & Volume ratios, and Vol > OI / Z-score anomalies.",
+    "2) Factor in session context (" + todayIso + ", UTC: " + (meta.snapshot_ts_utc || "n/a") + ") and sector backdrop for " + undName + " (note clearly in one sentence if live news or earnings dates are unavailable instead of guessing).",
+    "3) Look for cross-expiry confluence: repeated walls across expirations, clustered unusual activity, and steep Gamma/Theta inflection points.",
     "",
-    "ŚCISŁE ZASADY ODPOWIEDZI:",
-    "- JĘZYK: wyłącznie PROSTY, CODZIENNY POLSKI (zero ciężkiego żargonu; każde pojęcie typu Call Wall/Put Wall/IV/Delta/Gamma/Theta/struktura terminowa wyjaśnij od razu w prostych, ludzkich słowach).",
-    "- FORMAT: BEZ ŚCIANY TEKSTU. Tylko krótkie wypunktowania dokładnie według 5-punktowego szablonu poniżej; w każdej sekcji porównuj wygaśnięcia (np. 'Expiry 1 vs Expiry 3'), nie opisuj każdego osobno od zera.",
-    "- OBOWIĄZKOWO WYJAŚNIJ GREKI (SEKCJA 3): dokładnie 3 krótkie punkty (Delta, Gamma, Theta; max 2 zdania na każdy) z odniesieniem do różnic między wygaśnięciami.",
-    "- LIMIT DŁUGOŚCI: MAKSYMALNIE 450-600 słów łącznie. Dokładnie, konkretnie, zero ogólników i powtórzeń danych.",
+    "STRICT OUTPUT RULES:",
+    "- LANGUAGE: Clear, plain English; briefly define technical terms inline in practical terms.",
+    "- FORMAT: No dense paragraphs. Concise bullet points using the exact 5-section template below; compare expirations directly (e.g., Expiry 1 vs last).",
+    "- LENGTH LIMIT: 450-600 words total. Specific numbers only; zero repetition.",
     "",
-    "=== SEKCJA 1: KONTEKST OGÓLNY ===",
-    "- Ticker: " + undName + " | Cena Spot: $" + promptNum(spot, 2),
-    "- Data rynkowa: " + todayIso + " | Timestamp UTC: " + (meta.snapshot_ts_utc || "n/a") + " | Snapshot ID: " + (meta.snapshot_id || "n/a"),
-    "- Tryb danych IBKR: " + mdLabel + " | Źródło Greeks/IV: " + greeksLabel + " | Śr. ATM IV (wszystkie daty): " + avgAtmIvLabel,
-    "- Śr. Greeks ATM (" + greeksSourceSummary + "): " + atmGreeksSummary,
-    "- Zakres pobrania: Range " + rangeLabel + " | Step $ " + stepLabel + " | Baza ścian: " + effectiveBasis,
-    "- Zakres DTE: " + scopeTitle,
-    "- Łącznie: Call OI " + promptInt(scoped.totalCallOi) + " | Put OI " + promptInt(scoped.totalPutOi) + " | P/C (OI) " + pcOiRatio + " | Call Vol " + promptInt(scoped.totalCallVol) + " | Put Vol " + promptInt(scoped.totalPutVol) + " | P/C (Vol) " + pcVolRatio + " | Anomalie: " + totalAnomalyCount,
+    "=== SECTION 1: MARKET CONTEXT ===",
+    "- Ticker: " + undName + " | Spot: $" + promptNum(spot, 2),
+    "- Market Date: " + todayIso + " | Timestamp UTC: " + (meta.snapshot_ts_utc || "n/a") + " | Snapshot ID: " + (meta.snapshot_id || "n/a"),
+    "- IBKR Feed: " + mdLabel + " | Greeks/IV Source: " + greeksLabel + " | Avg ATM IV: " + avgAtmIvLabel,
+    "- Avg ATM Greeks (" + greeksSourceSummary + "): " + atmGreeksSummary,
+    "- Pull Scope: Range " + rangeLabel + " | Step $ " + stepLabel + " | Wall Basis: " + effectiveBasis,
+    "- DTE Scope: " + scopeTitle,
+    "- Totals: Call OI " + promptInt(scoped.totalCallOi) + " | Put OI " + promptInt(scoped.totalPutOi) + " | P/C (OI) " + pcOiRatio + " | Call Vol " + promptInt(scoped.totalCallVol) + " | Put Vol " + promptInt(scoped.totalPutVol) + " | P/C (Vol) " + pcVolRatio + " | Anomalies: " + totalAnomalyCount,
     "",
-    "=== SEKCJA 2: STRUKTURA TERMINOWA - PORÓWNANIE WYGAŚNIĘĆ (Expiry 1-" + activeExpiries.length + ") ===",
+    "=== SECTION 2: TERM STRUCTURE SUMMARY (Expiry 1-" + activeExpiries.length + ") ===",
     dteSummaryLines.join("\n"),
     "",
-    "=== SEKCJA 3: SZCZEGÓŁY WG WYGAŚNIĘCIA (ściany, Greki, anomalie, drabina) ===",
+    "=== SECTION 3: PER-EXPIRY WALLS, GREEKS, ANOMALIES & LADDER ===",
     expiryBlocks.join("\n\n"),
     "",
-    "=== WYMAGANA STRUKTURA ODPOWIEDZI (SKOPIUJ DOKŁADNIE TE 5 NAGŁÓWKÓW, BEZ DŁUGICH AKAPITÓW) ===",
-    "### 1. Kontekst i Struktura Terminowa",
-    "- **Obecna pozycja ($" + promptNum(spot, 2) + "):** 1 krótkie zdanie - gdzie stoi kurs względem ścian z różnych dat i jaki widać klimat (spokój / presja wzrostowa / defensywa).",
-    "- **Struktura terminowa IV:** 1-2 punkty - ATM IV rośnie czy maleje z datą (Expiry 1 vs ostatnie), co to mówi o oczekiwaniach rynku (np. strach krótkoterminowy vs spokój dalej).",
-    "- **Kontekst dnia (" + todayIso + ") i świata:** 1-2 krótkie punkty o sytuacji rynkowej/sektorowej dla " + undName + " (lub wzmianka, jeśli brak live kalendarza, np. daty wyników).",
-    "- **Jakość danych:** 1 punkt - źródło Greków (" + greeksSourceSummary + "), baza ścian (" + effectiveBasis + ", " + mdLabel + "), czy " + stepLabel + " i " + rangeLabel + " dają pełny obraz.",
+    "=== REQUIRED RESPONSE TEMPLATE (COPY THESE 5 HEADINGS EXACTLY) ===",
+    "### 1. Context & Term Structure",
+    "- **Current Spot ($" + promptNum(spot, 2) + "):** 1 sentence placing spot relative to nearby Call/Put Walls and tone.",
+    "- **IV Term Structure:** 1-2 bullets comparing near-term vs far-dated ATM IV (fear vs calm).",
+    "- **Macro / Session Context (" + todayIso + "):** 1-2 short bullets on " + undName + " sector/event context (or note missing live calendar).",
+    "- **Data Coverage:** 1 bullet summarizing Greeks source (" + greeksSourceSummary + "), wall basis (" + effectiveBasis + ", " + mdLabel + "), and range coverage.",
     "",
-    "### 2. Porównanie Walli (Expirations 1-" + activeExpiries.length + ")",
-    "- **Call Wall (opór) w czasie:** główne poziomy $ w kolejnych datach i dystans %; czy ściana migruje w górę/dół, czy powtarza się (silny opór).",
-    "- **Put Wall (wsparcie) w czasie:** analogicznie dla wsparcia; gdzie leży najmocniejsze wsparcie wspólne dla kilku dat.",
-    "- **Przewaga stron (P/C):** 1 wniosek porównujący P/C OI i Volume między datami (która data jest najbardziej defensywna / agresywna).",
+    "### 2. Multi-Expiry Wall Comparison (Expirations 1-" + activeExpiries.length + ")",
+    "- **Call Wall (Resistance):** key strikes, % distance, and whether resistance shifts higher/lower across DTEs.",
+    "- **Put Wall (Support):** key support strikes and shared multi-DTE floor.",
+    "- **Positioning Skew (P/C):** 1 takeaway comparing P/C OI and Volume across dates.",
     "",
-    "### 3. Analiza Greków (Delta, Gamma, Theta)",
-    "- **Delta (wpływ ruchu kursu):** max 2 zdania - jak mocno reagują opcje przy ścianach i czy różni się to między bliską a dalszą datą.",
-    "- **Gamma (przyspieszenie):** max 2 zdania - w której dacie Gamma jest największa przy kursie i co to znaczy dla gwałtownych ruchów.",
-    "- **Theta (ucieczka czasu):** max 2 zdania - gdzie czas ucieka najszybciej i kto zyskuje (kupujący vs sprzedający opcje).",
+    "### 3. Greeks Breakdown (Delta, Gamma, Theta)",
+    "- **Delta (Directional Sensitivity):** max 2 sentences around active walls across DTEs.",
+    "- **Gamma (Curvature / Pinning):** max 2 sentences identifying peak Gamma near spot.",
+    "- **Theta (Time Decay):** max 2 sentences contrasting near-term vs far-dated decay.",
     "",
-    "### 4. Wykryte Anomalie",
-    "- Maksymalnie 3 punkty o najsilniejszych sygnałach (data, C/P, strike $, Vol vs OI, Delta/Gamma/Theta - ostrożny zakład przy kursie czy tani los na loterię) i prosty wniosek, czy anomalie układają się w jedną spójną tezę między datami (albo wprost: brak istotnych anomalii).",
+    "### 4. Unusual Activity Signals",
+    "- Up to 3 strongest signals (expiry, C/P, strike $, Vol vs OI, Greeks context) and whether they align cleanly.",
     "",
-    "### 5. Top 3 strategie opcyjne pod ten układ",
-    "Wybierz 3 najlepiej pasujące do struktury terminowej, ścian i IV (możesz użyć kalendarza/diagonali łączących różne daty). Dla każdej napisz TYLKO te podpunkty:",
-    "1. **[Nazwa strategii - konkretne strike'i $ i daty YYYY-MM-DD z danych]**",
-    "   - *Dlaczego pasuje:* 1 krótkie zdanie (jak wykorzystuje ściany / IV / różnicę między datami).",
-    "   - *Scenariusz i ryzyko:* kiedy zarabia vs konkretny poziom $, gdzie teza się psuje.",
-    "2. **[Nazwa strategii - konkretne strike'i $ i daty YYYY-MM-DD z danych]**",
-    "   - *Dlaczego pasuje:* 1 krótkie zdanie.",
-    "   - *Scenariusz i ryzyko:* kiedy zarabia vs konkretny poziom $, gdzie teza się psuje.",
-    "3. **[Nazwa strategii - konkretne strike'i $ i daty YYYY-MM-DD z danych]**",
-    "   - *Dlaczego pasuje:* 1 krótkie zdanie.",
-    "   - *Scenariusz i ryzyko:* kiedy zarabia vs konkretny poziom $, gdzie teza się psuje.",
-  ];
-
-  return lines.join("\n");
+    "### 5. Top 3 Option Strategies",
+    "Select 3 structures tailored to the term structure, walls, and IV (calendars/diagonals welcome). Format each strictly as:",
+    "1. **[Strategy Name - exact strikes $ and YYYY-MM-DD expiries from data]**",
+    "   - *Thesis Fit:* 1 short sentence linking walls / IV / term slope.",
+    "   - *Payoff & Invalidation:* profit zone vs specific price $ invalidation level.",
+    "2. **[Strategy Name - exact strikes $ and YYYY-MM-DD expiries from data]**",
+    "   - *Thesis Fit:* 1 short sentence.",
+    "   - *Payoff & Invalidation:* profit zone vs invalidation level.",
+    "3. **[Strategy Name - exact strikes $ and YYYY-MM-DD expiries from data]**",
+    "   - *Thesis Fit:* 1 short sentence.",
+    "   - *Payoff & Invalidation:* profit zone vs invalidation level.",
+  ].join("\n");
 }
 
 function copyTextToClipboard(text) {
@@ -799,9 +867,10 @@ export function copyWallsAiPrompt() {
           if (dom.wallsCopyAiBtn) dom.wallsCopyAiBtn.classList.remove("is-copied");
         }, 1800);
       }
+      var langLabel = String(state.aiPromptLanguage || "en").toLowerCase() === "pl" ? "Polish" : "English";
       showBanner(
         "success",
-        "Copied Polish AI Put/Call Wall prompt to clipboard (" + dteScope + ")."
+        "Copied " + langLabel + " AI Put/Call Wall prompt to clipboard (" + dteScope + ")."
       );
     })
     .catch(function (err) {

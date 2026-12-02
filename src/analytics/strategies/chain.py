@@ -9,6 +9,8 @@ from typing import Literal
 import polars as pl
 
 from src.analytics.strategies.models import LegSide
+from src.core.time_utils import opt_float as opt_float
+from src.core.time_utils import opt_int as opt_int
 from src.storage.schema import OptionRight
 
 EntryPriceBasis = Literal["MID", "NATURAL", "AUTO_MID_LAST_CLOSE", "LAST_CLOSE_ONLY"]
@@ -37,31 +39,6 @@ class PreparedRow:
 
 
 # ------------------------------------------------------------------ Row & Quote Helpers
-def opt_float(val: object) -> float | None:
-    if val is None:
-        return None
-    try:
-        out = float(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(out) or math.isinf(out):
-        return None
-    return out
-
-
-def opt_int(val: object) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, int):
-        return val
-    if isinstance(val, (float, str)):
-        try:
-            return int(val)
-        except ValueError:
-            return None
-    return None
-
-
 def resolve_row_mid(raw: dict[str, object]) -> float:
     bid = opt_float(raw.get("bid"))
     ask = opt_float(raw.get("ask"))

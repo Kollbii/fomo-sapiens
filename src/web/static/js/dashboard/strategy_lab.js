@@ -27,16 +27,18 @@ import {
 import {
   applyPanelVisibility,
   isPanelVisible,
+  registerPanelLifecycle,
 } from "./panels.js";
 import {
+  registerCorridorStrategyHooks,
   syncCorridorWithStrategy,
 } from "./corridor.js";
 import {
   apiJson,
-} from "./network.js";
+} from "./api_client.js";
 
 // ------------------------------------------------------------------ Strategy Lab & T+n Payoff
-export function strategySortedExpiries(data) {
+function strategySortedExpiries(data) {
   return sortedChainExpiries(data);
 }
 
@@ -1210,3 +1212,23 @@ export function maybeAutoPopulateStrategy(data) {
     : "BULL_PUT_SPREAD";
   autoBuildStrategy(preset, { silent: true, autoTriggered: true });
 }
+
+registerCorridorStrategyHooks({
+  refreshLegs: refreshStrategyLegsQuotesOnly,
+  evaluateStrategy: evaluateStrategyRequest,
+});
+
+registerPanelLifecycle("strategy", {
+  onShow: function (theme, data) {
+    if (state.strategyEvaluation) {
+      renderStrategyPayoffChart(state.strategyEvaluation, theme);
+    } else if (isStrategyAutoPopulateEnabled() && data) {
+      maybeAutoPopulateStrategy(data);
+    }
+  },
+  onRender: function (theme) {
+    if (state.strategyEvaluation) {
+      renderStrategyPayoffChart(state.strategyEvaluation, theme);
+    }
+  },
+});
