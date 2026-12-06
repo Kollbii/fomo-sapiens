@@ -40,4 +40,4 @@ def quote_signature(row: CorridorQuoteRow, *, include_extended: bool = False) ->
     )
     if not include_extended:
         return base
-    return base + (row.close, row.gamma, row.theta, row.vega, row.greeks_source)
+    return (*base, row.close, row.gamma, row.theta, row.vega, row.greeks_source)

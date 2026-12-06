@@ -35,6 +35,7 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
     StorageSchemaError,
 )
+from src.core.time_utils import ensure_utc, parse_utc_iso
 from src.core.time_utils import normalize_iso_expiry as _to_iso_expiry
 from src.services.analyzer import AnalyzerService
 from src.services.paper_trades import PAPER_TRADE_ID_RE
@@ -155,7 +156,7 @@ def _build_daily_bar_cache_key(
 ) -> tuple[object, ...]:
     tracked_dir = svc.tracked_dir
     snapshot_sig = _dir_csv_sig(svc.repo.snapshots_dir / symbol)
-    tracked_sig = _dir_csv_sig(tracked_dir / symbol) if tracked_dir is not None else None
+    tracked_sig = _dir_csv_sig(tracked_dir / symbol)
     sig: tuple[object, ...] = (
         path_stat_sig(svc.repo.index_path),
         snapshot_sig,
@@ -166,7 +167,7 @@ def _build_daily_bar_cache_key(
         symbol,
         start_date.isoformat() if start_date is not None else None,
         end_date.isoformat() if end_date is not None else None,
-        str(tracked_dir) if tracked_dir is not None else None,
+        str(tracked_dir),
         sig,
     )
 
@@ -204,14 +205,10 @@ def _load_cached_daily_bars(
 
 def fmt_poland(ts: datetime) -> str:
     """Format a timestamp in Europe/Warsaw (`YYYY-MM-DD HH:MM CET`/`CEST`)."""
-    aware = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
-    return aware.astimezone(_POLAND_TZ).strftime("%Y-%m-%d %H:%M %Z")
+    return ensure_utc(ts).astimezone(_POLAND_TZ).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _parse_utc_ts(raw_ts: str) -> datetime:
-    normalized = f"{raw_ts[:-1]}+00:00" if raw_ts.endswith("Z") else raw_ts
-    parsed = datetime.fromisoformat(normalized)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+_parse_utc_ts = parse_utc_iso
 
 
 def _snapshot_in_window(
@@ -822,9 +819,7 @@ def _run_single_trade(
     )
 
     end_snapshot_id = payload.end_snapshot_id.strip() if payload.end_snapshot_id else None
-    if use_broker_anchor:
-        assert paper_trade is not None
-        assert eff_legs is not None
+    if use_broker_anchor and paper_trade is not None and eff_legs is not None:
         if payload.end_date is not None and payload.end_date < date.fromisoformat(
             paper_trade.market_date
         ):
@@ -918,7 +913,8 @@ def _run_single_trade(
         except ValueError as exc:
             raise BacktestValidationError(str(exc)) from exc
     else:
-        assert entry_snapshot_id is not None
+        if entry_snapshot_id is None:
+            raise BacktestValidationError("entry_snapshot_id is required for SINGLE_TRADE mode.")
         protected_ids = {entry_snapshot_id.strip()}
         if end_snapshot_id is not None:
             protected_ids.add(end_snapshot_id)

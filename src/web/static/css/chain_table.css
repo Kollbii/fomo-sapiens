@@ -95,7 +95,7 @@ html[data-theme="terminal"] .dte-tab-btn[aria-pressed="true"] {
 #chain-table thead tr:first-child th {
   position: sticky;
   top: 0;
-  z-index: 3;
+  z-index: var(--z-sticky-head);
   height: 31px;
   background: var(--bg-surface);
   color: var(--text-secondary);
@@ -168,7 +168,7 @@ html[data-theme="terminal"] .dte-tab-btn[aria-pressed="true"] {
 #chain-table thead tr.table-filter-row th {
   position: sticky;
   top: 31px;
-  z-index: 2;
+  z-index: var(--z-sticky-sub);
   background: var(--bg-surface);
   box-shadow: inset 0 -2px 0 var(--border-strong);
   padding: 4px 5px;

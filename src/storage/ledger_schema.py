@@ -198,8 +198,8 @@ def normalize_utc_timestamp(raw: Any) -> str:
         "%Y-%m-%d",
     ):
         try:
-            dt = datetime.strptime(cleaned, fmt)
-            return dt.replace(tzinfo=tz_info).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=tz_info)
+            return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         except ValueError:
             continue
     raise ValueError(f"unrecognized timestamp format: {raw!r}")

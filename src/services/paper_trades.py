@@ -399,12 +399,13 @@ class PaperTradeService:
             )
             return None
 
-        leg_counts = [max(1, int(round(abs(op.quantity)))) for op in group]
+        leg_counts = [max(1, round(abs(op.quantity))) for op in group]
         trade_qty = max(1, math.gcd(*leg_counts))
         trade_legs: list[PaperTradeLeg] = []
         try:
             for op, count_i in zip(group, leg_counts, strict=True):
-                assert op.expiry is not None and op.strike is not None and op.right is not None
+                if op.expiry is None or op.strike is None or op.right is None:
+                    raise ValueError("Open option position missing expiry, strike, or right.")
                 avg_px = float(op.avg_cost_price)
                 entry_px = max(0.0, round(avg_px, 4)) if math.isfinite(avg_px) else None
                 trade_legs.append(
@@ -452,7 +453,7 @@ class PaperTradeService:
             created_from_snapshot_id = None
 
         entry_net_cash = round(-sum(float(op.cost_basis_ex_fee) for op in group), 2) or 0.0
-        digest = hashlib.sha1(f"{symbol}:{group_key}".encode()).hexdigest()[:8]
+        digest = hashlib.sha256(f"{symbol}:{group_key}".encode()).hexdigest()[:8]
         trade_id = f"{symbol}-{market_date.replace('-', '')}-{digest}"
 
         try:

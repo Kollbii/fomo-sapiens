@@ -109,7 +109,7 @@ def _max_losing_streak_p95(boot_pnls: FloatArray) -> int:
         col_loss = loss_mask[:, col]
         cur = np.where(col_loss, cur + 1, 0)
         best = np.maximum(best, cur)
-    return int(round(float(np.percentile(best, 95.0))))
+    return round(float(np.percentile(best, 95.0)))
 
 
 def run_monte_carlo_analysis(

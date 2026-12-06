@@ -7,7 +7,7 @@ Coding agents must enforce strict boundaries between the 6 layers in `src/` (enf
     services -> {core, storage, broker, analytics}
     web -> {core, services}            main.py (composition root) -> anything
 
-1. **`src/core/`:** Pure configuration (`config.py`), domain exceptions (`exceptions.py`), security guards (`security.py`), NYSE trading calendar (`calendar.py`), and shared UTC/ET time formatting helpers (`time_utils.py`). Imports only `src.core`.
+1. **`src/core/`:** Pure configuration (`config.py`), domain exceptions (`exceptions.py`), secret redaction & client-safe notice sanitization (`redaction.py`), security guards (`security.py`), NYSE trading calendar (`calendar.py`), and shared UTC/ET timestamp parsing (`parse_utc_iso`, `try_parse_utc_iso`, `ensure_utc`, `utc_now_iso`, `today_et`), ISO expiry normalization, and scalar coercion helpers (`time_utils.py`). Imports only `src.core`.
 2. **`src/storage/`:** Schema definitions (`schema.py`, incl. shared domain literals `GreeksSource`, `OptionRight`, `WallBasis`, `SpotSource`; plus `ledger_schema.py` execution/position models), snapshot usability (`quality.py`), daily-bar selector (`backtest_store.py`), and CSV/JSON/logo persistence (`_atomic.py`, `csv_repository.py`, `paper_trade_store.py`, `ledger_repository.py`, `watchlist_store.py`, `logo_store.py`). Must never import `ib_async` or `fastapi`.
 3. **`src/broker/`:** `ib-async` socket management, contract qualification, paged/exact-leg fetching, raw tick parsing, corridor subscriptions and the screener live leg stream (`live_legs.py`), shared paced ticker cancellation (`_stream_utils.py`), Flex Web Service v3 (`flex.py`), and opt-in scoped ledger sync (`ledger_sync.py`). Never imports `analytics`, `services`, or `fastapi`: wall anchors (`WallAnchors`) are passed in and Greeks fallback is injected (`GreeksFallback` protocol).
 4. **`src/analytics/`:** Pure, deterministic quantitative functions operating on `polars.DataFrame` inputs and returning typed Pydantic/dict payloads or `polars.DataFrame` outputs (`bsm_fallback.py`, `walls.py`, `anomalies.py`, `term_greeks.py`, `strategies/`, `ledger/`, `backtest/`). Zero network or disk I/O; may import `src.storage.{schema,ledger_schema,quality,backtest_store}` types/pure helpers only.
@@ -16,9 +16,10 @@ Coding agents must enforce strict boundaries between the 6 layers in `src/` (enf
 
 ---
 
-## 2. Strict Typing & Validation Rules
+## 2. Strict Typing, Linting & Validation Rules
 - **Python 3.11+ Type Hints:** Every function, method, and coroutine across `src/` and `tests/` MUST have explicit parameter and return type annotations.
-- **Mypy Strict Mode:** `mypy src tests --strict` must pass with 0 errors. Avoid `Any`; use `TypedDict`, `Protocol`, or `pydantic.BaseModel` for structured payloads.
+- **Mypy Strict Mode (`[tool.mypy]` in `pyproject.toml`):** `mypy src tests scripts` runs with `strict = true`, `plugins = ["pydantic.mypy"]`, `warn_unreachable = true`, and `enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]` and must pass with 0 errors. Avoid `Any`; use `TypedDict`, `Protocol`, or `pydantic.BaseModel` for structured payloads.
+- **Ruff Linting & Complexity (`[tool.ruff.lint]` in `pyproject.toml`):** Enforces `select = ["E", "F", "I", "B", "UP", "N", "SIM", "ASYNC", "RUF", "DTZ", "PT", "S", "T20", "C90"]`, `[tool.ruff.lint.mccabe] max-complexity = 25`, and `[tool.ruff.lint.flake8-bugbear] extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Body", "fastapi.File"]` (with scoped `per-file-ignores` for `tests/`, `scripts/`, and documented legacy high-complexity modules).
 - **Dataframes:** Use `polars.DataFrame` and `polars.LazyFrame` exclusively. Do not convert to `pandas`.
 
 ---
@@ -36,13 +37,13 @@ Coding agents must enforce strict boundaries between the 6 layers in `src/` (enf
 ### 4.0 Test Layout & Shared Helpers
 - **`tests/support/`** — import-only helpers (never duplicate them in test files):
   - `aio.py`: `run_coro` (socket-free `send(None)` coroutine driver), `run_virtual_loop` / `VirtualEventLoop` (deterministic virtual-clock loop when code needs `asyncio.get_running_loop()`), `noop_sleep` (inject instead of `asyncio.sleep`).
-  - `ib_fakes.py`: `FakeEvent` (`eventkit.Event` stand-in with `+=` / `emit`). Test-specific `IB` mocks stay in their test module.
+  - `ib_fakes.py`: `FakeEvent` (`eventkit.Event` stand-in with `+=` / `emit`), `FakeChainIB`, `FakeLedgerIB`, and `make_flex_client` (unified across unit and integration suites).
   - `factories.py`: shared snapshot DataFrame/CSV test factories (`write_synthetic_snapshot`, etc.).
-- **`tests/unit/_js_dom_harness.py`** — shared Node ES-module DOM/localStorage/document stub harness imported by `tests/unit/test_*_js.py`.
+- **`tests/unit/_js_dom_harness.py` & `tests/unit/_js_dom_harness.mjs`** — shared Node ES-module DOM/EventSource/Plotly stub harness (`_js_dom_harness.py` executes `_js_dom_harness.mjs` via `HARNESS_MJS_PATH`) imported by `tests/unit/test_*_js.py`.
 - **`tests/conftest.py`** — lifecycle fixtures only: `fixtures_dir`, `fixture_repo` (tmp `CSVRepository` seeded with a *copy* of the golden snapshots and a rebuilt index).
 - **`tests/fixtures/snapshots/{TICKER}/{SNAPSHOT_ID}.csv`** — committed golden Mode 1 archives. Never edit them to make a test pass: if a schema change can no longer read them, existing user archives break too (add a migration or a new fixture instead).
-- Tests never open sockets or real sleeps; inject `noop_sleep`, fixed clocks, and fake `IB` factories.
-- Commands: `make test` (unit + integration, excluding `tests/e2e/`), `make e2e` (`tests/e2e/`), `make coverage` (`pytest-cov`, branch coverage over `src/`, report only), `make js-check` (`scripts/js_check.py`: ES-module graph + unimported sibling call check + `node --check`; syntax parse skipped when Node.js is absent unless `--strict`), `make check` (`lint`, `typecheck`, `security-guard`, `js-check`, `agents-check`, `test`, and `e2e`).
+- Tests never open sockets or real sleeps; inject `noop_sleep`, fixed clocks, and fake `IB` factories. Pytest enforces `addopts = "--strict-markers --strict-config"` (`[tool.pytest.ini_options]`).
+- Commands & CI (`.github/workflows/ci.yml`): `make test` (unit + integration, excluding `tests/e2e/`), `make e2e` (`tests/e2e/`), `make coverage` (`pytest-cov`, branch coverage over `src/` enforcing `[tool.coverage.report] fail_under = 80`), `make js-check` (`scripts/js_check.py`: ES-module graph + unimported sibling call check + `node --check`; syntax parse skipped when Node.js is absent unless `--strict`), `make check` (`lint`, `typecheck`, `security-guard`, `js-check`, `agents-check`, `test`, and `e2e`). `.github/workflows/ci.yml` runs `make check`, `uv run --no-sync python scripts/js_check.py --strict`, and `make coverage` on every push and pull request.
 
 ### 4.0.1 Module Size & Frontend Module Rules
 - Keep source files focused (guideline: `< ~800` lines). When a module grows past that, split it along responsibility seams into a package (e.g. `src/broker/corridor/`, `src/analytics/strategies/`, `src/services/schemas/`) whose `__init__.py` re-exports the public API with `__all__`; cross-module helpers drop the leading underscore.

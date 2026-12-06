@@ -36,7 +36,6 @@ import {
   togglePaperTradesDrawer,
 } from "./backtest_paper.js";
 import {
-  SENSITIVITY_PARAM_LABELS,
   applySensitivityCellToSystematic,
   buildSharedBacktestConfig,
   serializeLegsForRequest,
@@ -57,9 +56,6 @@ import {
 } from "./backtest_robustness.js";
 
 export {
-  SENSITIVITY_PARAM_LABELS,
-  applySensitivityCellToSystematic,
-  buildSharedBacktestConfig,
   syncBacktestControlVisibility,
   syncCapitalAdequacyHint,
 };

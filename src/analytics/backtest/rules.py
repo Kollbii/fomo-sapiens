@@ -6,19 +6,34 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 import polars as pl
 
-if TYPE_CHECKING:
-    from src.analytics.backtest.fast_cache import FastBarCache
-
+from src.analytics.backtest._quote_ops import (
+    TARGET_DTE_CENTER as TARGET_DTE_CENTER,
+)
+from src.analytics.backtest._quote_ops import (
+    EntryScopeTuple,
+    build_entry_scope_uncached,
+    pick_front_expiry,
+)
+from src.analytics.backtest._quote_ops import (
+    enrich_filtered_greeks as enrich_filtered_greeks,
+)
+from src.analytics.backtest._quote_ops import (
+    filter_df_for_dte_window as filter_df_for_dte_window,
+)
+from src.analytics.backtest._quote_ops import (
+    resolve_row_prices as resolve_row_prices,
+)
 from src.analytics.backtest.context import (
     BarContext,
     clean_positive_price,
     extract_bar_context,
     is_leg_settled,
 )
+from src.analytics.backtest.fast_cache import FastBarCache
 from src.analytics.backtest.models import (
     FLAG_BROKER_FILL_ENTRY,
     FLAG_LEG_FALLBACK_PRICE,
@@ -32,13 +47,18 @@ from src.analytics.backtest.models import (
     WheelPhase,
     deduplicate_flags,
 )
+from src.analytics.backtest.models import (
+    BrokerFillAnchor as BrokerFillAnchor,
+)
+from src.analytics.backtest.models import (
+    EntryBuildResult as EntryBuildResult,
+)
+from src.analytics.backtest.models import (
+    EvaluatedStepData as EvaluatedStepData,
+)
 from src.analytics.backtest.pricing import (
-    EvaluatedStepData,
-    enrich_filtered_greeks,
     evaluate_trade_step_on_bar,
-    filter_df_for_dte_window,
     lookup_legs_on_bar,
-    resolve_row_prices,
 )
 from src.analytics.strategies.builders import StrategyFilterError, find_wall_for_expiry
 from src.analytics.strategies.chain import (
@@ -54,40 +74,12 @@ from src.analytics.strategies.models import (
     StrategyKind,
     StrategyLegInput,
 )
-from src.analytics.walls import ChainWallsReport, compute_walls
+from src.analytics.walls import compute_walls
 from src.core.exceptions import BacktestValidationError
 from src.storage.backtest_store import DailyChainBar
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight
 
 DENOM_EPS: Final = 1e-9
-TARGET_DTE_CENTER: Final = 38
-
-
-@dataclass(frozen=True)
-class BrokerFillAnchor:
-    """Entry cash and fill-price anchor for replaying an already-opened position."""
-
-    entry_date: str
-    entry_ts_utc: str
-    entry_snapshot_id: str
-    entry_net_cash_dollars: float
-    leg_entry_prices: Sequence[float | None] = ()
-
-
-@dataclass(frozen=True)
-class EntryBuildResult:
-    """Validated entry legs, cash/risk baselines, and day-0 step evaluation."""
-
-    legs: list[EvaluatedLeg]
-    entry_cash_mid_dollars: float
-    entry_cash_natural_dollars: float
-    entry_basis_dollars: float
-    max_profit_dollars: float | None
-    max_loss_dollars: float | None
-    max_loss_unbounded: bool
-    initial_step: EvaluatedStepData
-    selection_notes: list[str]
-    flags: list[str]
 
 
 @dataclass
@@ -419,20 +411,6 @@ def build_broker_fill_entry(
     )
 
 
-def _pick_front_expiry(df: pl.DataFrame, *, target_dte_min: int, target_dte_max: int) -> str:
-    target_center = (
-        float(TARGET_DTE_CENTER)
-        if target_dte_min <= TARGET_DTE_CENTER <= target_dte_max
-        else 0.5 * float(target_dte_min + target_dte_max)
-    )
-    exp_rows = df.select(["expiry", "dte"]).unique(subset=["expiry"]).iter_rows(named=True)
-    best = min(
-        exp_rows,
-        key=lambda r: (abs(float(r["dte"]) - target_center), int(r["dte"]), str(r["expiry"])),
-    )
-    return str(best["expiry"])
-
-
 def _fail_or_skip(
     msg: str, *, raise_on_error: bool, skip_reason: str
 ) -> tuple[None, list[str], str]:
@@ -630,14 +608,20 @@ def _rank_short_candidates_for_mode(
     return sorted(candidates, key=_delta_key)
 
 
-def _resolve_empty_scope_outcome(
+def _empty_scope_failure(
     bar: DailyChainBar,
     config: BacktestConfig,
     *,
+    skip_reason: str | None,
     raise_on_error: bool,
 ) -> tuple[None, list[str], str]:
-    front_df = filter_df_for_dte_window(bar.df, config.target_dte_min, config.target_dte_max)
-    if front_df.height == 0:
+    if skip_reason == "EMPTY_CHAIN":
+        return _fail_or_skip(
+            f"Skipped entry on {bar.market_date}: empty option chain.",
+            raise_on_error=raise_on_error,
+            skip_reason="EMPTY_CHAIN",
+        )
+    if skip_reason == "NO_EXPIRY_IN_DTE_WINDOW":
         return _fail_or_skip(
             f"Skipped entry on {bar.market_date}: no contracts in "
             f"[{config.target_dte_min}, {config.target_dte_max}] DTE.",
@@ -651,6 +635,17 @@ def _resolve_empty_scope_outcome(
     )
 
 
+def _resolve_empty_scope_outcome(
+    bar: DailyChainBar,
+    config: BacktestConfig,
+    *,
+    raise_on_error: bool,
+) -> tuple[None, list[str], str]:
+    front_df = filter_df_for_dte_window(bar.df, config.target_dte_min, config.target_dte_max)
+    reason = "NO_EXPIRY_IN_DTE_WINDOW" if front_df.height == 0 else "ALREADY_SETTLED"
+    return _empty_scope_failure(bar, config, skip_reason=reason, raise_on_error=raise_on_error)
+
+
 def _prepare_entry_scope(
     bar: DailyChainBar,
     config: BacktestConfig,
@@ -659,11 +654,7 @@ def _prepare_entry_scope(
     raise_on_error: bool,
     fast_cache: FastBarCache | None,
     bar_idx: int | None,
-) -> tuple[
-    tuple[str, pl.DataFrame, ChainWallsReport, str, float, list[PreparedRow]] | None,
-    list[str],
-    str | None,
-]:
+) -> tuple[EntryScopeTuple | None, list[str], str | None]:
     if fast_cache is not None and bar_idx is not None:
         scope = fast_cache.get_entry_scope(
             bar_idx,
@@ -680,51 +671,20 @@ def _prepare_entry_scope(
             return None, notes, skip_reason
         return scope, [], None
 
-    front_df = filter_df_for_dte_window(bar.df, config.target_dte_min, config.target_dte_max)
-    if front_df.height == 0:
-        _, notes, skip_reason = _fail_or_skip(
-            f"Skipped entry on {bar.market_date}: no contracts in "
-            f"[{config.target_dte_min}, {config.target_dte_max}] DTE.",
-            raise_on_error=raise_on_error,
-            skip_reason="NO_EXPIRY_IN_DTE_WINDOW",
-        )
-        return None, notes, skip_reason
-    unsettled_front = [
-        str(exp)
-        for exp in front_df["expiry"].unique().to_list()
-        if not is_leg_settled(str(exp), bar.ts_utc)
-    ]
-    if not unsettled_front:
-        _, notes, skip_reason = _fail_or_skip(
-            f"Skipped entry on {bar.market_date}: "
-            "selected expiry already reached settlement cutoff.",
-            raise_on_error=raise_on_error,
-            skip_reason="ALREADY_SETTLED",
-        )
-        return None, notes, skip_reason
-
-    front_df = front_df.filter(pl.col("expiry").is_in(unsettled_front))
-    front_expiry = _pick_front_expiry(
-        front_df,
-        target_dte_min=config.target_dte_min,
-        target_dte_max=config.target_dte_max,
+    scope_val, scope_skip = build_entry_scope_uncached(
+        bar,
+        dte_min=config.target_dte_min,
+        dte_max=config.target_dte_max,
+        risk_free_rate=config.risk_free_rate,
+        walls_top_n=config.walls_top_n,
+        is_diagonal=is_diagonal,
     )
-    if is_diagonal:
-        raw_scope = filter_df_for_dte_window(
-            bar.df, config.target_dte_min, max(config.target_dte_max, 120)
+    if scope_val is None:
+        _, notes, resolved_reason = _empty_scope_failure(
+            bar, config, skip_reason=scope_skip, raise_on_error=raise_on_error
         )
-        unsettled_scope = [
-            str(exp)
-            for exp in raw_scope["expiry"].unique().to_list()
-            if not is_leg_settled(str(exp), bar.ts_utc)
-        ]
-        scope_df = raw_scope.filter(pl.col("expiry").is_in(unsettled_scope))
-    else:
-        scope_df = front_df
-    enriched_df = enrich_filtered_greeks(scope_df, risk_free_rate=config.risk_free_rate)
-    walls = compute_walls(enriched_df, top_n=config.walls_top_n)
-    und, df_spot, all_rows = prepare_rows(enriched_df)
-    return (front_expiry, enriched_df, walls, und, df_spot, all_rows), [], None
+        return None, notes, resolved_reason
+    return scope_val, [], None
 
 
 def select_short_option_candidate(
@@ -935,7 +895,7 @@ def find_defensive_roll_candidate(
     if scoped_df.height == 0:
         return None
 
-    target_expiry = _pick_front_expiry(
+    target_expiry = pick_front_expiry(
         scoped_df,
         target_dte_min=config.target_dte_min,
         target_dte_max=config.target_dte_max,
@@ -1388,10 +1348,11 @@ def _build_entry_candidate_uncached(
 ) -> tuple[EntryBuildResult | None, list[str], str | None]:
     if legs is None and is_wheel_or_cc:
         right: OptionRight = "C" if right_is_call else "P"
-        assert eff_basis is not None or not right_is_call
+        if right_is_call and eff_basis is None:
+            raise BacktestValidationError("Covered Call / Wheel CC leg requires stock_cost_basis.")
         min_call_strike = (
             resolve_min_call_strike(config, eff_basis, cycle_credits_per_share)
-            if right == "C"
+            if (right == "C" and eff_basis is not None)
             else None
         )
         cc_min_credit = (

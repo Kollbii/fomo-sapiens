@@ -12,7 +12,6 @@ import {
   syncAutoFollowOptionLabels,
   syncPullScopeSummary,
   themeVars,
-  updateThemeToggleLabel,
   writePref,
   writeTickerPullPrefs,
 } from "./helpers.js";
@@ -25,7 +24,6 @@ import {
 import {
   ensurePanelVisible,
   isPanelVisible,
-  renderAllCharts,
 } from "./panels.js";
 import {
   TABLE_COLUMN_BY_KEY,
@@ -85,11 +83,13 @@ import {
 } from "./watchlist.js";
 import {
   bindBacktestEvents,
-  rerenderBacktestChartOnTheme,
 } from "./backtest.js";
 import {
   wireWorkspaceControls,
 } from "./workspace.js";
+import {
+  applyThemeChoice,
+} from "./settings_drawer.js";
 
 // ------------------------------------------------------------------ Event Bindings
 function scrollElIntoView(el) {
@@ -156,19 +156,7 @@ export function bindEvents() {
   }
   if (dom.themeToggle) {
     dom.themeToggle.addEventListener("click", function () {
-      var next = currentTheme() === "terminal" ? "print" : "terminal";
-      document.documentElement.setAttribute("data-theme", next);
-      writePref("ibkr_options_theme", next);
-      updateUiSettings({ theme: next });
-      document.dispatchEvent(new CustomEvent("ibkr:theme-changed", { detail: { theme: next } }));
-      updateThemeToggleLabel();
-      if (state.chainData) {
-        renderAllCharts(state.chainData);
-      }
-      if (state.ledgerData && state.ledgerData.report && isPanelVisible("trade_ledger")) {
-        renderLedgerChart(state.ledgerData.report, themeVars());
-      }
-      rerenderBacktestChartOnTheme();
+      applyThemeChoice(currentTheme() === "terminal" ? "print" : "terminal");
     });
   }
   wireSnapshotPicker();

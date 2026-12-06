@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
-from typing import Any, Final, Literal
+from typing import Any, Literal
 
 from src.core.config import LedgerSettings
 from src.core.exceptions import (
@@ -24,6 +24,15 @@ from src.core.exceptions import (
 )
 from src.core.exceptions import (
     FlexServiceError as FlexServiceError,
+)
+from src.core.redaction import (
+    MAX_SAFE_MESSAGE_CHARS as MAX_SAFE_MESSAGE_CHARS,
+)
+from src.core.redaction import (
+    redact_flex_secrets as redact_flex_secrets,
+)
+from src.core.redaction import (
+    sanitize_client_notice as sanitize_client_notice,
 )
 from src.storage.ledger_schema import (
     LedgerAssetClass,
@@ -84,20 +93,6 @@ _ISO_OPT_RE = re.compile(
 _FX_PAIR_RE = re.compile(r"^[A-Z]{3}\.[A-Z]{3}$", re.IGNORECASE)
 _LIFECYCLE_EVENTS: frozenset[str] = frozenset({"EXPIRED", "ASSIGNED", "EXERCISED"})
 
-_TOKEN_QUERY_RE = re.compile(r"([?&]t=)[^&\s\"'>]+", re.IGNORECASE)
-_ACCT_TAG_RE = re.compile(
-    r"(<(?:acctId|accountId|acctCode)>\s*)[^<]+(\s*</(?:acctId|accountId|acctCode)>)",
-    re.IGNORECASE,
-)
-_ACCT_QUOTED_RE = re.compile(
-    r"\b(acctId|accountId|acctCode|account|ClientAccountID)(\s*[:=]\s*)([\"'])[^\"']*\3",
-    re.IGNORECASE,
-)
-_ACCT_ATTR_RE = re.compile(
-    r"\b(acctId|accountId|acctCode|account|ClientAccountID)(\s*[:=]\s*)([^\s,;>\"']+)",
-    re.IGNORECASE,
-)
-
 _SUMMARY_DETAIL_LEVELS: frozenset[str] = frozenset(
     {
         "SYMBOL_SUMMARY",
@@ -113,63 +108,20 @@ _SUMMARY_DETAIL_LEVELS: frozenset[str] = frozenset(
 )
 
 
-def redact_flex_secrets(text: str, token: str | None = None) -> str:
-    """Redact Flex tokens (`t=...`) and account IDs from logs and error messages."""
-    redacted = _TOKEN_QUERY_RE.sub(r"\1[REDACTED]", text)
-    redacted = _ACCT_TAG_RE.sub(r"\1[REDACTED]\2", redacted)
-    redacted = _ACCT_QUOTED_RE.sub(r"\1\2\3[REDACTED]\3", redacted)
-    redacted = _ACCT_ATTR_RE.sub(r"\1\2[REDACTED]", redacted)
-    if token:
-        cleaned = token.strip()
-        if cleaned:
-            redacted = redacted.replace(cleaned, "[REDACTED]")
-    return redacted
-
-
-MAX_SAFE_MESSAGE_CHARS: Final = 300
-_TRACEBACK_RE: Final = re.compile(
-    r"\bTraceback\s*\(most recent call last\):.*", re.IGNORECASE | re.DOTALL
-)
-_TOKEN_KV_QUOTED_RE: Final = re.compile(
-    r"\b(token|api_?key|secret|password|authorization)(\s*[:=]\s*)([\"'])[^\"']*\3",
-    re.IGNORECASE,
-)
-_TOKEN_KV_RE: Final = re.compile(
-    r"\b(token|api_?key|secret|password|authorization)(\s*[:=]\s*)([^\s,;>\"']+)",
-    re.IGNORECASE,
-)
-_BARE_IBKR_ACCT_RE: Final = re.compile(r"\b(?:DU|DF|U)\d{5,10}\b")
-_CONTROL_RE: Final = re.compile(r"[\x00-\x1f\x7f]+")
-_SPACE_RE: Final = re.compile(r"\s+")
-
-
-def sanitize_client_notice(text: str, *, max_chars: int = MAX_SAFE_MESSAGE_CHARS) -> str:
-    """Redact secrets/account IDs, strip tracebacks/controls, flatten to 1 line, and cap length."""
-    cleaned = _TRACEBACK_RE.sub("[REDACTED_TRACEBACK]", text)
-    cleaned = redact_flex_secrets(cleaned)
-    cleaned = _TOKEN_KV_QUOTED_RE.sub(r"\1\2\3[REDACTED]\3", cleaned)
-    cleaned = _TOKEN_KV_RE.sub(r"\1\2[REDACTED]", cleaned)
-    cleaned = _BARE_IBKR_ACCT_RE.sub("[REDACTED]", cleaned)
-    flat = _SPACE_RE.sub(" ", _CONTROL_RE.sub(" ", cleaned)).strip()
-    if len(flat) > max_chars:
-        flat = flat[: max_chars - 3].rstrip() + "..."
-    return flat
-
-
 async def _default_http_fetch(url: str, *, timeout_sec: float = 20.0) -> bytes:
     """Non-blocking stdlib HTTPS GET executed via `asyncio.to_thread`."""
     if not url.startswith("https://"):
         raise FlexServiceError("Flex Web Service URL must use HTTPS")
 
     def _sync_get() -> bytes:
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310 - HTTPS scheme verified above
             url,
             headers={
                 "User-Agent": "IBKR-Options-Analyzer/1.0",
                 "Accept": "application/xml,text/csv",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310 - HTTPS-only
             data: bytes = resp.read()
             return data
 
@@ -222,8 +174,11 @@ def _parse_statement_response(raw_bytes: bytes, token: str | None = None) -> ET.
     stripped = raw_bytes.lstrip()
     if not stripped.startswith(b"<"):
         return None
+    lowered = stripped.lower()
+    if b"<!doctype" in lowered or b"<!entity" in lowered:
+        raise FlexServiceError("Invalid XML from IBKR Flex Web Service: DTD/ENTITY disallowed")
     try:
-        root = ET.fromstring(stripped)
+        root = ET.fromstring(stripped)  # noqa: S314 - DTD/ENTITY rejected above; defusedxml absent
     except ET.ParseError as exc:
         raise FlexServiceError(
             redact_flex_secrets(f"Invalid XML from IBKR Flex Web Service: {exc}", token)
@@ -362,7 +317,7 @@ def parse_option_symbol(symbol: str) -> tuple[str, str, float, Literal["C", "P"]
         und_raw, yymmdd, right, strike_raw = m_occ.groups()
         expiry = f"20{yymmdd}"
         try:
-            datetime.strptime(expiry, "%Y%m%d")
+            date(int(expiry[:4]), int(expiry[4:6]), int(expiry[6:8]))
         except ValueError:
             return None
         right_norm: Literal["C", "P"] = "C" if right == "C" else "P"
@@ -805,10 +760,14 @@ def parse_flex_xml(
 ) -> tuple[list[LedgerExecutionRow], list[LedgerPositionRow]]:
     """Parse IBKR Flex XML (`Trade`, `TradeConfirm`, `OptionEAE`, `OpenPosition`) for OPT/STK."""
     raw = xml_bytes.encode("utf-8") if isinstance(xml_bytes, str) else xml_bytes
-    if not raw.strip():
+    stripped = raw.lstrip()
+    if not stripped:
         raise StorageSchemaError("Empty Flex XML payload")
+    lowered = stripped.lower()
+    if b"<!doctype" in lowered or b"<!entity" in lowered:
+        raise StorageSchemaError("Malformed Flex XML payload: DTD/ENTITY disallowed")
     try:
-        root = ET.fromstring(raw.lstrip())
+        root = ET.fromstring(stripped)  # noqa: S314 - DTD/ENTITY rejected above; defusedxml absent
     except ET.ParseError as exc:
         raise StorageSchemaError(redact_flex_secrets(f"Malformed Flex XML payload: {exc}")) from exc
 
@@ -922,7 +881,7 @@ def _parse_period_end_date(period_text: str) -> str | None:
         pass
     for fmt in ("%B %d, %Y", "%b %d, %Y"):
         try:
-            dt = datetime.strptime(candidate, fmt)
+            dt = datetime.strptime(candidate, fmt).replace(tzinfo=UTC)
             return dt.strftime("%Y-%m-%dT00:00:00Z")
         except ValueError:
             continue

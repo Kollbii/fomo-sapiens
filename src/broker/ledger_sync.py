@@ -15,6 +15,7 @@ from src.broker.corridor.lines import BurstPacer
 from src.broker.corridor.quotes import compute_mid
 from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.core.exceptions import ConfigurationError, PacingViolationError
+from src.core.time_utils import parse_utc_iso
 from src.storage.ledger_schema import (
     LedgerEventCode,
     LedgerExecutionRow,
@@ -259,8 +260,8 @@ _EXPECTED_LIFECYCLE_STK_SIDE: dict[tuple[str, str], LedgerSide] = {
 def _parse_utc_iso_dt(ts: str) -> datetime:
     text = ts.strip()
     if text.endswith("Z"):
-        return datetime.fromisoformat(text[:-1] + "+00:00").astimezone(UTC)
-    return datetime.fromisoformat(normalize_utc_timestamp(text)[:-1] + "+00:00").astimezone(UTC)
+        return parse_utc_iso(text)
+    return parse_utc_iso(normalize_utc_timestamp(text))
 
 
 def _tag_gateway_lifecycle_events(

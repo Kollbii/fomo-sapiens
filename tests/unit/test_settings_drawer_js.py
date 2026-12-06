@@ -7,23 +7,8 @@ from typing import Any
 from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_PREAMBLE = """
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.setAttribute("data-theme", "print");
 htmlEl.setAttribute("data-workspace-mode", "screener");
 htmlEl.setAttribute("data-show-kpi-strip", "false");
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const byId = {};
-function makeEl(tag, id, cls = "") {
-  const el = new FakeNode(tag, id);
-  if (cls) el.className = cls;
-  if (id) byId[id] = el;
-  bodyEl.appendChild(el);
-  return el;
-}
 
 const gearBtn = makeEl("button", "settings-gear-btn");
 const backdrop = makeEl("div", "settings-backdrop");
@@ -161,31 +146,8 @@ bootstrapScript.textContent = JSON.stringify({
   riskFreeRate: 0.0425,
 });
 
-globalThis.window = {
-  localStorage: {
-    getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
-    setItem(k, v) { store[k] = String(v); },
-    removeItem(k) { delete store[k]; },
-  },
-  Plotly: { react() {}, purge() {}, Plots: { resize() {} } },
-  fetch: async () => ({ ok: true, status: 200, text: async () => "{}" }),
-  setTimeout: (fn) => { fn(); return 1; },
-  clearTimeout() {},
-  requestAnimationFrame: (fn) => fn(),
-};
-
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  activeElement: gearBtn,
-  getElementById(id) { return byId[id] || null; },
-  querySelector(sel) { return docNode.querySelector(sel); },
-  querySelectorAll(sel) { return docNode.querySelectorAll(sel); },
-  createElement(tag) { return new FakeNode(tag); },
-  addEventListener(type, fn) { docNode.addEventListener(type, fn); },
-  removeEventListener(type, fn) { docNode.removeEventListener(type, fn); },
-  dispatchEvent(ev) { return docNode.dispatchEvent(ev); },
-};
+domEnv.setSyncTimeout(true);
+globalThis.document.activeElement = gearBtn;
 """
 
 

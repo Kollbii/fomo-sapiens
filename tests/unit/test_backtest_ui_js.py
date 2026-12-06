@@ -7,21 +7,6 @@ from typing import Any
 from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.getAttribute = () => "print";
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const elementsById = {};
-function makeEl(tag, id) {
-  const el = new FakeNode(tag, id);
-  elementsById[id] = el;
-  bodyEl.appendChild(el);
-  return el;
-}
-
 const btCard = makeEl("article", "backtest-card");
 btCard.setAttribute("data-panel-id", "backtest");
 makeEl("span", "backtest-status-badge");
@@ -170,65 +155,6 @@ makeEl("div", "bt-rob-mc-fan-chart");
 makeEl("span", "bt-rob-mc-dd-chart-title");
 makeEl("div", "bt-rob-mc-dd-chart");
 makeEl("table", "bt-rob-mc-slippage-table");
-
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  getElementById(id) {
-    return elementsById[id] || null;
-  },
-  querySelector(sel) {
-    return docNode.querySelector(sel);
-  },
-  querySelectorAll(sel) {
-    return docNode.querySelectorAll(sel);
-  },
-  createElement(tag) {
-    return new FakeNode(tag);
-  },
-  addEventListener(type, fn) {
-    docNode.addEventListener(type, fn);
-  },
-  removeEventListener(type, fn) {
-    docNode.removeEventListener(type, fn);
-  },
-  dispatchEvent(ev) {
-    return docNode.dispatchEvent(ev);
-  },
-};
-
-globalThis.window = {
-  location: { reload() {} },
-  Plotly: {
-    react() {},
-    purge() {},
-    Plots: { resize() {} },
-  },
-  localStorage: {
-    getItem(k) {
-      return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
-    },
-    setItem(k, v) {
-      store[k] = String(v);
-    },
-    removeItem(k) {
-      delete store[k];
-    },
-  },
-  getComputedStyle() {
-    return { getPropertyValue: () => "#111111" };
-  },
-  fetch(url, init) {
-    return nextFetchImpl(url, init);
-  },
-  addEventListener() {},
-  removeEventListener() {},
-  requestAnimationFrame(cb) {
-    cb(16);
-    return 1;
-  },
-  cancelAnimationFrame() {},
-};
 """
 
 

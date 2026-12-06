@@ -168,6 +168,9 @@ class _Batch:
     def count(self, state: BatchTickerState) -> int:
         return sum(1 for item in self.items if item.state == state)
 
+    def should_stop(self) -> bool:
+        return self.cancel_requested or self.aborted
+
     def to_status(self) -> BatchRefreshStatus:
         return BatchRefreshStatus(
             batch_id=self.batch_id,
@@ -400,11 +403,11 @@ class BatchRefreshService:
                 )
             total = len(batch.items)
             for position, item in enumerate(batch.items, start=1):
-                if batch.cancel_requested or batch.aborted:
+                if batch.should_stop():
                     break
                 if position > 1:
                     await self._wait_inter_ticker_cooldown(batch)
-                    if batch.cancel_requested or batch.aborted:
+                    if batch.should_stop():
                         break
                 await self._run_item(batch, item, position, total)
         finally:

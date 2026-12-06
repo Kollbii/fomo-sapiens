@@ -500,8 +500,9 @@ def test_corridor_stream_gateway_timeout_emits_gateway_timeout_error() -> None:
             return False
 
     async def _gen(exc: Exception) -> AsyncIterator[Any]:
+        for _ in ():
+            yield
         raise exc
-        yield  # pragma: no cover
 
     class _Svc:
         settings = Settings()
@@ -550,8 +551,9 @@ def test_corridor_stream_sanitizes_unexpected_error_and_priority_legs_returns_in
             return False
 
     async def _boom_gen() -> AsyncIterator[Any]:
+        for _ in ():
+            yield
         raise RuntimeError("SECRET_TOKEN=xyz123 C:\\Users\\leak")
-        yield  # pragma: no cover
 
     class _BoomSvc:
         settings = Settings()

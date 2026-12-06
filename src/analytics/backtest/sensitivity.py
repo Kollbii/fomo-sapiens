@@ -134,7 +134,7 @@ def _format_axis_label(param: SensitivityAxisParam, val: float | str) -> str:
     if param == "dte_bucket":
         return f"{val}d"
     if param == "exit_dte":
-        return f"{int(round(float(val)))}d"
+        return f"{round(float(val))}d"
     if param == "target_delta":
         return f"{float(val):.2f}"
     if param == "min_entry_credit_dollars":
@@ -154,7 +154,7 @@ def _param_update_dict(param: SensitivityAxisParam, val: float | str) -> dict[st
     if param == "stop_loss_pct":
         return {"stop_loss_pct": None if num <= 0.0 else min(2000.0, num)}
     if param == "exit_dte":
-        return {"exit_dte": max(0, min(120, int(round(num))))}
+        return {"exit_dte": max(0, min(120, round(num)))}
     if param == "target_delta":
         return {"strike_selection_mode": "TARGET_DELTA", "target_delta": max(0.05, min(0.50, num))}
     if param == "min_entry_credit_dollars":

@@ -603,7 +603,5 @@ registerPanelLifecycle("backtest", {
 });
 
 export {
-  isAxisSupportedForStrategy,
   pickHeatmapTextColor,
-  syncSensitivityAxisOptions,
 } from "./backtest_rob_sensitivity.js";

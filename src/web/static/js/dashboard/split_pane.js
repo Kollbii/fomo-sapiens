@@ -2,14 +2,14 @@
 
 import { readJsonPref, removePref, writeJsonPref } from "./settings_store.js";
 
-export function clampSplitPct(pct, minPct, maxPct, defaultPct) {
+function clampSplitPct(pct, minPct, maxPct, defaultPct) {
   var num = Number(pct);
   if (!Number.isFinite(num)) return defaultPct;
   var clamped = Math.max(minPct, Math.min(maxPct, num));
   return Math.round(clamped * 10) / 10;
 }
 
-export function computeSplitPct(clientX, gridRect, minPct, maxPct, defaultPct) {
+function computeSplitPct(clientX, gridRect, minPct, maxPct, defaultPct) {
   if (!gridRect || !(gridRect.width > 0) || !Number.isFinite(Number(clientX))) {
     return defaultPct;
   }

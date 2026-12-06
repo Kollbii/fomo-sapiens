@@ -6,54 +6,38 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import TYPE_CHECKING, Final
 
 import polars as pl
 
-if TYPE_CHECKING:
-    from src.analytics.backtest.rules import EntryBuildResult
-
-from src.analytics.backtest.context import BarContext, extract_bar_context, is_leg_settled
+from src.analytics.backtest._quote_ops import (
+    TARGET_DTE_CENTER as TARGET_DTE_CENTER,
+)
+from src.analytics.backtest._quote_ops import (
+    EntryScopeTuple,
+    build_entry_scope_uncached,
+    enrich_filtered_greeks,
+    resolve_row_prices,
+)
+from src.analytics.backtest._quote_ops import (
+    pick_front_expiry as pick_front_expiry,
+)
+from src.analytics.backtest._quote_ops import (
+    row_usable as _row_usable,
+)
+from src.analytics.backtest.context import BarContext, extract_bar_context
 from src.analytics.backtest.models import (
     ClosePriceMode,
+    EntryBuildResult,
     LegQuoteSource,
     PriceBasis,
     deduplicate_flags,
 )
-from src.analytics.backtest.pricing import (
-    enrich_filtered_greeks,
-    filter_df_for_dte_window,
-    resolve_row_prices,
-)
-from src.analytics.backtest.pricing import (
-    row_usable as _row_usable,
-)
-from src.analytics.strategies.chain import PreparedRow, prepare_rows
 from src.analytics.strategies.models import EvaluatedLeg, StrategyLegInput
-from src.analytics.walls import ChainWallsReport, compute_walls
 from src.core.calendar import et_date
 from src.storage.backtest_store import DailyChainBar
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight
 
 QuoteKey = tuple[str, float, OptionRight]
-EntryScopeTuple = tuple[str, pl.DataFrame, ChainWallsReport, str, float, list[PreparedRow]]
-
-TARGET_DTE_CENTER: Final = 38
-
-
-def pick_front_expiry(df: pl.DataFrame, *, target_dte_min: int, target_dte_max: int) -> str:
-    """Pick the front expiration closest to `TARGET_DTE_CENTER` (or window midpoint)."""
-    target_center = (
-        float(TARGET_DTE_CENTER)
-        if target_dte_min <= TARGET_DTE_CENTER <= target_dte_max
-        else 0.5 * float(target_dte_min + target_dte_max)
-    )
-    exp_rows = df.select(["expiry", "dte"]).unique(subset=["expiry"]).iter_rows(named=True)
-    best = min(
-        exp_rows,
-        key=lambda r: (abs(float(r["dte"]) - target_center), int(r["dte"]), str(r["expiry"])),
-    )
-    return str(best["expiry"])
 
 
 def _quote_key(expiry: str, strike: float, right: OptionRight) -> QuoteKey:
@@ -269,8 +253,7 @@ class FastBarCache:
         is_diagonal: bool,
     ) -> EntryScopeTuple | None:
         """Return memoized `(front_expiry, enriched_df, walls, underlying, spot, prepared_rows)`."""
-        entry = self._entries[bar_idx]
-        bar = entry.bar
+        bar = self._entries[bar_idx].bar
         cache_key: tuple[object, ...] = (
             bar.snapshot_id,
             dte_min,
@@ -282,47 +265,13 @@ class FastBarCache:
         if cache_key in self._entry_scope_cache:
             return self._entry_scope_cache[cache_key]
 
-        if bar.df.height == 0:
-            self._entry_scope_cache[cache_key] = None
-            return None
-
-        front_df = filter_df_for_dte_window(bar.df, dte_min, dte_max)
-        if front_df.height == 0:
-            self._entry_scope_cache[cache_key] = None
-            return None
-
-        unsettled_front = [
-            str(exp)
-            for exp in front_df["expiry"].unique().to_list()
-            if not is_leg_settled(str(exp), bar.ts_utc)
-        ]
-        if not unsettled_front:
-            self._entry_scope_cache[cache_key] = None
-            return None
-
-        front_df = front_df.filter(pl.col("expiry").is_in(unsettled_front))
-        front_expiry = pick_front_expiry(
-            front_df,
-            target_dte_min=dte_min,
-            target_dte_max=dte_max,
+        scope_val, _ = build_entry_scope_uncached(
+            bar,
+            dte_min=dte_min,
+            dte_max=dte_max,
+            risk_free_rate=risk_free_rate,
+            walls_top_n=walls_top_n,
+            is_diagonal=is_diagonal,
         )
-        if is_diagonal:
-            raw_scope = filter_df_for_dte_window(bar.df, dte_min, max(dte_max, 120))
-            unsettled_scope = [
-                str(exp)
-                for exp in raw_scope["expiry"].unique().to_list()
-                if not is_leg_settled(str(exp), bar.ts_utc)
-            ]
-            scope_df = raw_scope.filter(pl.col("expiry").is_in(unsettled_scope))
-        else:
-            scope_df = front_df
-
-        enriched_df = enrich_filtered_greeks(scope_df, risk_free_rate=risk_free_rate)
-        walls = compute_walls(enriched_df, top_n=walls_top_n)
-        try:
-            underlying, spot, prepared = prepare_rows(enriched_df)
-        except ValueError:
-            underlying, spot, prepared = "", 0.0, []
-        scope_val: EntryScopeTuple = (front_expiry, enriched_df, walls, underlying, spot, prepared)
         self._entry_scope_cache[cache_key] = scope_val
         return scope_val

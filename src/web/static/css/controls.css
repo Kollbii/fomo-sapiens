@@ -104,7 +104,7 @@
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
-  z-index: 40;
+  z-index: var(--z-popover);
   min-width: 320px;
   max-width: calc(100vw - 24px);
   max-height: 440px;
@@ -213,7 +213,7 @@
 .wl-marquee {
   position: absolute;
   pointer-events: none;
-  z-index: 2;
+  z-index: var(--z-sticky-sub);
   min-width: 1px;
   min-height: 1px;
   background: var(--wl-marquee-bg);
@@ -799,7 +799,7 @@
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  z-index: 42;
+  z-index: var(--z-popover-top);
   min-width: 316px;
   max-width: calc(100vw - 24px);
   padding: 10px 12px;
@@ -859,7 +859,7 @@ html[data-workspace-mode="portfolio"] [data-control-context="desk-only"] {
   top: 0;
   left: 0;
   right: 0;
-  z-index: 60;
+  z-index: var(--z-sticky-bar);
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);

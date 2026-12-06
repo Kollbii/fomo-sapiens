@@ -8,24 +8,6 @@ from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_PREAMBLE = """
 const scrollCalls = [];
-const scrollIntoViewCalls = [];
-globalThis.__scrollIntoViewCalls = scrollIntoViewCalls;
-
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.setAttribute("data-theme", "print");
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const byId = {};
-function makeEl(tag, id, cls = "") {
-  const el = new FakeNode(tag, id);
-  if (cls) el.className = cls;
-  if (id) byId[id] = el;
-  bodyEl.appendChild(el);
-  return el;
-}
 
 const controlBar = makeEl("section", "", "control-bar");
 const workspaceTabs = makeEl("div", "workspace-tabs");
@@ -171,48 +153,19 @@ makeEl("tbody", "chain-table-body");
 makeEl("span", "table-row-count");
 makeEl("div", "dte-bucket-tabs");
 
-globalThis.Node = FakeNode;
-globalThis.Element = FakeNode;
-
 const outsideBtn = makeEl("button", "outside-el");
-const customEvents = [];
 
 let observerCallback = null;
-globalThis.window = {
-  document: docNode,
-  localStorage: {
-    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
-    setItem: (k, v) => { store[k] = String(v); },
-    removeItem: (k) => { delete store[k]; },
-  },
+domEnv.setSyncTimeout(true);
+globalThis.document.readyState = "complete";
+Object.assign(globalThis.window, {
   IntersectionObserver: function FakeObserver(cb) {
     observerCallback = cb;
     return { observe() {} };
   },
   scrollTo: (opts) => scrollCalls.push(opts),
-  addEventListener: () => {},
   requestAnimationFrame: () => {},
-  setTimeout: (fn) => { fn(); return 1; },
-  clearTimeout: () => {},
-  getComputedStyle: () => ({ getPropertyValue: () => "#111111" }),
-  Plotly: { Plots: { resize() {} }, purge() {}, react() {} },
-};
-
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  readyState: "complete",
-  getElementById: (id) => byId[id] || null,
-  querySelector: (sel) => docNode.querySelector(sel),
-  querySelectorAll: (sel) => docNode.querySelectorAll(sel),
-  createElement: (tag) => new FakeNode(tag),
-  addEventListener: (t, fn) => docNode.addEventListener(t, fn),
-  dispatchEvent: (ev) => {
-    customEvents.push(ev);
-    return docNode.dispatchEvent(ev);
-  },
-};
-globalThis.CustomEvent = globalThis.CustomEvent;
+});
 """
 
 

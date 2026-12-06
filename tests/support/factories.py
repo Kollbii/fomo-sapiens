@@ -18,7 +18,18 @@ from src.analytics.bsm_fallback import DAYS_PER_YEAR, DEFAULT_RISK_FREE_RATE, bs
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionContractRow, OptionRight
 from src.web import api as web_api
 from src.web import backtest_api
-from tests.support.ib_fakes import FakeEvent
+from tests.support.ib_fakes import FakeEvent, FakeLedgerIB, make_flex_client
+
+__all__ = [
+    "FakeLedgerIB",
+    "OfflineIB",
+    "inline_to_thread",
+    "make_backtest_chain_rows",
+    "make_chain_df",
+    "make_flex_client",
+    "patch_inline_threads",
+    "trading_days",
+]
 
 _T = TypeVar("_T")
 

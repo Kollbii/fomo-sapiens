@@ -197,6 +197,9 @@ class _LegSession:
     def stopped(self) -> bool:
         return self.market.stop_event.is_set()
 
+    def is_stopped(self) -> bool:
+        return self.market.stop_event.is_set()
+
     def option_tickers(self) -> list[Any]:
         return [line.ticker for _, line in self.options.values()]
 
@@ -344,7 +347,7 @@ class LiveLegQuoteService:
                 pacer=BurstPacer(self.sleep),
                 link_since=link_since,
             )
-            if sess.stopped:
+            if sess.is_stopped():
                 return
             notices.extend(
                 await poll_initial_quotes(
@@ -352,14 +355,14 @@ class LiveLegQuoteService:
                     self.settings,
                     sleep=self.sleep,
                     option_tickers=sess.option_tickers,
-                    stopped=lambda: sess.stopped,
+                    stopped=sess.is_stopped,
                     label="Live screener",
                 )
             )
 
             applied = spec
             sequence = 0
-            while not sess.stopped:
+            while not sess.is_stopped():
                 if await is_client_disconnected(is_disconnected):
                     break
                 self._ensure_alive(link_since)
@@ -367,7 +370,7 @@ class LiveLegQuoteService:
                 if latest.version != applied.version:
                     latest.validate(budget, option_budget=option_budget)
                     await self._reallocate(sess, latest, link_since=link_since)
-                    if sess.stopped:
+                    if sess.is_stopped():
                         break
                     applied = latest
                 self.client.observe_tickers_market_data_type(sess.option_tickers())
@@ -380,7 +383,7 @@ class LiveLegQuoteService:
                 )
                 if max_frames is not None and sequence >= max_frames:
                     break
-                if sess.stopped or await is_client_disconnected(is_disconnected):
+                if sess.is_stopped() or await is_client_disconnected(is_disconnected):
                     break
                 await self.sleep(interval_sec)
         finally:

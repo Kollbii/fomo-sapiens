@@ -40,7 +40,7 @@ from src.core.exceptions import (
     RefreshBusyError,
 )
 from src.core.security import TickerValidator
-from src.core.time_utils import utc_now_iso
+from src.core.time_utils import ensure_utc, utc_now_iso
 from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.schemas import (
     MAX_LEDGER_IMPORT_BYTES,
@@ -205,6 +205,7 @@ class LedgerService:
         self._refresh_owner_getter = refresh_owner_getter
         self._on_ledger_changed = on_ledger_changed
         self._live_marks: dict[int, float] = {}
+        self._write_lock = threading.RLock()
         self._compiled_lock = threading.RLock()
         self._compiled_cache_key: (
             tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None, float] | None
@@ -212,7 +213,7 @@ class LedgerService:
         self._compiled_cache_data: CompiledLedgerData | None = None
 
     def _load_compiled(self, as_of: datetime) -> tuple[Any, Any, CompiledLedgerData | None]:
-        as_of_utc = as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+        as_of_utc = ensure_utc(as_of)
         gap = self.settings.ledger.roll_max_gap_hours
         token = self.repo.cache_token()
         cache_key = (token[0], token[1], gap)
@@ -453,7 +454,15 @@ class LedgerService:
         # Upsert Flex first, then Gateway so Gateway fills never overwrite settled Flex rows
         # and intra-run Flex+Gateway duplicates settle cleanly without double-counting.
         combined_execs = [*flex_execs, *gw_execs]
-        inserted, updated = await self.runner(lambda: self.repo.upsert_executions(combined_execs))
+
+        if can_run_flex and gateway_synced:
+            mode_used = f"{flex_primary_label}+gateway"
+        elif can_run_flex:
+            mode_used = flex_primary_label
+        else:
+            mode_used = "gateway"
+
+        synced_at = self._utc_now_iso()
 
         def _merge_and_replace_positions() -> int:
             existing_pos_df = self.repo.load_positions()
@@ -471,20 +480,15 @@ class LedgerService:
                 return self.repo.replace_positions(final_positions)
             return existing_pos_df.height
 
-        open_count = await self.runner(_merge_and_replace_positions)
+        def _persist_sync() -> tuple[int, int, int, dict[str, Any]]:
+            with self._write_lock:
+                ins, upd = self.repo.upsert_executions(combined_execs)
+                op_count = _merge_and_replace_positions()
+                st = self.repo.save_sync_state(last_sync_at=synced_at, last_sync_mode=mode_used)
+                self._notify_ledger_changed()
+                return ins, upd, op_count, st
 
-        if can_run_flex and gateway_synced:
-            mode_used = f"{flex_primary_label}+gateway"
-        elif can_run_flex:
-            mode_used = flex_primary_label
-        else:
-            mode_used = "gateway"
-
-        synced_at = self._utc_now_iso()
-        sync_state = await self.runner(
-            lambda: self.repo.save_sync_state(last_sync_at=synced_at, last_sync_mode=mode_used)
-        )
-        await self.runner(self._notify_ledger_changed)
+        inserted, updated, open_count, sync_state = await self.runner(_persist_sync)
         total_executions = int(sync_state["total_executions"])
 
         return LedgerSyncResponse(
@@ -530,16 +534,17 @@ class LedgerService:
         if not execs and not positions:
             notices.append(f"No OPT or STK trades/positions found in {safe_name}.")
 
-        inserted, updated = self.repo.upsert_executions(execs)
-        positions_imported = 0
-        if positions:
-            positions_imported = self.repo.replace_positions(positions)
+        with self._write_lock:
+            inserted, updated = self.repo.upsert_executions(execs)
+            positions_imported = 0
+            if positions:
+                positions_imported = self.repo.replace_positions(positions)
 
-        sync_state = self.repo.save_sync_state(
-            last_sync_at=self._utc_now_iso(),
-            last_sync_mode=f"import:{file_format.lower()}",
-        )
-        self._notify_ledger_changed()
+            sync_state = self.repo.save_sync_state(
+                last_sync_at=self._utc_now_iso(),
+                last_sync_mode=f"import:{file_format.lower()}",
+            )
+            self._notify_ledger_changed()
         total_executions = int(sync_state["total_executions"])
         return LedgerImportResponse(
             filename=safe_name,

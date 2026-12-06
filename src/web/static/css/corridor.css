@@ -166,7 +166,7 @@
 .corridor-ladder-table thead tr.corridor-thead-groups th {
   position: sticky;
   top: 0;
-  z-index: 3;
+  z-index: var(--z-sticky-head);
   height: 24px;
   box-sizing: border-box;
   padding: 3px 6px;
@@ -201,7 +201,7 @@
 .corridor-ladder-table thead tr.corridor-thead-cols th {
   position: sticky;
   top: 24px;
-  z-index: 2;
+  z-index: var(--z-sticky-sub);
   background-color: var(--bg-surface);
   color: var(--text-secondary);
   border-bottom: 2px solid var(--border-strong);

@@ -93,7 +93,7 @@ export function rectsIntersect(a, b) {
   );
 }
 
-export function clientToRowsPoint(clientX, clientY, rowsRect, scrollLeft, scrollTop) {
+function clientToRowsPoint(clientX, clientY, rowsRect, scrollLeft, scrollTop) {
   var left = rowsRect ? Number(rowsRect.left) || 0 : 0;
   var top = rowsRect ? Number(rowsRect.top) || 0 : 0;
   return {
@@ -102,7 +102,7 @@ export function clientToRowsPoint(clientX, clientY, rowsRect, scrollLeft, scroll
   };
 }
 
-export function marqueeLocalToClientRect(marqueeRect, rowsRect, scrollLeft, scrollTop) {
+function marqueeLocalToClientRect(marqueeRect, rowsRect, scrollLeft, scrollTop) {
   var originX = (rowsRect ? Number(rowsRect.left) || 0 : 0) - (Number(scrollLeft) || 0);
   var originY = (rowsRect ? Number(rowsRect.top) || 0 : 0) - (Number(scrollTop) || 0);
   return {

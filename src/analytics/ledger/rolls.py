@@ -680,7 +680,8 @@ def _match_episode_option_lots(
     new_open_legs_raw: list[AggregatedLeg] = []
 
     for ex in ep:
-        assert ex.expiry is not None and ex.strike is not None and ex.right is not None
+        if ex.expiry is None or ex.strike is None or ex.right is None:
+            raise ValueError(f"Option execution {ex.exec_id} missing expiry/strike/right")
         ckey: OptionContractKey = (ex.underlying, ex.expiry, ex.strike, ex.right)
         q = opt_queues[ckey]
         is_lifecycle_close = ex.event_code in ("EXPIRED", "ASSIGNED", "EXERCISED")
@@ -867,7 +868,6 @@ def _try_apply_simultaneous_roll(
     ):
         return False
     target_cid = linked_campaigns[0]
-    assert target_cid is not None
     camp = campaigns_by_id[target_cid]
     camp_slices = slices_by_camp[target_cid]
     closed_legs = aggregate_legs([s.leg for s in camp_slices])

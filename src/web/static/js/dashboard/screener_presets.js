@@ -14,7 +14,7 @@ export var RANK_TO_COLUMN = {
   theta_risk: "theta_risk",
 };
 
-export var STRATEGY_META = {
+var STRATEGY_META = {
   BULL_PUT_SPREAD: { credit: true, bias: "bullish" },
   BEAR_CALL_SPREAD: { credit: true, bias: "bearish" },
   BULL_CALL_SPREAD: { credit: false, bias: "bullish" },

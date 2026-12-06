@@ -361,7 +361,7 @@ def _pairs_for_iron_condor(
             ),
         ]
         notes = [
-            f"Iron Condor ${lp.strike:g}/${sp.strike:g}P – ${sc.strike:g}/${lc.strike:g}C "
+            f"Iron Condor ${lp.strike:g}/${sp.strike:g}P \u2013 ${sc.strike:g}/${lc.strike:g}C "
             f"anchored between Walls."
         ]
         out.append((legs, notes))

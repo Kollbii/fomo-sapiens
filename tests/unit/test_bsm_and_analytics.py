@@ -53,7 +53,7 @@ def _make_row(
         dte=dte,
         strike=strike,
         moneyness_pct=((strike - spot) / spot) * 100.0,
-        right=right,  # type: ignore[arg-type]
+        right=right,
         bid=mark_price,
         ask=mark_price,
         mid=mark_price,
@@ -67,7 +67,7 @@ def _make_row(
         gamma=gamma,
         theta=theta,
         vega=vega,
-        greeks_source=greeks_source,  # type: ignore[arg-type]
+        greeks_source=greeks_source,
     )
     return row.model_dump()
 

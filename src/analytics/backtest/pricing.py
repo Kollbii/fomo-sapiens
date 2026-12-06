@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from datetime import date
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any
 
 import polars as pl
 
-if TYPE_CHECKING:
-    from src.analytics.backtest.fast_cache import FastBarCache
-
+from src.analytics.backtest._quote_ops import (
+    STRIKE_TOL as STRIKE_TOL,
+)
+from src.analytics.backtest._quote_ops import (
+    enrich_filtered_greeks as enrich_filtered_greeks,
+)
+from src.analytics.backtest._quote_ops import (
+    filter_df_for_dte_window as filter_df_for_dte_window,
+)
+from src.analytics.backtest._quote_ops import (
+    filter_df_for_legs as filter_df_for_legs,
+)
+from src.analytics.backtest._quote_ops import (
+    resolve_row_prices as resolve_row_prices,
+)
+from src.analytics.backtest._quote_ops import (
+    row_usable as row_usable,
+)
 from src.analytics.backtest.context import (
     BarContext,
-    clean_positive_price,
     extract_bar_context,
     is_leg_settled,
 )
+from src.analytics.backtest.fast_cache import FastBarCache
 from src.analytics.backtest.models import (
     FLAG_FROZEN_MARKET_DATA,
     FLAG_LATE_EXPIRY_SETTLEMENT,
@@ -33,153 +47,25 @@ from src.analytics.backtest.models import (
     BacktestLegMark,
     ClosePriceMode,
     LegMarkStatus,
-    LegPriceSource,
     LegQuoteSource,
     PriceBasis,
     StepStatus,
     deduplicate_flags,
 )
-from src.analytics.bsm_fallback import BSMFallbackEngine
-from src.analytics.strategies.chain import opt_float
-from src.analytics.strategies.models import EvaluatedLeg, LegSide, StrategyLegInput
+from src.analytics.backtest.models import (
+    EvaluatedStepData as EvaluatedStepData,
+)
+from src.analytics.backtest.models import (
+    ResolvedLegQuote as ResolvedLegQuote,
+)
+from src.analytics.strategies.models import EvaluatedLeg, StrategyLegInput
 from src.core.calendar import et_date
+from src.core.time_utils import opt_float
 from src.storage.backtest_store import DailyChainBar
 from src.storage.quality import USABLE_SPOT_SOURCES
-from src.storage.schema import COLUMNS, OPTION_CHAIN_POLARS_SCHEMA, OptionRight
+from src.storage.schema import OptionRight
 
-STRIKE_TOL: Final = 1e-4
-
-
-@dataclass(frozen=True)
-class ResolvedLegQuote:
-    """Resolved price components for one option leg quote row."""
-
-    price_used: float | None
-    natural_close_price: float | None
-    natural_open_price: float | None
-    price_source: LegPriceSource
-    used_fallback: bool
-    natural_close_fallback: bool
-    no_last_print: bool
-
-
-@dataclass(frozen=True)
-class EvaluatedStepData:
-    """Computed leg marks, dollar valuations, settlement flags, and status on one bar."""
-
-    legs: list[BacktestLegMark]
-    dte_min_leg: int
-    mark_value_dollars: float | None
-    natural_close_value_dollars: float | None
-    active_close_value_dollars: float | None
-    all_legs_settled: bool
-    any_leg_settled: bool
-    settlement_blocked: bool
-    unexpired_close_contracts: int
-    flags: list[str]
-    tracked_snapshot_ids: list[str]
-    status: StepStatus
-
-
-def filter_df_for_dte_window(df: pl.DataFrame, dte_min: int, dte_max: int) -> pl.DataFrame:
-    """Filter chain DataFrame to `[dte_min, dte_max]` inclusive before any BSM or wall work."""
-    return df if df.height == 0 else df.filter(pl.col("dte").is_between(dte_min, dte_max))
-
-
-def filter_df_for_legs(
-    df: pl.DataFrame, legs: Sequence[StrategyLegInput | EvaluatedLeg]
-) -> pl.DataFrame:
-    """Filter chain/tracked DataFrame strictly down to target `(expiry, strike, right)` legs."""
-    if df.height == 0 or not legs:
-        return df.head(0)
-    expr: pl.Expr | None = None
-    for leg in legs:
-        cond = (
-            (pl.col("expiry") == leg.expiry)
-            & (pl.col("right") == leg.right)
-            & ((pl.col("strike") - float(leg.strike)).abs() < STRIKE_TOL)
-        )
-        expr = cond if expr is None else (expr | cond)
-    assert expr is not None
-    return df.filter(expr)
-
-
-def enrich_filtered_greeks(df: pl.DataFrame, *, risk_free_rate: float) -> pl.DataFrame:
-    """Run BSM fallback ONLY on filtered rows whose IV or Greeks are missing."""
-    if df.height == 0:
-        return df
-    valid_mask = (pl.col("greeks_source") != "NONE") & pl.all_horizontal(
-        pl.col(["iv", "delta", "gamma", "theta", "vega"]).is_not_null()
-    )
-    need_df = df.filter(~valid_mask)
-    if need_df.height == 0:
-        return df
-    mid_expr = (pl.col("bid") + pl.col("ask")) / 2.0
-    derived_mark = (
-        pl.when(
-            pl.col("bid").is_not_null()
-            & pl.col("ask").is_not_null()
-            & (pl.col("bid") > 0.0)
-            & (pl.col("ask") >= pl.col("bid"))
-        )
-        .then(mid_expr)
-        .when(pl.col("last").is_not_null() & (pl.col("last") > 0.0))
-        .then(pl.col("last"))
-        .when(pl.col("close").is_not_null() & (pl.col("close") > 0.0))
-        .then(pl.col("close"))
-        .otherwise(pl.lit(None, dtype=pl.Float64))
-    )
-    prepared = need_df.with_columns(
-        pl.coalesce([pl.col("mark_price"), derived_mark]).alias("mark_price")
-    )
-    enriched = BSMFallbackEngine.enrich_missing_greeks(prepared, risk_free_rate=risk_free_rate)
-    ok_df = df.filter(valid_mask)
-    if ok_df.height == 0:
-        return enriched
-    return pl.concat(
-        [ok_df.select(COLUMNS).cast(OPTION_CHAIN_POLARS_SCHEMA), enriched], how="vertical"
-    )
-
-
-def resolve_row_prices(
-    raw: Mapping[str, object],
-    *,
-    side: LegSide,
-    price_basis: PriceBasis,
-    close_price_mode: ClosePriceMode,
-) -> ResolvedLegQuote:
-    """Resolve leg mark price, natural close/open fills, and fallback status under `price_basis`."""
-    bid, ask = clean_positive_price(raw.get("bid")), clean_positive_price(raw.get("ask"))
-    last, close = clean_positive_price(raw.get("last")), clean_positive_price(raw.get("close"))
-
-    price_used: float | None = None
-    price_source: LegPriceSource = "NO_PRICE"
-    used_fallback, no_last_print = False, False
-
-    if price_basis == "AUTO_MID_LAST_CLOSE":
-        if bid is not None and ask is not None and ask >= bid:
-            price_used, price_source = (bid + ask) / 2.0, "MID"
-        elif last is not None:
-            price_used, price_source, used_fallback = last, "LAST", True
-        elif close is not None:
-            price_used, price_source, used_fallback = close, "CLOSE", True
-    elif last is not None:
-        price_used, price_source = last, "LAST"
-    elif close is not None:
-        price_used, price_source, used_fallback = close, "CLOSE", True
-    else:
-        no_last_print = True
-
-    nat_close_px = ask if side == "SELL" else bid
-    nat_open_px = bid if side == "SELL" else ask
-    natural_close = nat_close_px if nat_close_px is not None else price_used
-    nat_fb = (
-        nat_close_px is None and close_price_mode == "NATURAL_SPREAD" and price_used is not None
-    )
-    natural_open = nat_open_px if nat_open_px is not None else price_used
-    return ResolvedLegQuote(
-        price_used, natural_close, natural_open, price_source, used_fallback, nat_fb, no_last_print
-    )
+_row_usable = row_usable
 
 
 def _match_row(
@@ -197,15 +83,6 @@ def _match_row(
     if sub.height > 1 and "snapshot_ts_utc" in sub.columns:
         return dict(sub.sort(["snapshot_ts_utc", "snapshot_id"]).row(-1, named=True))
     return dict(sub.row(0, named=True))
-
-
-def row_usable(res: ResolvedLegQuote, close_price_mode: ClosePriceMode) -> bool:
-    """Return True when a resolved leg quote has an active price and is not missing last-print."""
-    active = res.price_used if close_price_mode == "MID" else res.natural_close_price
-    return active is not None and not res.no_last_print
-
-
-_row_usable = row_usable
 
 
 def lookup_legs_on_bar(

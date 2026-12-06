@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies from lockfile
+        run: uv sync --locked --extra dev
+
+      - name: Run full quality and test gate
+        run: make check
+
+      - name: Run strict JS verification
+        run: uv run --no-sync python scripts/js_check.py --strict
+
+      - name: Run coverage gate
+        run: make coverage

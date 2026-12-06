@@ -627,7 +627,8 @@ def _step_open_trade(
         t.status = "CLOSED"
         t.exit_value_dollars = step_data.active_close_value_dollars
         t.commissions_dollars = round(t.open_commission + close_comm, 2)
-        assert gross_pnl is not None and net_pnl is not None
+        if gross_pnl is None or net_pnl is None:
+            raise RuntimeError("Rolled trade step missing realized gross/net P&L.")
         realized_delta = _apply_wheel_or_cc_exit(
             t,
             bar,
@@ -678,9 +679,11 @@ def _step_open_trade(
             t.last_known_unrealized_net = net_pnl
         return True, 0.0, None
 
-    assert exit_dec.reason is not None
+    exit_reason = exit_dec.reason
+    if exit_reason is None:
+        raise RuntimeError("Exit decision with should_exit=True requires a non-null reason.")
     t.exit_reason, t.exit_date, t.exit_snapshot_id = (
-        exit_dec.reason,
+        exit_reason,
         bar.market_date,
         bar.snapshot_id,
     )
@@ -697,7 +700,7 @@ def _step_open_trade(
         bar,
         bar_ctx,
         step_data,
-        exit_dec.reason,
+        exit_reason,
         config,
         run_state,
         close_comm=close_comm,

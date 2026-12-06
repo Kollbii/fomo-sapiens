@@ -125,7 +125,7 @@
   bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
-  z-index: 60;
+  z-index: var(--z-sticky-bar);
   display: none;
   width: max-content;
   max-width: 270px;
@@ -720,7 +720,7 @@
 .backtest-table th {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: var(--z-sticky-sub);
   background: var(--bg-surface);
   color: var(--text-secondary);
   font-weight: 600;

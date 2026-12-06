@@ -16,7 +16,7 @@ import {
 import {
   baseLayout,
   makeVerticalMarker,
-} from "./charts_secondary.js";
+} from "./plotly_helpers.js";
 
 function makeWallReferenceMarker(
   orientation,

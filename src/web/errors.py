@@ -76,7 +76,8 @@ def _register_simple_handler(
     error_code: str,
 ) -> None:
     async def _handler(_req: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse(status_code=status_code, content=_error_body(error_code, str(exc)))
+        safe = describe_error(exc)
+        return JSONResponse(status_code=status_code, content=_error_body(error_code, safe.message))
 
     app.add_exception_handler(exc_type, _handler)
 
@@ -101,8 +102,9 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RefreshBusyError)
     async def _handle_refresh_busy(_req: Request, exc: RefreshBusyError) -> JSONResponse:
         retry_header = str(max(1, math.ceil(exc.retry_after_sec)))
+        safe = describe_error(exc)
         return JSONResponse(
             status_code=409,
             headers={"Retry-After": retry_header},
-            content=_error_body("REFRESH_BUSY", str(exc), retry_after_sec=exc.retry_after_sec),
+            content=_error_body(safe.code, safe.message, retry_after_sec=exc.retry_after_sec),
         )

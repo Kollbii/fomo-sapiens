@@ -70,7 +70,7 @@ function clearPanelVisibilityOverrides() {
   removePref(PANEL_VISIBILITY_KEY);
 }
 
-export var VALID_WORKSPACE_MODES = ["screener", "desk", "portfolio", "backtest", "all"];
+var VALID_WORKSPACE_MODES = ["screener", "desk", "portfolio", "backtest", "all"];
 
 export function normalizeWorkspaceMode(rawMode) {
   var val = String(rawMode || "").trim().toLowerCase();
@@ -98,7 +98,7 @@ export function readWorkspaceMode() {
   return mode;
 }
 
-export function writeWorkspaceMode(mode) {
+function writeWorkspaceMode(mode) {
   var norm = normalizeWorkspaceMode(mode);
   updateUiSettings({ workspaceMode: norm });
   writePref(WORKSPACE_MODE_KEY, norm);

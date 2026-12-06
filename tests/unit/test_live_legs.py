@@ -8,6 +8,7 @@ the open lines, so budget, cancel-before-subscribe and 100% cleanup are asserted
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
@@ -635,7 +636,7 @@ def test_frames_follow_a_one_second_cadence_on_the_virtual_clock() -> None:
         return stamps
 
     stamps = run_virtual_loop(_scenario())
-    assert [round(b - a, 6) for a, b in zip(stamps, stamps[1:], strict=False)] == [1.0, 1.0, 1.0]
+    assert [round(b - a, 6) for a, b in itertools.pairwise(stamps)] == [1.0, 1.0, 1.0]
     _assert_all_released(svc, ib)
     with pytest.raises(ValueError, match="interval_sec"):
         run_coro(anext(svc.stream_live_legs(_Source(spec), session_id="s2", interval_sec=0.1)))
@@ -648,7 +649,7 @@ class _TypeAwareTicker:
         self.contract = contract
         self._ib = ib
         self._priced = priced
-        self.modelGreeks = None  # noqa: N815
+        self.modelGreeks = None
 
     def _px(self, value: float) -> float:
         current = self._ib.market_data_types[-1] if self._ib.market_data_types else 3

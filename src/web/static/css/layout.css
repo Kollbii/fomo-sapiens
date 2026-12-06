@@ -257,7 +257,6 @@
 /* --------------------------------------------------------------------------
    Shared Resizable Split-Pane Splitters (Ledger & Backtest)
    -------------------------------------------------------------------------- */
-.split-pane-splitter,
 .backtest-tables-splitter,
 .ledger-split-splitter {
   align-self: stretch;
@@ -269,7 +268,6 @@
   position: relative;
 }
 
-.split-pane-splitter::before,
 .backtest-tables-splitter::before,
 .ledger-split-splitter::before {
   content: "";
@@ -283,11 +281,10 @@
   transition: background-color 0.12s ease, width 0.12s ease;
 }
 
-.split-pane-splitter__grip,
 .backtest-tables-splitter__grip,
 .ledger-split-splitter__grip {
   position: relative;
-  z-index: 1;
+  z-index: var(--z-base);
   width: 4px;
   height: 28px;
   border-radius: var(--radius-xs);
@@ -296,9 +293,6 @@
   transition: border-color 0.12s ease, background-color 0.12s ease;
 }
 
-.split-pane-splitter:hover::before,
-.split-pane-splitter:focus-visible::before,
-.split-pane-splitter.is-dragging::before,
 .backtest-tables-splitter:hover::before,
 .backtest-tables-splitter:focus-visible::before,
 .backtest-tables-splitter.is-dragging::before,
@@ -309,9 +303,6 @@
   background: var(--accent-focus);
 }
 
-.split-pane-splitter:hover .split-pane-splitter__grip,
-.split-pane-splitter:focus-visible .split-pane-splitter__grip,
-.split-pane-splitter.is-dragging .split-pane-splitter__grip,
 .backtest-tables-splitter:hover .backtest-tables-splitter__grip,
 .backtest-tables-splitter:focus-visible .backtest-tables-splitter__grip,
 .backtest-tables-splitter.is-dragging .backtest-tables-splitter__grip,
@@ -322,7 +313,6 @@
   background: var(--accent-focus);
 }
 
-.split-pane-splitter:focus-visible,
 .backtest-tables-splitter:focus-visible,
 .ledger-split-splitter:focus-visible {
   outline: 2px solid var(--accent-focus);

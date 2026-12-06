@@ -13,7 +13,6 @@ from typing import Any, Literal, NoReturn, TypeVar
 
 from ib_async import IB
 
-from src.broker.flex import sanitize_client_notice
 from src.core.config import Settings, get_settings
 from src.core.exceptions import (
     ConfigurationError,
@@ -21,6 +20,7 @@ from src.core.exceptions import (
     GatewayTimeoutError,
     SecurityViolationError,
 )
+from src.core.redaction import sanitize_client_notice
 from src.core.security import ReadOnlyIBGuard
 
 logger = logging.getLogger(__name__)
@@ -304,7 +304,7 @@ class IBKRBrokerClient:
                 raise GatewayConnectionError(
                     f"IBKR Gateway unreachable at {cfg.host}:{cfg.port}: {exc!r}"
                 ) from exc
-            if not self.is_connected:
+            if not self.ib.isConnected():
                 self._safe_disconnect()
                 raise GatewayConnectionError(f"IBKR API handshake failed at {cfg.host}:{cfg.port}")
             self._was_connected = True

@@ -91,7 +91,7 @@ def _chain_for_day(
                 dte=dte,
                 strike=strike,
                 moneyness_pct=(strike - spot) / spot,
-                right=right,  # type: ignore[arg-type]
+                right=right,
                 bid=bid,
                 ask=ask,
                 mid=mid,
@@ -565,7 +565,7 @@ def test_run_backtest_entry_filters_next_day_retry_and_disable_caps(tmp_path: Pa
         assert dis_res.simulation.trades[0].entry_date == "2026-11-04"
 
     # SINGLE_TRADE AUTO_BUILD raises BacktestValidationError (HTTP 422) when entry fails cap.
-    with pytest.raises(BacktestValidationError, match="min|credit|RoR|below"):
+    with pytest.raises(BacktestValidationError, match=r"min|credit|RoR|below"):
         run_backtest(
             svc,
             BacktestRunRequest(

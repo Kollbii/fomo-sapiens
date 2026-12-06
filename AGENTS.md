@@ -41,7 +41,7 @@ All five core phases are `[IMPLEMENTED]`; their delivery history lives in `CHANG
 
 | Phase | Layer | Modules | Tests | Contract docs |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | Core: config, exceptions, read-only guard, ticker validation, NYSE trading calendar, UTC/ET time helpers | `src/core/{calendar,config,exceptions,security,time_utils}.py` | `test_calendar.py`, `test_config.py`, `test_security.py`, `test_security_guard.py` | `docs/SECURITY_AND_SAFETY.md` |
+| 1 | Core: config, exceptions, redaction, read-only guard, ticker validation, NYSE trading calendar, UTC/ET time parsing & helpers | `src/core/{calendar,config,exceptions,redaction,security,time_utils}.py` | `test_calendar.py`, `test_config.py`, `test_security.py`, `test_security_guard.py` | `docs/SECURITY_AND_SAFETY.md` |
 | 2 | Storage: 27-column chain schema, snapshot quality, paper-trade/tracked leg archive, daily-bar selector, 23/15-column Trade Ledger archive, server-persisted watchlist (`data/watchlist.json`) & disk-cached ticker logos (`data/cache/logos/`) | `src/storage/{_atomic,schema,csv_repository,quality,paper_trade_store,backtest_store,ledger_schema,ledger_repository,watchlist_store,logo_store}.py` | `test_atomic_storage.py`, `test_csv_pipeline.py`, `test_snapshot_quality.py`, `test_paper_trade_store.py`, `test_backtest_store.py`, `test_offline_fixture_smoke.py`, `test_flex_and_ledger_storage.py`, `test_watchlist_store.py`, `test_logo_store_and_service.py` | `docs/DATA_SCHEMA.md` |
 | 3 | Broker: ib-async client, `DELAYED 3->4` / `LIVE 1->2` cascade, weekly `[dte_min, dte_max]` (`[30, 120]` + optional sequential `[0, 29]` backtest pass) DTE discovery, `<= 80`/page & exact-leg fetcher, `<= 90` Wall Corridor, Flex v3 & opt-in Gateway ledger sync | `src/broker/{_stream_utils,client,contracts,parser,fetcher,flex,ledger_sync,live_legs}.py`, `src/broker/corridor/{models,quotes,selection,service,lines}.py` | `test_broker_client.py`, `test_contracts.py`, `test_parser.py`, `test_fetcher.py`, `test_corridor.py`, `test_ledger_sync.py`, `test_live_legs.py` | `docs/ARCHITECTURE.md` §3 |
 | 4 | Analytics: BSM IV/Greeks fallback, walls, anomalies, multi-DTE profiles, Strategy Lab, Pro Screener search/scoring, Trade Ledger & roll chains, daily-bar Backtest engine & Robustness Suite | `src/analytics/{bsm_fallback,walls,anomalies,term_greeks}.py`, `src/analytics/strategies/{models,chain,builders,engine,repick,search}.py`, `src/analytics/ledger/{models,classifier,rolls,engine}.py`, `src/analytics/backtest/{models,context,fast_cache,pricing,rules,metrics,engine,robustness_models,cohorts,sensitivity,walk_forward,monte_carlo,robustness}.py` | `test_bsm_and_analytics.py`, `test_strategies.py`, `test_screener_search.py`, `test_ledger_analytics.py`, `test_backtest_pricing.py`, `test_backtest_engine.py`, `test_backtest_fast_cache.py`, `test_backtest_robustness.py` | `docs/ARCHITECTURE.md` §4 |
@@ -82,7 +82,7 @@ All workflows are standardized through `Makefile` and `docker compose`:
     # Run end-user usability & E2E scenario suite (tests/e2e/)
     make e2e
 
-    # Pytest with branch coverage report over src/
+    # Pytest with branch coverage report over src/ (enforces fail_under = 80 via pytest-cov)
     make coverage
 
 ---

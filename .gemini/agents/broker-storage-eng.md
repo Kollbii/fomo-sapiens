@@ -76,6 +76,7 @@ weaken the read-only guarantee. Favor explicit invariants over cleverness.
 - `src/core/calendar.py`
 - `src/core/config.py`
 - `src/core/exceptions.py`
+- `src/core/redaction.py`
 - `src/core/time_utils.py`
 - `src/storage/`
 - `src/broker/`
@@ -92,6 +93,7 @@ weaken the read-only guarantee. Favor explicit invariants over cleverness.
 - `docker-compose.yml`
 - `.dockerignore`
 - `.gitignore`
+- `.github/workflows/ci.yml`
 - `tests/conftest.py`
 - `tests/support/`
 - `tests/unit/test_calendar.py`

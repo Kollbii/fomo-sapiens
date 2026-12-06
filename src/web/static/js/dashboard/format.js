@@ -65,6 +65,21 @@ export function formatStrikeShort(val, emptyFallback) {
   return "$" + n.toFixed(2);
 }
 
+export function formatStrikeCompact(val, emptyFallback) {
+  var fb = emptyFallback !== undefined ? emptyFallback : "\u2014";
+  if (val === null || val === undefined || val === "" || Number.isNaN(Number(val))) {
+    return fb;
+  }
+  var n = Number(val);
+  if (Math.abs(n - Math.round(n)) < 1e-4) {
+    return String(Math.round(n));
+  }
+  if (Math.abs(n * 10 - Math.round(n * 10)) < 1e-4) {
+    return n.toFixed(1);
+  }
+  return n.toFixed(2);
+}
+
 export function formatStrategyShortLabel(kind) {
   if (!kind) return "\u2014";
   if (kind === "CUSTOM") return "Custom";
@@ -112,10 +127,10 @@ export function signedMoney(val) {
   return (n >= 0 ? "+$" : "-$") + abs;
 }
 
-export function fmtPct(val, decimals) {
+export function fmtPct(val, signed) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
-  var places = decimals === undefined ? 1 : decimals;
-  return Number(val).toFixed(places) + "%";
+  var n = Number(val);
+  return (signed && n > 0 ? "+" : "") + n.toFixed(2) + "%";
 }
 
 export function formatStepShort(stepVal) {

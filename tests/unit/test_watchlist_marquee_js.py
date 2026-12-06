@@ -12,20 +12,6 @@ let rafQueue = new Map();
 let selectionClearedCount = 0;
 let lastBatchPollFn = null;
 
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.getAttribute = () => "print";
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const elementsById = {};
-function makeEl(tag, id) {
-  const el = new FakeNode(tag, id);
-  elementsById[id] = el;
-  return el;
-}
-
 const wlPicker = makeEl("div", "watchlist-picker");
 const wlToggle = makeEl("button", "watchlist-toggle");
 const wlActiveLogo = makeEl("span", "watchlist-active-logo");
@@ -71,55 +57,14 @@ bodyEl.appendChild(wlAddForm);
 bodyEl.appendChild(outsideEl);
 bodyEl.appendChild(refreshBtn);
 
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  activeElement: bodyEl,
-  getElementById(id) {
-    return elementsById[id] || null;
-  },
-  querySelector(sel) {
-    return docNode.querySelector(sel);
-  },
-  querySelectorAll(sel) {
-    return docNode.querySelectorAll(sel);
-  },
-  createElement(tag) {
-    return new FakeNode(tag);
-  },
-  addEventListener(type, fn, cap) {
-    docNode.addEventListener(type, fn, cap);
-  },
-  removeEventListener(type, fn, cap) {
-    docNode.removeEventListener(type, fn, cap);
-  },
-  dispatchEvent(ev) {
-    return docNode.dispatchEvent(ev);
-  },
-};
-
-globalThis.window = {
-  location: { reload() {} },
-  localStorage: {
-    getItem(k) {
-      return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
-    },
-    setItem(k, v) {
-      store[k] = String(v);
-    },
-  },
-  getComputedStyle() {
-    return { getPropertyValue: () => "#111111" };
-  },
+globalThis.document.activeElement = bodyEl;
+Object.assign(globalThis.window, {
   getSelection() {
     return {
       removeAllRanges() {
         selectionClearedCount += 1;
       },
     };
-  },
-  fetch(url, init) {
-    return nextFetchImpl(url, init);
   },
   addEventListener(type, fn, cap) {
     docNode.addEventListener(`win:${type}`, fn, cap);
@@ -142,8 +87,7 @@ globalThis.window = {
     if (ms === 1500) lastBatchPollFn = fn;
     return setTimeout(fn, ms);
   },
-  clearTimeout,
-};
+});
 
 function flushRaf(maxFrames = 10) {
   let ran = 0;

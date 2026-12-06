@@ -7,24 +7,9 @@ from typing import Any
 from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-const plotlyResizes = [];
-const plotlyReactCalls = [];
-const plotlyRestyleCalls = [];
-
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.getAttribute = () => "print";
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const elementsById = {};
-function makeEl(tag, id, parent = bodyEl) {
-  const el = new FakeNode(tag, id);
-  elementsById[id] = el;
-  parent.appendChild(el);
-  return el;
-}
+const plotlyResizes = plotlyMock.resizeCalls;
+const plotlyReactCalls = plotlyMock.reactCalls;
+const plotlyRestyleCalls = plotlyMock.restyleCalls;
 
 const ledgerCard = makeEl("article", "trade-ledger-card");
 ledgerCard.setAttribute("data-panel-id", "trade_ledger");
@@ -90,96 +75,20 @@ makeEl("input", "ledger-stock-gain-toggle", ledgerCard);
 makeEl("select", "ledger-sync-mode", ledgerCard);
 makeEl("button", "btn-ledger-mtm", ledgerCard);
 
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  getElementById(id) {
-    return elementsById[id] || null;
-  },
-  querySelector(sel) {
-    return docNode.querySelector(sel);
-  },
-  querySelectorAll(sel) {
-    return docNode.querySelectorAll(sel);
-  },
-  createElement(tag) {
-    return new FakeNode(tag);
-  },
-  addEventListener(type, fn) {
-    docNode.addEventListener(type, fn);
-  },
-  removeEventListener(type, fn) {
-    docNode.removeEventListener(type, fn);
-  },
-  dispatchEvent(ev) {
-    return docNode.dispatchEvent(ev);
-  },
+const origPurge = Plotly.purge.bind(Plotly);
+Plotly.purge = (el) => {
+  origPurge(el);
+  if (el === ledgerChart) {
+    for (const k of Object.keys(ledgerChartListeners)) {
+      delete ledgerChartListeners[k];
+    }
+  }
 };
-
-globalThis.window = {
-  CustomEvent: globalThis.CustomEvent,
-  location: { reload() {} },
-  Plotly: {
-    react(el, traces, layout, cfg) {
-      el.data = traces;
-      el.layout = layout;
-      plotlyReactCalls.push({ id: el ? el.id : "", traces, layout, cfg });
-    },
-    relayout() {
-      return Promise.resolve();
-    },
-    restyle(el, update, indices) {
-      plotlyRestyleCalls.push({ id: el ? el.id : "", update, indices });
-      return Promise.resolve();
-    },
-    purge(el) {
-      if (el) el.data = null;
-      if (el === ledgerChart) {
-        for (const k of Object.keys(ledgerChartListeners)) {
-          delete ledgerChartListeners[k];
-        }
-      }
-    },
-    Plots: {
-      resize(el) {
-        plotlyResizes.push(el ? el.id : "");
-      },
-    },
-  },
-  localStorage: {
-    getItem(k) {
-      return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
-    },
-    setItem(k, v) {
-      store[k] = String(v);
-    },
-    removeItem(k) {
-      delete store[k];
-    },
-  },
-  getComputedStyle() {
-    return {
-      getPropertyValue(name) {
-        if (name === "--accent-call-bg") return "rgba(15, 110, 79, 0.11)";
-        if (name === "--accent-put-bg") return "rgba(168, 32, 32, 0.11)";
-        return "#111111";
-      },
-    };
-  },
-  fetch: async (url, init) => nextFetchImpl(url, init),
-  addEventListener() {},
-  removeEventListener() {},
-  setTimeout(cb) {
-    cb();
-    return 1;
-  },
-  clearTimeout() {},
-  requestAnimationFrame(cb) {
-    cb(16);
-    return 1;
-  },
-  cancelAnimationFrame() {},
-};
+domEnv.setCssVars({
+  "--accent-call-bg": "rgba(15, 110, 79, 0.11)",
+  "--accent-put-bg": "rgba(168, 32, 32, 0.11)",
+});
+domEnv.setSyncTimeout(true);
 """
 
 

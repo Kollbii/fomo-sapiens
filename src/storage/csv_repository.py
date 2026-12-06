@@ -24,6 +24,7 @@ from src.storage._atomic import (
     atomic_write_bytes,
     atomic_write_csv,
     path_stat_sig,
+    read_validated_csv,
 )
 from src.storage.quality import measure_quote_quality
 from src.storage.schema import (
@@ -237,19 +238,13 @@ class CSVRepository:
 
     # ------------------------------------------------------------------ read
     def _read_csv(self, path: Path) -> pl.DataFrame:
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                header = fh.readline().strip().split(",")
-            if tuple(header) != COLUMNS:
-                raise StorageSchemaError(
-                    f"{path.name}: header does not match the {len(COLUMNS)}-column schema"
-                )
-            df = pl.read_csv(path, schema=OPTION_CHAIN_POLARS_SCHEMA)
-        except StorageSchemaError:
-            raise
-        except (pl.exceptions.PolarsError, UnicodeDecodeError, OSError) as exc:
-            raise StorageSchemaError(f"{path.name}: unreadable or corrupt CSV: {exc}") from exc
-        return validate_frame(df, path.name)
+        return read_validated_csv(
+            path,
+            columns=COLUMNS,
+            schema=OPTION_CHAIN_POLARS_SCHEMA,
+            non_nullable=NON_NULLABLE_COLUMNS,
+            allow_empty=False,
+        )
 
     def load_snapshot(self, ticker: str, snapshot_id: str) -> pl.DataFrame:
         path = self.snapshot_path(ticker, snapshot_id)

@@ -494,7 +494,7 @@ def compute_desk_score(
     primary_call_wall: float | None = None,
     primary_put_wall: float | None = None,
 ) -> DeskScoreBreakdown:
-    """Weighted 0–100 score: 30% EV/risk, 25% Ann RoR, 20% POP, 15% Liquidity, 10% Cushion."""
+    """Weighted 0-100 score: 30% EV/risk, 25% Ann RoR, 20% POP, 15% Liquidity, 10% Cushion."""
     ev_score = _scale_0_100(risk.expected_return_on_risk_pct, -15.0, 35.0, default=35.0)
     yield_score = _scale_0_100(risk.annualized_ror_pct, 0.0, 150.0, default=20.0)
     pop_score = _scale_0_100(risk.prob_of_profit_pct, 30.0, 85.0, default=40.0)

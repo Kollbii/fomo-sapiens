@@ -10,6 +10,7 @@ import {
   fmtMoney,
   fmtNum,
   formatExpiryIso,
+  formatStrikeCompact,
   themeVars,
 } from "./helpers.js";
 import {
@@ -84,20 +85,6 @@ export function buildCorridorLegLookup(legs) {
     });
   }
   return lookup;
-}
-
-function fmtStrike(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) {
-    return "\u2014";
-  }
-  var n = Number(val);
-  if (Math.abs(n - Math.round(n)) < 1e-4) {
-    return String(Math.round(n));
-  }
-  if (Math.abs(n * 10 - Math.round(n * 10)) < 1e-4) {
-    return n.toFixed(1);
-  }
-  return n.toFixed(2);
 }
 
 export function updateCorridorSubsBadge(frame) {
@@ -365,7 +352,7 @@ export function buildCorridorCellTooltip(q, row, sideLabel, roles, sideLegs) {
       " (" +
       row.dte +
       "d) $" +
-      fmtStrike(row.strike) +
+      formatStrikeCompact(row.strike) +
       (legRoles.length ? "\n" + legRoles.join(", ") : "")
     );
   }
@@ -389,7 +376,7 @@ export function buildCorridorCellTooltip(q, row, sideLabel, roles, sideLegs) {
       " (" +
       q.dte +
       "d) $" +
-      fmtStrike(q.strike) +
+      formatStrikeCompact(q.strike) +
       " " +
       sideLabel,
     "Expiry (DTE): " + formatExpiryIso(q.expiry) + " (" + q.dte + "d)",
@@ -575,7 +562,7 @@ export function renderCorridorTable(frame) {
         " (" +
         row.dte +
         "d) \u2022 $" +
-        fmtStrike(row.strike) +
+        formatStrikeCompact(row.strike) +
         (strikeRoles.length ? " \u2022 " + strikeRoles.join(" / ") : "")
     );
 
@@ -624,7 +611,7 @@ export function renderCorridorTable(frame) {
         strikeTitle +
         '">' +
         '<span class="corridor-strike-value">$' +
-        escapeHtml(fmtStrike(row.strike)) +
+        escapeHtml(formatStrikeCompact(row.strike)) +
         "</span>" +
         offExpHtml +
         (badgesHtml ? '<span class="corridor-strike-badges">' + badgesHtml + "</span>" : "") +
@@ -755,7 +742,7 @@ function formatCorridorLegMarkerHover(leg) {
     "<b>" +
       escapeHtml(sidePrefix + leg.right + qtySuffix) +
       "</b> $" +
-      escapeHtml(fmtStrike(leg.strike)),
+      escapeHtml(formatStrikeCompact(leg.strike)),
     "Expiry: " + escapeHtml(formatExpiryIso(leg.expiry) + dteTxt),
   ];
   var q = leg.quote;
@@ -1062,7 +1049,7 @@ export function renderCorridorChart(frame, t) {
     var markerLabel = escapeHtml(
       legDesc +
         " $" +
-        fmtStrike(grp.strike) +
+        formatStrikeCompact(grp.strike) +
         (grp.isOffExpiry && dteList.length ? " (" + dteList.join(", ") + ")" : "")
     );
     var markerColor =

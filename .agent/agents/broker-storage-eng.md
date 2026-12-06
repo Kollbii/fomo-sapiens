@@ -20,6 +20,7 @@ owns:
   - src/core/calendar.py
   - src/core/config.py
   - src/core/exceptions.py
+  - src/core/redaction.py
   - src/core/time_utils.py
   - src/storage/
   - src/broker/
@@ -36,6 +37,7 @@ owns:
   - docker-compose.yml
   - .dockerignore
   - .gitignore
+  - .github/workflows/ci.yml
   - tests/conftest.py
   - tests/support/
   - tests/unit/test_calendar.py

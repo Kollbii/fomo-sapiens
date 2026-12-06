@@ -293,7 +293,7 @@ def test_fetcher_burst_pacing_yields_and_mid_batch_disconnect_raises_gateway_err
 
     fake_ib2.ticker_factory = _drop_factory
     fetcher2 = PagedOptionChainFetcher(client2, sleep=noop_sleep)
-    with pytest.raises(GatewayConnectionError, match="market-data collection.*IBKR 1100"):
+    with pytest.raises(GatewayConnectionError, match=r"market-data collection.*IBKR 1100"):
         run_coro(fetcher2._fetch_page_delayed(contracts[:5]))
     assert not client2.is_connected
     # Already-subscribed contracts prior to socket failure are still cancelled cleanly
@@ -489,8 +489,8 @@ def test_two_pass_sequential_short_dte_fetch_merges_and_cleans_up() -> None:
     assert {r.underlying_price for r in res.rows} == {140.0}
     assert res.rows == sorted(res.rows, key=lambda r: (r.expiry, r.strike, r.right))
     assert any(
-        "Synced 30–120d (12 contracts) + 0–29d for Backtest (24 contracts) -> 36 total archived"
-        in n
+        "Synced 30\u2013120d (12 contracts) + 0\u201329d for Backtest (24 contracts) "
+        "-> 36 total archived" in n
         for n in res.notices
     )
 
@@ -714,10 +714,11 @@ def test_progress_collector_equals_result_on_success() -> None:
     res1 = run_coro(
         fetcher.fetch_option_chain("NVDA", range_pct=0.20, strike_step=5.0, progress=progress)
     )
-    assert progress.short_plan is None
-    assert progress.pages_finished == 2
-    assert progress.context is not None
-    assert progress.rows(progress.context) == res1.rows
+    reused: Any = progress
+    assert reused.short_plan is None
+    assert reused.pages_finished == 2
+    assert reused.context is not None
+    assert reused.rows(reused.context) == res1.rows
 
 
 def test_progress_keeps_finished_pages_when_pass2_is_cancelled_mid_page() -> None:

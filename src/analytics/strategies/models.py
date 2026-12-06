@@ -166,7 +166,7 @@ class ChainVolContext(BaseModel):
 
 
 class DeskScoreBreakdown(BaseModel):
-    """Transparent 0–100 composite quality score and sub-component weights."""
+    """Transparent 0-100 composite quality score and sub-component weights."""
 
     model_config = ConfigDict(extra="forbid")
 

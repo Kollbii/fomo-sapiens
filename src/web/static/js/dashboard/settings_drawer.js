@@ -108,6 +108,9 @@ export function applyThemeChoice(nextTheme) {
   }
   writePref("ibkr_options_theme", theme);
   updateUiSettings({ theme: theme });
+  if (typeof document !== "undefined" && typeof CustomEvent === "function") {
+    document.dispatchEvent(new CustomEvent("ibkr:theme-changed", { detail: { theme: theme } }));
+  }
   updateThemeToggleLabel();
   syncAppearanceButtons(theme);
   if (state.chainData) {
@@ -130,7 +133,7 @@ function syncAppearanceButtons(themeOverride) {
   }
 }
 
-export function syncSettingsDrawerFromState() {
+function syncSettingsDrawerFromState() {
   var prefs = loadUiSettings();
 
   var kpiCb = byId("setting-show-kpi-strip");
@@ -226,7 +229,7 @@ export function syncSettingsDrawerFromState() {
   }
 }
 
-export function resetAllUiPreferences() {
+function resetAllUiPreferences() {
   removePref(UI_SETTINGS_KEY);
   for (var i = 0; i < LEGACY_PREF_KEYS.length; i++) {
     removePref(LEGACY_PREF_KEYS[i]);

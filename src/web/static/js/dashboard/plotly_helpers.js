@@ -164,7 +164,9 @@ export function schedulePlotlyResize(canvasEl) {
 export function safePlotlyReact(canvasEl, traces, layout, config) {
   if (!canvasEl || typeof window.Plotly === "undefined") return;
   canvasEl.classList.remove("is-idle");
-  canvasEl.innerHTML = "";
+  if (!canvasEl.data) {
+    canvasEl.innerHTML = "";
+  }
   window.Plotly.react(
     canvasEl,
     traces,

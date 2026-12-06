@@ -65,7 +65,7 @@ def _row(
         dte=37,
         strike=strike,
         moneyness_pct=(strike - 145.0) / 145.0,
-        right=right,  # type: ignore[arg-type]
+        right=right,
         bid=bid,
         ask=ask,
         mid=mid,
@@ -676,7 +676,7 @@ def test_merged_short_dte_archive_isolates_dashboard_and_strategy_lab(tmp_path: 
             dte=dte,
             strike=strike,
             moneyness_pct=((strike - 145.0) / 145.0) * 100.0,
-            right=right,  # type: ignore[arg-type]
+            right=right,
             bid=2.4,
             ask=2.6,
             mid=2.5,
@@ -739,7 +739,7 @@ def test_merged_short_dte_archive_isolates_dashboard_and_strategy_lab(tmp_path: 
                 short_dte_contract_count=5,
                 short_dte_range=(0, 29),
                 notices=(
-                    "Synced 30–120d (4 contracts) + 0–29d for Backtest "
+                    "Synced 30\u2013120d (4 contracts) + 0\u201329d for Backtest "
                     "(5 contracts) -> 9 total archived",
                 ),
             )

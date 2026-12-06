@@ -3,6 +3,10 @@
 import { state } from "./state.js";
 import { escapeHtml } from "./helpers.js";
 import {
+  renderChartIdlePlaceholder,
+  safePlotlyReact,
+} from "./plotly_helpers.js";
+import {
   fmtPct,
   signedMoney,
 } from "./backtest_tables.js";
@@ -112,23 +116,12 @@ export function legendTopConfig(t) {
 }
 
 export function plotRobChart(el, traces, layout) {
-  if (!el || typeof window.Plotly === "undefined") return;
-  el.classList.remove("is-idle");
-  if (!el.data) {
-    el.innerHTML = "";
-  }
-  window.Plotly.react(el, traces, layout, {
-    responsive: true,
-    displayModeBar: false,
-  });
+  safePlotlyReact(el, traces, layout);
 }
 
 export function purgeRobPlaceholder(el, msgHtml) {
-  if (!el) return;
-  if (typeof window.Plotly !== "undefined" && el.data) {
-    window.Plotly.purge(el);
+  renderChartIdlePlaceholder(el, msgHtml);
+  if (el) {
+    el._robSensitivityClickBound = false;
   }
-  el._robSensitivityClickBound = false;
-  el.classList.add("is-idle");
-  el.innerHTML = '<div class="strategy-empty-state">' + msgHtml + "</div>";
 }

@@ -13,6 +13,25 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def parse_utc_iso(raw: str) -> datetime:
+    """Parse an ISO-8601 timestamp string (supporting trailing ``'Z'``) into aware UTC."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("Empty ISO-8601 timestamp")
+    normalized = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    return ensure_utc(datetime.fromisoformat(normalized))
+
+
+def try_parse_utc_iso(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into aware UTC, or ``None`` if empty/invalid."""
+    if not raw or not raw.strip():
+        return None
+    try:
+        return parse_utc_iso(raw)
+    except ValueError:
+        return None
+
+
 def utc_now_iso(now: datetime | None = None) -> str:
     """Format a UTC timestamp as ``YYYY-MM-DDTHH:MM:SSZ``."""
     target = datetime.now(UTC) if now is None else ensure_utc(now)

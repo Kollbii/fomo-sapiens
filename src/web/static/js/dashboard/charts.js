@@ -3,6 +3,8 @@
 export {
   baseLayout,
   makeVerticalMarker,
+} from "./plotly_helpers.js";
+export {
   purgeCharts,
   renderAnomaliesChart,
   renderCorridorEmptyPlaceholder,
@@ -11,7 +13,6 @@ export {
   renderStrategyEmptyPlaceholder,
 } from "./charts_secondary.js";
 export {
-  appendDteBucketOptions,
   populateWallsDteFilter,
   renderWallsChart,
   restoreWallsPreferences,

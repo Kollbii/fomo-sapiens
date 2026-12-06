@@ -240,18 +240,18 @@ def describe_failed_filters(names: Sequence[ScreenerFilterName], params: Screene
         elif name == "require_positive_natural" and params.require_positive_natural:
             labels.append("+natural fill")
         elif name == "require_outside_1sigma" and params.require_outside_1sigma:
-            labels.append("outside 1σ")
+            labels.append("outside 1\u03c3")
     return ", ".join(labels)
 
 
 def format_legs_label(legs: Sequence[EvaluatedLeg]) -> str:
     """Compact leg notation in builder leg order, joined with ` / `.
 
-    Token = sign (`+` BUY, `−` U+2212 SELL) + quantity with `x` when above 1 + right (`C` / `P`)
-    + strike without trailing zeros: `−P150 / +P145` (Bull Put), `+C145 / −C155` (Bull Call),
-    `+P135 / −P140 / −C150 / +C155` (Iron Condor), `+2xC150` (qty 2). When the legs span more
+    Token = sign (`+` BUY, `-` U+2212 SELL) + quantity with `x` when above 1 + right (`C` / `P`)
+    + strike without trailing zeros: `-P150 / +P145` (Bull Put), `+C145 / -C155` (Bull Call),
+    `+P135 / -P140 / -C150 / +C155` (Iron Condor), `+2xC150` (qty 2). When the legs span more
     than one expiry (Diagonal) every token ends with its ISO expiry:
-    `+C130 2027-01-08 / −C155 2026-12-18`.
+    `+C130 2027-01-08 / -C155 2026-12-18`.
     """
     multi_expiry = len({leg.expiry for leg in legs}) > 1
     tokens: list[str] = []

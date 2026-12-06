@@ -78,7 +78,7 @@ def fetch_elbstream_logo(
     for fmt in ("svg", "png"):
         ext_hint: LogoExt = "svg" if fmt == "svg" else "png"
         url = ELBSTREAM_LOGO_URL.format(ticker=symbol, fmt=fmt)
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310 - HTTPS URL constant
             url,
             headers={
                 "User-Agent": "ibkr-options-analyzer/1.0",

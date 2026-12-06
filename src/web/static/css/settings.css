@@ -3,7 +3,7 @@
 .settings-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: var(--z-backdrop);
   background: var(--backdrop-scrim);
 }
 
@@ -16,7 +16,7 @@
   top: 0;
   right: 0;
   bottom: 0;
-  z-index: 100;
+  z-index: var(--z-drawer);
   width: min(440px, 94vw);
   background: var(--bg-elevated);
   border-left: 1px solid var(--border-strong);

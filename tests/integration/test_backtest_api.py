@@ -537,8 +537,12 @@ def test_backtest_entry_filters_skipped_kpis_and_ui_controls(
 
                 r_js_charts = await client.get("/static/js/dashboard/backtest_charts.js")
                 assert r_js_charts.status_code == 200
-                assert "if (!dom.backtestChartEl.data)" in r_js_charts.text
-                assert "window.Plotly.purge(dom.backtestChartEl)" in r_js_charts.text
+                assert "safePlotlyReact(dom.backtestChartEl" in r_js_charts.text
+                assert "renderChartIdlePlaceholder(dom.backtestChartEl" in r_js_charts.text
+                r_js_plotly = await client.get("/static/js/dashboard/plotly_helpers.js")
+                assert r_js_plotly.status_code == 200
+                assert "if (!canvasEl.data)" in r_js_plotly.text
+                assert "window.Plotly.purge(canvasEl)" in r_js_plotly.text
                 assert "&bull;" not in r_js_charts.text
                 assert "&mdash;" not in r_js_charts.text
 

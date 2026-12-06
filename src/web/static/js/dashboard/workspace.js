@@ -13,14 +13,14 @@ import {
   refreshFromIBKR,
 } from "./network.js";
 
-export function setPullScopeOpen(open) {
+function setPullScopeOpen(open) {
   if (!dom.pullScopePanel || !dom.pullScopeToggle) return;
   var show = Boolean(open);
   dom.pullScopePanel.hidden = !show;
   dom.pullScopeToggle.setAttribute("aria-expanded", show ? "true" : "false");
 }
 
-export function setStickyBarVisible(visible) {
+function setStickyBarVisible(visible) {
   if (!dom.stickyContextBar) return;
   var show = Boolean(visible);
   dom.stickyContextBar.classList.toggle("is-visible", show);

@@ -27,6 +27,7 @@ import {
   formatRangeShort,
   formatStepShort,
   formatStrategyShortLabel,
+  formatStrikeCompact,
   formatStrikeShort,
   partialReasonLabel,
   signedMoney,
@@ -37,8 +38,6 @@ import {
   buildRefreshDtePayload,
   computeResolvedCorridorExpiry,
   defaultIncludeShortDte,
-  defaultPrimaryDteMax,
-  defaultPrimaryDteMin,
   formatAutoFollowLabel,
   formatCorridorAutoFollowLabel,
   matchesDteFilterValue,
@@ -55,8 +54,6 @@ import {
 import { clearAlertBanner, showBanner } from "./banners.js";
 import {
   buildLogoBadge,
-  logoMonogramColor,
-  populateLogoBadge,
   syncActiveTickerLogo,
 } from "./logos.js";
 
@@ -68,9 +65,6 @@ export {
   clearAlertBanner,
   computeResolvedCorridorExpiry,
   currentTheme,
-  defaultIncludeShortDte,
-  defaultPrimaryDteMax,
-  defaultPrimaryDteMin,
   escapeHtml,
   extractApiErrorMessage,
   fmtInt,
@@ -84,12 +78,11 @@ export {
   formatRangeShort,
   formatStepShort,
   formatStrategyShortLabel,
+  formatStrikeCompact,
   formatStrikeShort,
-  logoMonogramColor,
   matchesDteFilterValue,
   parseDashboardDteWindow,
   partialReasonLabel,
-  populateLogoBadge,
   readJsonPref,
   readPref,
   removePref,
@@ -477,17 +470,6 @@ export function configuredMarketDataMode() {
     return String(bootstrap.marketDataMode).toUpperCase();
   }
   return configuredDefaultMdType() <= 2 ? "LIVE" : "DELAYED";
-}
-
-export function activeStatusMdType() {
-  if (
-    state.status &&
-    state.status.active_market_data_type !== null &&
-    state.status.active_market_data_type !== undefined
-  ) {
-    return Number(state.status.active_market_data_type);
-  }
-  return configuredDefaultMdType();
 }
 
 export function configuredFeedBannerSummary() {

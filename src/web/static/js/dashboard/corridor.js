@@ -79,7 +79,7 @@ export function restoreCorridorPreferences() {
   }
 }
 
-export function syncCorridorGatewayState() {
+function syncCorridorGatewayState() {
   var offline = Boolean(state.status && state.status.connected === false);
   if (dom.corridorRefreshBtn && !state.corridorBusy) {
     dom.corridorRefreshBtn.disabled = offline;
@@ -942,14 +942,6 @@ registerPanelLifecycle("corridor", {
 });
 
 export {
-  buildCorridorCellTooltip,
   buildCorridorLegLookup,
-  corridorKey,
-  getDefaultMaxContracts,
-  getDefaultWindowStrikes,
-  getHardMaxContracts,
   renderCorridorChart,
-  renderCorridorLadderChart,
-  renderCorridorTable,
-  updateCorridorSubsBadge,
 } from "./corridor_render.js";

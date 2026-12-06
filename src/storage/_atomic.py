@@ -12,6 +12,8 @@ from pathlib import Path
 
 import polars as pl
 
+from src.core.exceptions import StorageSchemaError
+
 StatSig = tuple[int, int, int, int]
 
 
@@ -107,3 +109,43 @@ def atomic_write_csv(
         os.replace(tmp, path)
     finally:
         _discard_tmp(tmp)
+
+
+def read_validated_csv(
+    path: Path,
+    *,
+    columns: tuple[str, ...],
+    schema: pl.Schema,
+    non_nullable: tuple[str, ...] = (),
+    allow_empty: bool = False,
+) -> pl.DataFrame:
+    """Read `path` into a Polars DataFrame, validating header, schema, emptiness, and nulls."""
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            first_line = fh.readline().strip()
+        if not first_line:
+            raise StorageSchemaError(f"{path.name}: empty CSV missing header")
+        header = tuple(first_line.split(","))
+        if header != columns:
+            raise StorageSchemaError(
+                f"{path.name}: header does not match the {len(columns)}-column schema"
+            )
+        df = pl.read_csv(path, schema=schema)
+    except StorageSchemaError:
+        raise
+    except (pl.exceptions.PolarsError, UnicodeDecodeError, OSError) as exc:
+        raise StorageSchemaError(f"{path.name}: unreadable or corrupt CSV: {exc}") from exc
+
+    if not allow_empty and df.height == 0:
+        raise StorageSchemaError(f"{path.name}: no data rows")
+    if tuple(df.columns) != columns:
+        raise StorageSchemaError(
+            f"{path.name}: columns do not match the {len(columns)}-column schema"
+        )
+    if df.schema != schema:
+        raise StorageSchemaError(f"{path.name}: column dtypes do not match expected schema")
+    if df.height > 0:
+        for col in non_nullable:
+            if col in df.columns and df[col].null_count() > 0:
+                raise StorageSchemaError(f"{path.name}: null values in required column '{col}'")
+    return df

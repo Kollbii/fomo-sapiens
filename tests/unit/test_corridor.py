@@ -305,7 +305,7 @@ def test_select_wall_corridor_disjoint_walls_pairs_call_and_put_at_88_cap() -> N
     for spec in sel.specs:
         by_strike.setdefault(spec.strike, set()).add(spec.right)
 
-    tier1_specs = [s for s in sel.specs if int(round(s.strike)) in tier1_strikes]
+    tier1_specs = [s for s in sel.specs if round(s.strike) in tier1_strikes]
     assert len(tier1_specs) == 84
     for strike_num in tier1_strikes:
         assert by_strike[float(strike_num)] == {"C", "P"}

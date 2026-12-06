@@ -11,12 +11,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from typing import Final
 
 from src.core.calendar import et_date
 from src.core.exceptions import StorageSchemaError
-from src.core.time_utils import today_et
+from src.core.time_utils import today_et, try_parse_utc_iso
 from src.services._concurrency import BlockingRunner
 from src.services.schemas import WatchlistEntry, WatchlistResponse
 from src.storage.csv_repository import CSVRepository
@@ -29,21 +29,13 @@ FRESHNESS_UNAVAILABLE_NOTICE: Final = (
 )
 
 
-def _parse_utc(value: str) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
-
-
 def is_snapshot_today_et(snapshot_ts_utc: str, today_et: date) -> bool:
     """True when a snapshot's UTC timestamp falls on the US Eastern calendar day `today_et`.
 
     The one freshness rule shared by the watchlist and the Best Option screener; an unparsable
     timestamp is never fresh.
     """
-    ts = _parse_utc(snapshot_ts_utc)
+    ts = try_parse_utc_iso(snapshot_ts_utc)
     return ts is not None and et_date(ts) == today_et
 
 

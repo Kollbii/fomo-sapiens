@@ -246,6 +246,9 @@ class _LiveStream:
     def active(self) -> bool:
         return not self.closed and self.stop_reason is None
 
+    def is_stopped(self) -> bool:
+        return self.stop_reason is not None
+
     def current_spec(self) -> LiveLegsSpec:
         """The leg stream's `spec_source`: the latest allocation (remembered as handed out)."""
         self.handed_version = self.desired.version
@@ -576,16 +579,16 @@ class ScreenerLiveService:
         try:
             if self._is_busy():
                 raise ScreenerLiveBusyError(SCREENER_LIVE_BUSY_MESSAGE)
-            if stream.stop_reason is None:
+            if not stream.is_stopped():
                 async for legs_frame in legs_stream:
                     frame = await self._live_frame(stream, legs_frame, sequence + 1)
-                    if stream.stop_reason is not None:
+                    if stream.is_stopped():
                         break  # stopped while re-picking: no live frame after the stop
                     sequence += 1
                     yield frame
                     if max_frames is not None and sequence >= max_frames:
                         return
-            if stream.stop_reason is not None:
+            if stream.is_stopped():
                 yield self._stopped_frame(stream, sequence + 1)
         finally:
             stream.closed = True

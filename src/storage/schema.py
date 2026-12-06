@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from collections import Counter
@@ -257,9 +258,7 @@ def infer_chain_step_and_range(df: pl.DataFrame) -> tuple[float | None, float | 
     strikes = sorted({float(s) for s in df["strike"].to_list() if s is not None})
     inferred_step: float | None = None
     if len(strikes) >= 2:
-        diffs = [
-            round(b - a, 4) for a, b in zip(strikes, strikes[1:], strict=False) if b - a > 1e-6
-        ]
+        diffs = [round(b - a, 4) for a, b in itertools.pairwise(strikes) if b - a > 1e-6]
         if diffs:
             counts = Counter(diffs)
             inferred_step = min(counts, key=lambda d: (-counts[d], d))

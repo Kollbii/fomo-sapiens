@@ -149,9 +149,6 @@
     margin-left: 0;
     flex: 1 0 100%;
   }
-  .wl-load-bar {
-    flex: 1 0 100%;
-  }
   .wl-add__input {
     width: 96px;
   }

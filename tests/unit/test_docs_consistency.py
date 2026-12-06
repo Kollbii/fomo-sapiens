@@ -19,7 +19,7 @@ DOC_FILES = sorted(
 )
 WEB_DIR = ROOT / "src" / "web"
 ELEMENT_ID_RE = re.compile(r"`#([a-z][a-z0-9-]+)`")
-ROUTE_RE = re.compile(r"\b(GET|POST) (/api/[A-Za-z0-9_/{}-]+)")
+ROUTE_RE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE) (/api/[A-Za-z0-9_/{}-]+)")
 
 
 def _web_corpus() -> str:
@@ -64,6 +64,24 @@ def test_documented_api_routes_exist() -> None:
         if not any(m == method and pat.match(path) for m, pat in served)
     )
     assert missing == [], f"documented routes not served by the app: {missing}"
+
+
+def test_served_api_routes_are_documented() -> None:
+    schema = create_app().openapi()
+    served = sorted(
+        (method.upper(), path)
+        for path, ops in schema["paths"].items()
+        for method in ops
+        if path.startswith("/api/")
+    )
+    assert served, "no /api/* routes found in OpenAPI schema"
+    documented = {
+        (method, path)
+        for doc in DOC_FILES
+        for method, path in ROUTE_RE.findall(doc.read_text(encoding="utf-8"))
+    }
+    undocumented = [route for route in served if route not in documented]
+    assert undocumented == [], f"served /api/* routes missing from docs: {undocumented}"
 
 
 def test_documented_design_tokens_are_defined_in_css() -> None:

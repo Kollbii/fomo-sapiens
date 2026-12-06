@@ -107,7 +107,8 @@ class SpreadCohortMatrix:
             if c.entry_idx >= end:
                 break
             horizon = end - c.entry_idx
-            assert horizon >= 1
+            if horizon < 1:
+                continue
             sliced_cohorts.append(
                 SpreadCohortEntry(
                     entry_idx=c.entry_idx - start,
@@ -765,7 +766,7 @@ def _run_stateful_rolling_cohorts(
                 starts = list(range(0, max_start + 1))
             else:
                 raw_idx = np.linspace(0, max_start, cohort_config.max_rolling_starts)
-                starts = sorted({int(round(float(x))) for x in raw_idx})
+                starts = sorted({round(float(x)) for x in raw_idx})
 
             for s_idx in starts:
                 end_idx = min(total_bars, s_idx + horizon)

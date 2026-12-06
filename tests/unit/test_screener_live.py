@@ -11,6 +11,7 @@ are linear in the strike by default, which makes every combination of a window t
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -428,7 +429,7 @@ class _Env:
                 snapshot_id=self.snaps[ticker],
                 strategy_kind=kind,
                 legs=[
-                    StrategyLegInput(side=side, right=right, strike=strike, expiry=expiry)  # type: ignore[arg-type]
+                    StrategyLegInput(side=side, right=right, strike=strike, expiry=expiry)
                     for side, right, strike, expiry in legs
                 ],
             )
@@ -686,7 +687,7 @@ def test_repick_switches_to_a_strictly_higher_ror_neighbour_and_keeps_legs_on_ti
     row = second.rows[0]
     assert (row.live_status, row.adjusted, row.keep_reason) == ("live", True, None)
     assert _strikes(second, _BULL_PUT) == (105.0, 100.0)
-    assert row.legs_label == "−P105 / +P100"
+    assert row.legs_label == "\u2212P105 / +P100"
     assert row.risk is not None and row.risk.return_on_risk_pct == 42.9
     assert row.passes_filters is True
 
@@ -1254,7 +1255,7 @@ def test_frames_arrive_about_every_second_on_the_virtual_clock(
         return stamps
 
     stamps = run_virtual_loop(_scenario())
-    assert [round(b - a, 6) for a, b in zip(stamps, stamps[1:], strict=False)] == [1.0, 1.0, 1.0]
+    assert [round(b - a, 6) for a, b in itertools.pairwise(stamps)] == [1.0, 1.0, 1.0]
     _assert_released(env)
 
 

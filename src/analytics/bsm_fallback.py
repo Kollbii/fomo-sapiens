@@ -366,7 +366,8 @@ def enrich_missing_greeks(
             vega_list[row_idx] = float(v_good[pos])
             source_list[row_idx] = "BSM_FALLBACK"
 
-    assert len(source_list) == n
+    if len(source_list) != n:
+        raise RuntimeError(f"Expected {n} BSM source entries, got {len(source_list)}")
     enriched = df.with_columns(
         pl.Series("iv", iv_list, dtype=pl.Float64),
         pl.Series("delta", delta_list, dtype=pl.Float64),

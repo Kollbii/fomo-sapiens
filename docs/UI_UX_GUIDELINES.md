@@ -6,7 +6,7 @@
 > only in `src/web/static/css/tokens.css`.
 
 ## 1. Design Philosophy & Golden UI/UX Standards
-1. **NYT editorial hierarchy:** high-contrast serif mastheads and section titles, double editorial rules (`--border-editorial`), clear separation between analytical blocks, journalistic framing of key levels.
+1. **NYT editorial hierarchy:** high-contrast serif mastheads and section titles, double editorial rules, clear separation between analytical blocks, journalistic framing of key levels.
 2. **Financial-terminal density:** monospaced tabular numerals, compact table padding, pill/keyboard navigation, consistent semantic colors for Calls, Puts, and anomalies.
 3. **Golden UX heuristics (Nielsen & Shneiderman):**
    - **Visibility of system status:** every network pull, background batch, SSE stream, or local calculation surfaces its source, progress, and freshness without ambiguity; interactive controls expose immediate hover, pressed, dirty, and `:focus-visible` states.
@@ -43,7 +43,6 @@
 | `--text-secondary` | `#4A4A4A` | `#A0AAB8` | Subtitles, column headers |
 | `--text-muted` | `#5C5C5C` | `#8B97AA` | Timestamps, metadata, chart captions (WCAG AA `>= 4.5:1`) |
 | `--border-subtle` / `--border-strong` | `#DFDCD2` / `#111111` | `#252E3E` / `#3B475C` | Hairlines / emphasis borders |
-| `--border-editorial` | `3px double #111111` | `1px solid #3B475C` | Major section separators |
 | `--accent-primary` | `#1A1A1A` | `#38BDF8` | Primary actions & active tabs (Terminal Cyan `9.08:1` on canvas) |
 | `--accent-call` | `#0F6E4F` | `#10B981` | Calls, Call Walls |
 | `--accent-put` | `#A82020` | `#F25555` | Puts, Put Walls (WCAG AA `>= 4.5:1` on all surfaces) |

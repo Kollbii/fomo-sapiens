@@ -134,7 +134,7 @@ def _chain_rows(ticker: str, snap_id: str) -> list[dict[str, Any]]:
             dte=9 if expiry == "2026-11-20" else 37,
             strike=strike,
             moneyness_pct=(strike - spot) / spot,
-            right=right,  # type: ignore[arg-type]
+            right=right,
             bid=bid,
             ask=ask,
             mid=(bid + ask) / 2.0,

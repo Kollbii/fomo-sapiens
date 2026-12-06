@@ -130,7 +130,7 @@ BatchIdPath = Path(pattern=BATCH_ID_PATTERN)
 @router.get("/status", response_model=GatewayStatusResponse)
 async def api_status(
     ticker: str | None = None,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> GatewayStatusResponse:
     return await _in_thread(svc.get_status, ticker=ticker)
 
@@ -138,7 +138,7 @@ async def api_status(
 @router.get("/snapshots/{ticker}", response_model=SnapshotsListResponse)
 async def api_snapshots(
     ticker: str,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> SnapshotsListResponse:
     return await _in_thread(svc.list_snapshots, ticker)
 
@@ -149,7 +149,7 @@ async def api_chain(
     snapshot_id: str | None = Query(default=None),
     dte_min: int | None = Query(default=None, ge=0, le=120),
     dte_max: int | None = Query(default=None, ge=0, le=120),
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> ChainAnalyticsResponse:
     return await _in_thread(
         svc.load_chain_analytics,
@@ -164,7 +164,7 @@ async def api_chain(
 async def api_csv_download(
     ticker: str,
     snapshot_id: str | None = Query(default=None),
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> FileResponse:
     csv_path = await _in_thread(svc.resolve_csv_path, ticker, snapshot_id=snapshot_id)
     return FileResponse(path=csv_path, media_type="text/csv", filename=csv_path.name)
@@ -173,7 +173,7 @@ async def api_csv_download(
 @router.post("/refresh", response_model=ChainAnalyticsResponse)
 async def api_refresh(
     payload: RefreshRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> ChainAnalyticsResponse:
     return await svc.refresh_chain(payload)
 
@@ -181,14 +181,14 @@ async def api_refresh(
 @router.post("/refresh/batch", response_model=BatchRefreshStatus, status_code=202)
 async def api_batch_start(
     payload: BatchRefreshRequest,
-    batch: BatchRefreshService = Depends(get_batch_service),  # noqa: B008
+    batch: BatchRefreshService = Depends(get_batch_service),
 ) -> BatchRefreshStatus:
     return await batch.start(payload)
 
 
 @router.get("/refresh/batch/current", response_model=BatchRefreshStatus | None)
 async def api_batch_current(
-    batch: BatchRefreshService = Depends(get_batch_service),  # noqa: B008
+    batch: BatchRefreshService = Depends(get_batch_service),
 ) -> BatchRefreshStatus | None:
     return batch.current()
 
@@ -196,7 +196,7 @@ async def api_batch_current(
 @router.get("/refresh/batch/{batch_id}", response_model=BatchRefreshStatus)
 async def api_batch_get(
     batch_id: str = BatchIdPath,
-    batch: BatchRefreshService = Depends(get_batch_service),  # noqa: B008
+    batch: BatchRefreshService = Depends(get_batch_service),
 ) -> BatchRefreshStatus:
     return batch.get(batch_id)
 
@@ -204,14 +204,14 @@ async def api_batch_get(
 @router.post("/refresh/batch/{batch_id}/cancel", response_model=BatchRefreshStatus)
 async def api_batch_cancel(
     batch_id: str = BatchIdPath,
-    batch: BatchRefreshService = Depends(get_batch_service),  # noqa: B008
+    batch: BatchRefreshService = Depends(get_batch_service),
 ) -> BatchRefreshStatus:
     return batch.cancel(batch_id)
 
 
 @router.get("/watchlist", response_model=WatchlistResponse)
 async def api_watchlist(
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> WatchlistResponse:
     return await svc.watchlist.get_watchlist()
 
@@ -219,7 +219,7 @@ async def api_watchlist(
 @router.post("/watchlist/tickers", response_model=WatchlistResponse)
 async def api_watchlist_add(
     payload: WatchlistTickerRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> WatchlistResponse:
     return await svc.watchlist.add_ticker(payload.ticker)
 
@@ -227,7 +227,7 @@ async def api_watchlist_add(
 @router.delete("/watchlist/tickers/{ticker}", response_model=WatchlistResponse)
 async def api_watchlist_remove(
     ticker: str,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> WatchlistResponse:
     return await svc.watchlist.remove_ticker(ticker)
 
@@ -236,7 +236,7 @@ async def api_watchlist_remove(
 async def api_ticker_logo(
     ticker: str,
     refresh: bool = Query(default=False),
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> Response:
     logo = await svc.logos.get_logo(ticker, refresh=refresh)
     if logo is None:
@@ -253,7 +253,7 @@ async def api_ticker_logo(
 @router.post("/strategy/suggest", response_model=StrategySuggestResponse)
 async def api_strategy_suggest(
     payload: StrategySuggestRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> StrategySuggestResponse:
     return await _in_thread(svc.suggest_strategies, payload)
 
@@ -261,7 +261,7 @@ async def api_strategy_suggest(
 @router.post("/strategy/evaluate", response_model=StrategyEvaluationResponse)
 async def api_strategy_evaluate(
     payload: StrategyEvaluateRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> StrategyEvaluationResponse:
     return await _in_thread(svc.evaluate_strategy, payload)
 
@@ -269,14 +269,14 @@ async def api_strategy_evaluate(
 @router.post("/corridor/quotes", response_model=CorridorQuoteFrame)
 async def api_corridor_quotes(
     payload: CorridorQuotesRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> CorridorQuoteFrame:
     return await svc.fetch_corridor_quotes(payload)
 
 
 @router.post("/corridor/stop", response_model=CorridorStopResponse)
 async def api_corridor_stop(
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> CorridorStopResponse:
     return await svc.stop_corridor_streams()
 
@@ -291,7 +291,7 @@ async def api_corridor_stream(
     max_contracts: int = Query(default=88, ge=1, le=90),
     priority_legs: str | None = Query(default=None),
     max_frames: int | None = Query(default=None, ge=1, le=200),
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> StreamingResponse:
     gen = await svc.open_corridor_stream(
         ticker,
@@ -333,7 +333,7 @@ async def api_corridor_stream(
 @router.post("/screener/run", response_model=ScreenerRunResponse)
 async def api_screener_run(
     payload: ScreenerRunRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> ScreenerRunResponse:
     return await svc.screener.run(payload)
 
@@ -370,7 +370,7 @@ async def api_screener_stream(
     request: Request,
     q: str = Query(),
     max_frames: int | None = Query(default=None, ge=1, le=200),
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> StreamingResponse:
     live_request = _parse_screener_live_query(q)
     stream = await svc.screener_live.open_live_stream(
@@ -401,7 +401,8 @@ async def api_screener_stream(
             safe = describe_error(exc, ibkr=svc.settings.ibkr)
             yield format_sse_error("GATEWAY_OFFLINE", 503, safe.message)
         except ScreenerLiveBusyError as exc:
-            yield format_sse_error("REFRESH_BUSY", 409, str(exc))
+            safe = describe_error(exc, ibkr=svc.settings.ibkr)
+            yield format_sse_error(safe.code, 409, safe.message)
         except (OptionChainFetchError, PacingViolationError) as exc:
             yield format_sse_error("SCREENER_STREAM_ERROR", 502, describe_error(exc).message)
         except asyncio.CancelledError:
@@ -418,14 +419,14 @@ async def api_screener_stream(
 @router.post("/screener/stream/reallocate", response_model=ScreenerLiveReallocateResponse)
 async def api_screener_reallocate(
     payload: ScreenerLiveReallocateRequest,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> ScreenerLiveReallocateResponse:
     return await svc.screener_live.reallocate(payload)
 
 
 @router.post("/screener/stop", response_model=ScreenerLiveStopResponse)
 async def api_screener_stop(
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> ScreenerLiveStopResponse:
     return await svc.screener_live.stop_live_streams(reason="manual_stop")
 
@@ -437,7 +438,7 @@ async def api_ledger(
     group_by: LedgerGroupBy = "campaigns",
     view: LedgerView = "realized",
     include_stock_gain: bool = False,
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> LedgerDashboardResponse:
     return await _in_thread(
         svc.get_ledger_dashboard,
@@ -451,8 +452,8 @@ async def api_ledger(
 
 @router.post("/ledger/sync", response_model=LedgerSyncResponse)
 async def api_ledger_sync(
-    payload: LedgerSyncRequest = Body(default_factory=LedgerSyncRequest),  # noqa: B008
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    payload: LedgerSyncRequest = Body(default_factory=LedgerSyncRequest),
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> LedgerSyncResponse:
     return await svc.sync_ledger(
         mode=payload.mode,
@@ -462,8 +463,8 @@ async def api_ledger_sync(
 
 @router.post("/ledger/import", response_model=LedgerImportResponse)
 async def api_ledger_import(
-    file: UploadFile = File(...),  # noqa: B008
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    file: UploadFile = File(...),
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> LedgerImportResponse:
     try:
         raw_bytes = await file.read(MAX_LEDGER_IMPORT_BYTES + 1)
@@ -479,6 +480,6 @@ async def api_ledger_import(
 
 @router.post("/ledger/mtm", response_model=LedgerMTMRefreshResponse)
 async def api_ledger_mtm(
-    svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+    svc: AnalyzerService = Depends(get_web_service),
 ) -> LedgerMTMRefreshResponse:
     return await svc.refresh_open_ledger_mtm()

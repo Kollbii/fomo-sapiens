@@ -15,7 +15,7 @@ export function registerBacktestRobustnessBridge(hooks) {
   if (typeof hooks.resizeCharts === "function") robustnessBridge.resizeCharts = hooks.resizeCharts;
 }
 
-export function setSegActive(groupEl, attrName, value) {
+function setSegActive(groupEl, attrName, value) {
   if (!groupEl) return;
   var buttons = groupEl.querySelectorAll("button[" + attrName + "]");
   for (var i = 0; i < buttons.length; i++) {
@@ -26,7 +26,7 @@ export function setSegActive(groupEl, attrName, value) {
   }
 }
 
-export function optionalNumberInput(el, isInt) {
+function optionalNumberInput(el, isInt) {
   if (!el) return null;
   var raw = String(el.value || "").trim();
   if (!raw) return null;
@@ -34,7 +34,7 @@ export function optionalNumberInput(el, isInt) {
   return Number.isNaN(n) ? null : n;
 }
 
-export function optionalFilterNumberInput(el) {
+function optionalFilterNumberInput(el) {
   var n = optionalNumberInput(el, false);
   return n === null || n === 0 ? null : n;
 }

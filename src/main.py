@@ -169,7 +169,7 @@ def create_app(
     @application.get("/", response_class=HTMLResponse)
     async def index(
         request: Request,
-        svc: AnalyzerService = Depends(get_web_service),  # noqa: B008
+        svc: AnalyzerService = Depends(get_web_service),
     ) -> HTMLResponse:
         return templates.TemplateResponse(
             request=request,

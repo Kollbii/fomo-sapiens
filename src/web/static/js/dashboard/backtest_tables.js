@@ -7,8 +7,10 @@ import {
 } from "./state.js";
 import {
   escapeHtml,
+  fmtPct,
   fmtPlainMoney,
   formatStrategyShortLabel,
+  formatStrikeCompact,
   signedMoney,
   themeVars,
 } from "./helpers.js";
@@ -17,23 +19,11 @@ import {
   renderBacktestChart,
 } from "./backtest_charts.js";
 
-export { fmtPlainMoney, signedMoney };
-
-export function fmtPct(val, signed) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
-  var n = Number(val);
-  return (signed && n > 0 ? "+" : "") + n.toFixed(2) + "%";
-}
+export { fmtPct, signedMoney };
 
 function pnlClass(val) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "";
   return Number(val) >= 0 ? "is-pos" : "is-neg";
-}
-
-function fmtStrike(strike) {
-  var n = Number(strike);
-  if (Number.isNaN(n)) return String(strike || "");
-  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
 }
 
 function formatCompactLegs(legs) {
@@ -51,7 +41,7 @@ function formatCompactLegs(legs) {
     var leg = legs[j];
     var sign = leg.side === "BUY" ? "+" : "-";
     var qtyPrefix = Number(leg.qty || 1) > 1 ? Number(leg.qty) + "x" : "";
-    var base = sign + qtyPrefix + fmtStrike(leg.strike) + (leg.right || "");
+    var base = sign + qtyPrefix + formatStrikeCompact(leg.strike, "") + (leg.right || "");
     parts.push(sameExpiry ? base : base + " (" + (leg.expiry || "") + ")");
   }
   return sameExpiry ? parts.join(" / ") + " @ " + firstExpiry : parts.join(" / ");
@@ -110,7 +100,7 @@ function buildTradeDrawerHtml(tr, sim) {
             escapeHtml(leg.right) +
             "</td>" +
             "<td>$" +
-            escapeHtml(fmtStrike(leg.strike)) +
+            escapeHtml(formatStrikeCompact(leg.strike, "")) +
             "</td>" +
             '<td class="text-left">' +
             escapeHtml(leg.expiry) +
@@ -422,7 +412,7 @@ function formatStepLegMarks(step) {
         leg.price_used !== null && leg.price_used !== undefined
           ? "$" + Number(leg.price_used).toFixed(2)
           : "\u2014";
-      return fmtStrike(leg.strike) + (leg.right || "") + ":" + px;
+      return formatStrikeCompact(leg.strike, "") + (leg.right || "") + ":" + px;
     })
     .join(" / ");
 }
@@ -647,7 +637,7 @@ export function renderTradeLog(sim) {
         var parts = [];
         if (tr.wheel_phase) parts.push(tr.wheel_phase);
         if (Number(tr.stock_shares || 0) > 0 && tr.stock_cost_basis !== null && tr.stock_cost_basis !== undefined) {
-          parts.push(tr.stock_shares + " shs @ $" + fmtStrike(tr.stock_cost_basis));
+          parts.push(tr.stock_shares + " shs @ $" + formatStrikeCompact(tr.stock_cost_basis, ""));
         }
         phaseMeta = '<span class="backtest-submeta">' + escapeHtml(parts.join(" \u2022 ")) + "</span>";
       }
@@ -768,8 +758,8 @@ export function renderBacktestResult(body) {
 }
 
 export var DEFAULT_BACKTEST_SPLIT_PCT = 62;
-export var MIN_BACKTEST_SPLIT_PCT = 40;
-export var MAX_BACKTEST_SPLIT_PCT = 78;
+var MIN_BACKTEST_SPLIT_PCT = 40;
+var MAX_BACKTEST_SPLIT_PCT = 78;
 
 var backtestSplitCtrl = createSplitPaneController({
   defaultPct: DEFAULT_BACKTEST_SPLIT_PCT,
@@ -800,20 +790,8 @@ export function computeBacktestSplitPct(clientX, gridRect) {
   return backtestSplitCtrl.compute(clientX, gridRect);
 }
 
-export function readBacktestSplitPref() {
-  return backtestSplitCtrl.readPref();
-}
-
-export function writeBacktestSplitPref(pct) {
-  return backtestSplitCtrl.writePref(pct);
-}
-
 export function clearBacktestSplitPref() {
   backtestSplitCtrl.clearPref();
-}
-
-export function applyBacktestSplitPct(pct) {
-  return backtestSplitCtrl.apply(pct);
 }
 
 export function initBacktestTablesSplitter() {

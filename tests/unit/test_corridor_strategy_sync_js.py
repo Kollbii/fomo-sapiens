@@ -7,10 +7,8 @@ from typing import Any
 from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-const plotlyCalls = [];
-const eventSources = [];
+const plotlyCalls = plotlyMock.reactCalls;
 
-const elementsById = {};
 const trackedIds = [
   "walls-dte-select",
   "strategy-expiry-select",
@@ -75,107 +73,24 @@ for (const id of trackedIds) {
         : id.endsWith("-btn")
           ? "button"
           : "div";
-  elementsById[id] = new FakeElement(tag, id);
+  makeEl(tag, id);
 }
 elementsById["corridor-window-select"].value = "10";
 elementsById["strategy-qty-input"].value = "1";
 elementsById["strategy-auto-populate"].checked = false;
 elementsById["corridor-auto-reprice"].checked = true;
 
-class FakeEventSource {
-  constructor(url) {
-    this.url = String(url);
-    this.closed = false;
-    this.handlers = {};
-    this.onerror = null;
-    eventSources.push(this);
-  }
-  addEventListener(type, fn) {
-    if (!this.handlers[type]) this.handlers[type] = [];
-    this.handlers[type].push(fn);
-  }
-  emit(type, payload) {
-    const ev = typeof payload === "string" ? { data: payload } : payload || {};
-    for (const fn of this.handlers[type] || []) {
-      fn.call(this, ev);
-    }
-  }
-  close() {
-    this.closed = true;
-  }
-}
-
-globalThis.Event = class FakeEvent {
-  constructor(type) {
-    this.type = type;
-  }
-};
-
-globalThis.Plotly = {
-  react(el, traces, layout, cfg) {
-    plotlyCalls.push({ el, traces, layout, cfg });
-  },
-  purge() {},
-};
-
-const docEl = new FakeElement("html");
-docEl.getAttribute = () => "print";
-
-globalThis.document = {
-  documentElement: docEl,
-  getElementById(id) {
-    return elementsById[id] || null;
-  },
-  querySelector() {
-    return null;
-  },
-  querySelectorAll() {
-    return [];
-  },
-  createElement(tag) {
-    return new FakeElement(tag);
-  },
-  dispatchEvent() {},
-  addEventListener() {},
-};
-
-globalThis.window = {
-  location: { reload() {} },
-  localStorage: {
-    getItem(k) {
-      return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
-    },
-    setItem(k, v) {
-      store[k] = String(v);
-    },
-  },
-  getComputedStyle() {
-    return {
-      getPropertyValue(name) {
-        const vals = {
-          "--plotly-bg": "#FFFFFF",
-          "--plotly-grid": "#E8E4DA",
-          "--plotly-ink": "#111111",
-          "--accent-call": "#0F6E4F",
-          "--accent-put": "#A82020",
-          "--corridor-leg-buy": "#B45309",
-          "--corridor-leg-sell": "#EA580C",
-          "--accent-warn": "#B45309",
-          "--text-secondary": "#555555",
-        };
-        return vals[name] || "#111111";
-      },
-    };
-  },
-  fetch(url, init) {
-    return nextFetchImpl(url, init);
-  },
-  Plotly: globalThis.Plotly,
-  EventSource: FakeEventSource,
-  addEventListener() {},
-  setTimeout,
-  clearTimeout,
-};
+domEnv.setCssVars({
+  "--plotly-bg": "#FFFFFF",
+  "--plotly-grid": "#E8E4DA",
+  "--plotly-ink": "#111111",
+  "--accent-call": "#0F6E4F",
+  "--accent-put": "#A82020",
+  "--corridor-leg-buy": "#B45309",
+  "--corridor-leg-sell": "#EA580C",
+  "--accent-warn": "#B45309",
+  "--text-secondary": "#555555",
+});
 
 function makeSampleChainData() {
   const contracts = [];

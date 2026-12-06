@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import math
 from collections import Counter
@@ -121,7 +122,7 @@ def parse_ib_expiry(raw: str) -> date | None:
     """Parse IBKR `YYYYMMDD` (optionally followed by a time) into a date."""
     text = raw.strip()[:8]
     try:
-        return datetime.strptime(text, "%Y%m%d").date()
+        return datetime.strptime(text, "%Y%m%d").replace(tzinfo=UTC).date()
     except ValueError:
         return None
 
@@ -177,9 +178,7 @@ def _pool_for_step(window: Sequence[float], spot: float, step: float) -> list[fl
     """Prefer strikes aligned to `step` multiples so weekly/monthly OPRA grids qualify cleanly."""
     aligned = [s for s in window if _is_grid_multiple(s, step)]
     if len(aligned) >= 2:
-        diffs = [
-            round(b - a, 4) for a, b in zip(aligned, aligned[1:], strict=False) if b - a > 1e-6
-        ]
+        diffs = [round(b - a, 4) for a, b in itertools.pairwise(aligned) if b - a > 1e-6]
         min_aligned_gap = min(diffs) if diffs else step
         expected = max(1, int((window[-1] - window[0]) / step))
         min_coverage = max(2, min(len(window), int(expected * 0.65)))
@@ -254,10 +253,10 @@ def choose_auto_strike_step(
     window = sorted({float(s) for s in available if s > 0 and lo <= s <= hi})
     if len(window) < 2:
         return 5.0
-    diffs = [round(b - a, 4) for a, b in zip(window, window[1:], strict=False) if b - a > 1e-6]
+    diffs = [round(b - a, 4) for a, b in itertools.pairwise(window) if b - a > 1e-6]
     min_avail = min(diffs) if diffs else 1.0
     span_ratio = (hi - lo) / max(spot * 0.50, 1.0)
-    scaled_base = max(28, int(math.ceil(28.0 * span_ratio)))
+    scaled_base = max(28, math.ceil(28.0 * span_ratio))
     target_cap = min(scaled_base, max_strikes) if max_strikes is not None else 28
     candidates = [s for s in _CANONICAL_STEPS if s >= min_avail - _EPS] or [_CANONICAL_STEPS[-1]]
     for cand in candidates:
@@ -281,7 +280,7 @@ def choose_auto_strike_step(
 def detect_native_strike_step(strikes: Iterable[float]) -> float:
     """Return the modal positive strike increment from `strikes` (or min diff on ties)."""
     ordered = sorted({float(s) for s in strikes if s > 0})
-    diffs = [round(b - a, 4) for a, b in zip(ordered, ordered[1:], strict=False) if b - a > 1e-6]
+    diffs = [round(b - a, 4) for a, b in itertools.pairwise(ordered) if b - a > 1e-6]
     if not diffs:
         return 5.0
     counts = Counter(diffs)
@@ -304,7 +303,7 @@ def detect_available_strike_steps(
     if len(window) < 2:
         return [detect_native_strike_step(available)]
 
-    diffs = [round(b - a, 4) for a, b in zip(window, window[1:], strict=False) if b - a > 1e-6]
+    diffs = [round(b - a, 4) for a, b in itertools.pairwise(window) if b - a > 1e-6]
     min_gap = min(diffs) if diffs else 5.0
     native_modal = detect_native_strike_step(window)
     pool_steps = list(candidate_steps) if candidate_steps is not None else list(_CANONICAL_STEPS)
@@ -323,7 +322,7 @@ def detect_available_strike_steps(
         aligned = [s for s in window if _is_grid_multiple(s, cand)]
         if len(aligned) >= 2:
             aligned_diffs = [
-                round(b - a, 4) for a, b in zip(aligned, aligned[1:], strict=False) if b - a > 1e-6
+                round(b - a, 4) for a, b in itertools.pairwise(aligned) if b - a > 1e-6
             ]
             if aligned_diffs and min(aligned_diffs) <= cand * 1.5 + _EPS:
                 supported.append(cand)
@@ -390,9 +389,7 @@ def select_strikes(
                 break
 
     if len(selected) >= 2:
-        diffs = [
-            round(b - a, 4) for a, b in zip(selected, selected[1:], strict=False) if b - a > 1e-6
-        ]
+        diffs = [round(b - a, 4) for a, b in itertools.pairwise(selected) if b - a > 1e-6]
         if diffs and min(diffs) > effective_step + _EPS:
             effective_step = detect_native_strike_step(selected)
 
@@ -730,12 +727,14 @@ class ContractDiscoveryService:
             pending.append((exp, exp_chain, cache_key))
 
         if pending:
-            timed_out = False
+            timed_out_state = [False]
+
+            def _is_timed_out() -> bool:
+                return timed_out_state[0]
 
             def _trip_timeout() -> None:
-                nonlocal timed_out
-                if not timed_out:
-                    timed_out = True
+                if not timed_out_state[0]:
+                    timed_out_state[0] = True
                     logger.warning(
                         "Exact strike prefetch timed out for %s; skipping remaining expirations "
                         "and falling back to secdef lookup.",
@@ -751,16 +750,16 @@ class ContractDiscoveryService:
                     exp_chain: OptionChainLike,
                     cache_key: tuple[str, str, str, str],
                 ) -> None:
-                    if timed_out:
+                    if _is_timed_out():
                         resolved[exp.ib_expiry] = (exp_chain, {})
                         return
                     async with sem:
-                        if timed_out:
+                        if _is_timed_out():
                             resolved[exp.ib_expiry] = (exp_chain, {})
                             return
                         if slot_idx > 0 and oc.contract_details_cooldown_sec > 0:
                             await self.sleep(oc.contract_details_cooldown_sec)
-                        if timed_out:
+                        if _is_timed_out():
                             resolved[exp.ib_expiry] = (exp_chain, {})
                             return
                         exact_map = await self._query_exact_for_expiration(
@@ -784,12 +783,12 @@ class ContractDiscoveryService:
                     raise
             else:
                 for idx, (exp, exp_chain, cache_key) in enumerate(pending):
-                    if timed_out:
+                    if _is_timed_out():
                         resolved[exp.ib_expiry] = (exp_chain, {})
                         continue
                     if idx > 0 and oc.contract_details_cooldown_sec > 0:
                         await self.sleep(oc.contract_details_cooldown_sec)
-                    if timed_out:
+                    if _is_timed_out():
                         resolved[exp.ib_expiry] = (exp_chain, {})
                         continue
                     exact_map = await self._query_exact_for_expiration(

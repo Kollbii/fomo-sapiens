@@ -52,18 +52,18 @@ class TickerRefreshOutcome:
     """Result of one locked per-ticker refresh (fetch -> enrich -> save -> paper-trade quote)."""
 
     __slots__ = (
-        "symbol",
-        "enriched",
-        "meta",
-        "plan",
         "actual_step",
-        "requested_step",
-        "available_strike_steps",
         "available_range_pcts",
-        "validated_count",
+        "available_strike_steps",
+        "enriched",
+        "latest_updated",
+        "meta",
         "notices",
         "partial_reason",
-        "latest_updated",
+        "plan",
+        "requested_step",
+        "symbol",
+        "validated_count",
     )
 
     def __init__(

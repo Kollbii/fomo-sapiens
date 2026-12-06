@@ -44,7 +44,7 @@ from src.analytics.ledger.rolls import (
     build_underlying_ledger,
     resolve_campaign_status,
 )
-from src.core.time_utils import opt_int
+from src.core.time_utils import ensure_utc, opt_int, parse_utc_iso
 from src.core.time_utils import opt_str as _opt_str
 from src.storage.ledger_schema import (
     LedgerAssetClass,
@@ -82,7 +82,7 @@ _STRATEGY_LABELS: dict[LedgerStrategyType, str] = {
 
 def compute_window_start(window: LedgerWindow, as_of: datetime) -> datetime | None:
     """Compute inclusive UTC lower bound for `window`, or `None` for `ALL`."""
-    as_of_utc = as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+    as_of_utc = ensure_utc(as_of)
     if window == "1W":
         return as_of_utc - timedelta(days=7)
     if window == "1M":
@@ -98,15 +98,14 @@ def compute_window_start(window: LedgerWindow, as_of: datetime) -> datetime | No
 
 def _parse_utc_dt(raw: Any) -> datetime:
     if isinstance(raw, datetime):
-        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+        return ensure_utc(raw)
     text = str(raw).strip()
     if text.endswith("Z") and "T" in text and len(text) >= 20:
         try:
-            return datetime.fromisoformat(text[:-1] + "+00:00").astimezone(UTC)
+            return parse_utc_iso(text)
         except ValueError:
             pass
-    iso = normalize_utc_timestamp(text)
-    return datetime.fromisoformat(iso[:-1] + "+00:00").astimezone(UTC)
+    return parse_utc_iso(normalize_utc_timestamp(text))
 
 
 def _finite_float(value: Any, *, default: float | None = None) -> float | None:
@@ -396,13 +395,13 @@ def _compute_dte(expiry: str | None, as_of_date: date) -> int | None:
         return None
     text = expiry.strip()
     if len(text) == 8 and text.isdigit():
-        fmt = "%Y%m%d"
+        iso = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
     elif len(text) == 10 and text[4] == "-" and text[7] == "-":
-        fmt = "%Y-%m-%d"
+        iso = text
     else:
         return None
     try:
-        exp_date = datetime.strptime(text, fmt).date()
+        exp_date = date.fromisoformat(iso)
     except ValueError:
         return None
     return max(0, (exp_date - as_of_date).days)
@@ -565,9 +564,8 @@ def _append_unmatched_opt_position_views(
             pos_row, latest_opt_exec_at.get(key) if latest_opt_exec_at else None
         ):
             continue
-        assert (
-            pos_row.expiry is not None and pos_row.strike is not None and pos_row.right is not None
-        )
+        if pos_row.expiry is None or pos_row.strike is None or pos_row.right is None:
+            continue
         stk_anchor = pos_stk_map.get(_stk_pos_key(pos_row.underlying))
         avail_shares = stk_anchor.position if stk_anchor is not None else 0.0
         strategy_type = classify_option_legs(
@@ -777,7 +775,8 @@ def _build_open_positions(
     pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {}
     for pos in positions_list:
         if pos.asset_class == "OPT":
-            assert pos.expiry is not None and pos.strike is not None and pos.right is not None
+            if pos.expiry is None or pos.strike is None or pos.right is None:
+                continue
             pos_opt_map[_opt_pos_key(pos.underlying, pos.expiry, pos.strike, pos.right)] = pos
         else:
             pos_stk_map[_stk_pos_key(pos.underlying)] = pos

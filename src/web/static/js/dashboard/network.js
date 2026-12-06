@@ -57,7 +57,7 @@ import {
   fetchStatus,
 } from "./api_client.js";
 
-export { apiJson, fetchStatus };
+export { fetchStatus };
 
 var chainLoadSeq = 0;
 

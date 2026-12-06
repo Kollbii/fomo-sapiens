@@ -21,6 +21,7 @@ owns:
   - tests/integration/test_screener_api.py
   - tests/integration/test_watchlist_api.py
   - tests/integration/test_offline_fixture_smoke.py
+  - tests/unit/_js_dom_harness.mjs
   - tests/unit/_js_dom_harness.py
   - tests/unit/test_js_check.py
   - tests/unit/test_corridor_strategy_sync_js.py

@@ -8,26 +8,26 @@ import {
   fmtNum,
   formatExpiryIso,
 } from "./helpers.js";
+import {
+  baseLayout,
+  makeVerticalMarker,
+  renderChartIdlePlaceholder,
+  safePlotlyReact,
+} from "./plotly_helpers.js";
 
 // ------------------------------------------------------------------ Plotly Charts
 export function renderCorridorEmptyPlaceholder() {
-  if (!dom.corridorChartEl) return;
-  if (typeof window.Plotly !== "undefined" && dom.corridorChartEl.data) {
-    window.Plotly.purge(dom.corridorChartEl);
-  }
-  dom.corridorChartEl.classList.add("is-idle");
-  dom.corridorChartEl.innerHTML =
-    '<div class="strategy-empty-state">Load an option snapshot to preview the Put/Call Wall \u00b110 strike corridor, or click <strong>Refresh Corridor Quotes</strong>.</div>';
+  renderChartIdlePlaceholder(
+    dom.corridorChartEl,
+    "Load an option snapshot to preview the Put/Call Wall \u00b110 strike corridor, or click <strong>Refresh Corridor Quotes</strong>."
+  );
 }
 
 export function renderStrategyEmptyPlaceholder() {
-  if (!dom.strategyChartEl) return;
-  if (typeof window.Plotly !== "undefined" && dom.strategyChartEl.data) {
-    window.Plotly.purge(dom.strategyChartEl);
-  }
-  dom.strategyChartEl.classList.add("is-idle");
-  dom.strategyChartEl.innerHTML =
-    '<div class="strategy-empty-state">Click a preset or <strong>Auto-Build from Walls</strong> / <strong>Evaluate / Re-Price</strong> to plot T+0, Midpoint, Expiration &amp; Simulated P&amp;L curves.</div>';
+  renderChartIdlePlaceholder(
+    dom.strategyChartEl,
+    "Click a preset or <strong>Auto-Build from Walls</strong> / <strong>Evaluate / Re-Price</strong> to plot T+0, Midpoint, Expiration &amp; Simulated P&amp;L curves."
+  );
 }
 
 export function purgeCharts() {
@@ -45,81 +45,6 @@ export function purgeCharts() {
   if (dom.wallsBasisLabel) {
     dom.wallsBasisLabel.textContent = "NO DATA";
   }
-}
-
-export function makeVerticalMarker(xVal, label, color, yPos, dash, theme) {
-  if (xVal === null || xVal === undefined || Number.isNaN(Number(xVal))) {
-    return { shape: null, annotation: null };
-  }
-  var bgFill = theme && theme.bg ? theme.bg : "rgba(255,255,255,0.92)";
-  var fontFam = theme && theme.fontMono ? theme.fontMono : "monospace";
-  return {
-    shape: {
-      type: "line",
-      x0: xVal,
-      x1: xVal,
-      y0: 0,
-      y1: 1,
-      yref: "paper",
-      line: { color: color, width: 2, dash: dash || "dash" },
-    },
-    annotation: {
-      x: xVal,
-      y: yPos !== undefined ? yPos : 0.99,
-      yref: "paper",
-      text: "<b>" + label + "</b>",
-      showarrow: false,
-      font: { size: 11, color: color, family: fontFam },
-      bgcolor: bgFill,
-      bordercolor: color,
-      borderwidth: 1.5,
-      borderpad: 3,
-      yanchor: "top",
-    },
-  };
-}
-
-export function baseLayout(t, xTitle, yTitle, markers) {
-  var shapes = [];
-  var annotations = [];
-  if (markers && markers.length) {
-    for (var i = 0; i < markers.length; i++) {
-      if (markers[i] && markers[i].shape) shapes.push(markers[i].shape);
-      if (markers[i] && markers[i].annotation) annotations.push(markers[i].annotation);
-    }
-  }
-  return {
-    autosize: true,
-    paper_bgcolor: t.bg,
-    plot_bgcolor: t.bg,
-    font: { family: t.fontMono, size: 11, color: t.ink },
-    margin: { t: 28, r: 22, b: 44, l: 54 },
-    xaxis: {
-      title: { text: xTitle, font: { size: 11, color: t.muted } },
-      gridcolor: t.grid,
-      zerolinecolor: t.grid,
-      tickfont: { color: t.ink },
-    },
-    yaxis: {
-      title: { text: yTitle, font: { size: 11, color: t.muted } },
-      gridcolor: t.grid,
-      zerolinecolor: t.grid,
-      tickfont: { color: t.ink },
-    },
-    legend: {
-      orientation: "h",
-      y: 1.12,
-      x: 0,
-      font: { size: 10, color: t.ink },
-    },
-    shapes: shapes,
-    annotations: annotations,
-    hovermode: "x unified",
-    hoverlabel: {
-      align: "left",
-      font: { family: t.fontMono, size: 11 },
-    },
-  };
 }
 
 export function renderIvSmileChart(data, t) {
@@ -163,7 +88,7 @@ export function renderIvSmileChart(data, t) {
     makeVerticalMarker(data.meta.underlying_price, "SPOT", t.ink, 0.99, "dash", t),
   ];
   var layout = baseLayout(t, "Strike ($)", "Implied Volatility (%)", markers);
-  window.Plotly.react(el, traces, layout, { responsive: true, displayModeBar: false });
+  safePlotlyReact(el, traces, layout);
 }
 
 export function renderAnomaliesChart(data, t) {
@@ -251,7 +176,7 @@ export function renderAnomaliesChart(data, t) {
   ];
   var layout = baseLayout(t, "Strike ($)", "Contract Volume", markers);
   layout.hovermode = "closest";
-  window.Plotly.react(el, traces, layout, { responsive: true, displayModeBar: false });
+  safePlotlyReact(el, traces, layout);
 }
 
 export function renderGreeksChart(data, t) {
@@ -300,5 +225,5 @@ export function renderGreeksChart(data, t) {
   ];
   var yTitle = "Avg Call/Put " + metric.toUpperCase();
   var layout = baseLayout(t, "Strike ($)", yTitle, markers);
-  window.Plotly.react(el, traces, layout, { responsive: true, displayModeBar: false });
+  safePlotlyReact(el, traces, layout);
 }

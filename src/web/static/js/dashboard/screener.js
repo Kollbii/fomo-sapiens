@@ -18,6 +18,7 @@ import {
   parseDashboardDteWindow,
   readJsonPref,
   showBanner,
+  signedMoney,
   syncPullScopeSummary,
   writeJsonPref,
 } from "./helpers.js";
@@ -110,12 +111,6 @@ function numOrNull(v) {
   if (v === null || v === undefined) return null;
   var n = Number(v);
   return Number.isNaN(n) ? null : n;
-}
-
-function signedMoney(val) {
-  var n = numOrNull(val);
-  if (n === null) return DASH;
-  return (n >= 0 ? "+" : "-") + fmtMoney(Math.abs(n));
 }
 
 function pctText(val, digits) {

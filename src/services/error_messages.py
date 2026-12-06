@@ -14,8 +14,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-from src.broker.flex import MAX_SAFE_MESSAGE_CHARS as MAX_SAFE_MESSAGE_CHARS
-from src.broker.flex import sanitize_client_notice
 from src.core.config import IBKRSettings
 from src.core.exceptions import (
     AnalyzerError,
@@ -43,6 +41,8 @@ from src.core.exceptions import (
     UnderlyingPriceUnavailableError,
     WatchlistCapError,
 )
+from src.core.redaction import MAX_SAFE_MESSAGE_CHARS as MAX_SAFE_MESSAGE_CHARS
+from src.core.redaction import sanitize_client_notice
 
 GENERIC_ERROR_CODE: Final = "INTERNAL_ERROR"
 GATEWAY_TIMEOUT_CODE: Final = "GATEWAY_TIMEOUT"

@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,8 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.core.config import PROJECT_ROOT
 from src.core.exceptions import StorageSchemaError
+from src.core.time_utils import parse_utc_iso
 from src.core.time_utils import utc_now_iso as _utc_now_iso
-from src.storage._atomic import StatSig, atomic_write_bytes, atomic_write_csv, path_stat_sig
+from src.storage._atomic import (
+    StatSig,
+    atomic_write_bytes,
+    atomic_write_csv,
+    path_stat_sig,
+    read_validated_csv,
+)
 from src.storage.ledger_schema import (
     FLEX_SOURCES,
     LEDGER_EXECUTION_COLUMNS,
@@ -37,11 +44,10 @@ def _parse_utc_iso(ts: str) -> datetime:
     text = ts.strip()
     if text.endswith("Z"):
         try:
-            return datetime.fromisoformat(text[:-1] + "+00:00").astimezone(UTC)
+            return parse_utc_iso(text)
         except ValueError:
             pass
-    iso = normalize_utc_timestamp(text)
-    return datetime.fromisoformat(iso[:-1] + "+00:00").astimezone(UTC)
+    return parse_utc_iso(normalize_utc_timestamp(text))
 
 
 def _exec_id_suffix_match(id_a: str, id_b: str) -> bool:
@@ -74,12 +80,10 @@ def _matches_lifecycle_gateway_to_flex(gw: LedgerExecutionRow, fx: LedgerExecuti
 
     if fx.asset_class == "OPT":
         return fx.price <= 1e-6 and gw.price <= 1e-6
-    if fx.asset_class == "STK":
-        return fx.event_code in ("ASSIGNED", "EXERCISED") and (
-            gw.event_code in ("ASSIGNED", "EXERCISED")
-            or (gw.commission <= 1e-6 and gw.open_close is None)
-        )
-    return False
+    return fx.event_code in ("ASSIGNED", "EXERCISED") and (
+        gw.event_code in ("ASSIGNED", "EXERCISED")
+        or (gw.commission <= 1e-6 and gw.open_close is None)
+    )
 
 
 def _matches_secondary(gw: LedgerExecutionRow, fx: LedgerExecutionRow) -> bool:
@@ -230,26 +234,13 @@ class LedgerRepository:
     ) -> pl.DataFrame:
         if not path.is_file():
             return pl.DataFrame(schema=schema)
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                first_line = fh.readline().strip()
-            if not first_line:
-                raise StorageSchemaError(f"{path.name}: empty CSV missing header")
-            header = tuple(first_line.split(","))
-            if header != columns:
-                raise StorageSchemaError(
-                    f"{path.name}: header does not match expected {len(columns)}-column schema"
-                )
-            df = pl.read_csv(path, schema=schema)
-        except StorageSchemaError:
-            raise
-        except (pl.exceptions.PolarsError, UnicodeDecodeError, OSError) as exc:
-            raise StorageSchemaError(f"{path.name}: unreadable or corrupt CSV: {exc}") from exc
-        if df.height > 0:
-            for col in non_nullable:
-                if df[col].null_count() > 0:
-                    raise StorageSchemaError(f"{path.name}: null values in required column '{col}'")
-        return df
+        return read_validated_csv(
+            path,
+            columns=columns,
+            schema=schema,
+            non_nullable=non_nullable,
+            allow_empty=True,
+        )
 
     def load_executions(self) -> pl.DataFrame:
         """Load `executions.csv`, returning an empty schema-typed DataFrame if absent."""

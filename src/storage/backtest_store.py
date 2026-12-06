@@ -22,10 +22,12 @@ from src.core.calendar import et_date
 from src.core.config import PaperTrackerSettings
 from src.core.exceptions import BacktestValidationError, SnapshotNotFoundError, StorageSchemaError
 from src.core.security import TickerValidator
-from src.storage.csv_repository import SNAPSHOT_ID_TS_FORMAT, CSVRepository, validate_frame
+from src.storage._atomic import read_validated_csv
+from src.storage.csv_repository import SNAPSHOT_ID_TS_FORMAT, CSVRepository
 from src.storage.quality import evaluate_snapshot
 from src.storage.schema import (
     COLUMNS,
+    NON_NULLABLE_COLUMNS,
     OPTION_CHAIN_POLARS_SCHEMA,
     SNAPSHOT_ID_RE,
     SnapshotMeta,
@@ -110,19 +112,13 @@ def _default_tracked_dir(repo: CSVRepository) -> Path:
 
 
 def _read_tracked_csv(path: Path) -> pl.DataFrame:
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            header = fh.readline().strip().split(",")
-        if tuple(header) != COLUMNS:
-            raise StorageSchemaError(
-                f"{path.name}: header does not match the {len(COLUMNS)}-column schema"
-            )
-        df = pl.read_csv(path, schema=OPTION_CHAIN_POLARS_SCHEMA)
-    except StorageSchemaError:
-        raise
-    except (pl.exceptions.PolarsError, UnicodeDecodeError, OSError) as exc:
-        raise StorageSchemaError(f"{path.name}: unreadable or corrupt CSV: {exc}") from exc
-    return validate_frame(df, path.name, OPTION_CHAIN_POLARS_SCHEMA)
+    return read_validated_csv(
+        path,
+        columns=COLUMNS,
+        schema=OPTION_CHAIN_POLARS_SCHEMA,
+        non_nullable=NON_NULLABLE_COLUMNS,
+        allow_empty=False,
+    )
 
 
 @dataclass(frozen=True)

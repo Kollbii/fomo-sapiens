@@ -32,10 +32,10 @@ from src.broker.corridor import (
     CorridorQuoteService,
 )
 from src.broker.fetcher import ChainFetchProgress, PagedOptionChainFetcher
-from src.broker.flex import sanitize_client_notice
 from src.broker.live_legs import LiveLegQuoteService
 from src.core.config import Settings, get_settings
 from src.core.exceptions import InvalidRequestError, InvalidTickerError, RefreshBusyError
+from src.core.redaction import sanitize_client_notice
 from src.core.security import TickerValidator
 from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.chain_analytics import (

@@ -1011,7 +1011,7 @@ class PagedOptionChainFetcher:
                 short_range_used = (pass2_min, pass2_max)
                 all_dtes_matched = sorted({*all_dtes_matched, *(m.dte for m in plan2.expirations)})
                 for notice2 in plan2.notices:
-                    tagged = f"[Backtest {pass2_min}–{pass2_max}d] {notice2}"
+                    tagged = f"[Backtest {pass2_min}\u2013{pass2_max}d] {notice2}"
                     if tagged not in self._notices:
                         self._notices.append(tagged)
             except OptionChainFetchError as exc:
@@ -1023,8 +1023,8 @@ class PagedOptionChainFetcher:
         rows = prog.rows(ctx)
         if rows2:
             self._notices.append(
-                f"Synced {eff_dte_min}–{eff_dte_max}d ({len(rows1)} contracts) + "
-                f"{pass2_min}–{pass2_max}d for Backtest ({len(rows2)} contracts) -> "
+                f"Synced {eff_dte_min}\u2013{eff_dte_max}d ({len(rows1)} contracts) + "
+                f"{pass2_min}\u2013{pass2_max}d for Backtest ({len(rows2)} contracts) -> "
                 f"{len(rows)} total archived"
             )
         prog.completed = True

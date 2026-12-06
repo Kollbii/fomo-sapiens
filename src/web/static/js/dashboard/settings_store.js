@@ -19,10 +19,10 @@ import {
 export var UI_SETTINGS_KEY = "ibkr_ui_settings_v1";
 export var UI_THEME_KEY = "ibkr_options_theme";
 export var GRID_LAYOUT_KEY = "ibkr_chart_grid_layout_v1";
-export var WALLS_VIEW_KEY = "ibkr_walls_view";
-export var WALLS_METRIC_KEY = "ibkr_walls_metric";
-export var WALLS_SPLIT_DTE_KEY = "ibkr_walls_split_dte";
-export var WALLS_SHOW_ANOMALIES_KEY = "ibkr_walls_show_anomalies";
+var WALLS_VIEW_KEY = "ibkr_walls_view";
+var WALLS_METRIC_KEY = "ibkr_walls_metric";
+var WALLS_SPLIT_DTE_KEY = "ibkr_walls_split_dte";
+var WALLS_SHOW_ANOMALIES_KEY = "ibkr_walls_show_anomalies";
 
 export var LEGACY_PREF_KEYS = [
   UI_THEME_KEY,
@@ -42,8 +42,6 @@ export var LEGACY_PREF_KEYS = [
   SCREENER_PREFS_KEY,
   WATCHLIST_SELECTION_KEY,
 ];
-
-var listeners = [];
 
 export function readPref(key, fallback) {
   try {
@@ -131,7 +129,7 @@ function normalizeVisibilityMap(raw) {
   return next;
 }
 
-export function migrateLegacySettings() {
+function migrateLegacySettings() {
   var migrated = defaultUiSettings();
   var foundAny = false;
 
@@ -244,13 +242,6 @@ export function saveUiSettings(nextSettings) {
   var defaults = defaultUiSettings();
   var merged = Object.assign({}, defaults, nextSettings || {}, { version: 1 });
   writeJsonPref(UI_SETTINGS_KEY, merged);
-  for (var i = 0; i < listeners.length; i++) {
-    try {
-      listeners[i](merged);
-    } catch (_err) {
-      /* ignore listener failure */
-    }
-  }
   return merged;
 }
 
@@ -262,14 +253,4 @@ export function updateUiSettings(patch) {
     next.backtestDefaults = Object.assign({}, current.backtestDefaults, p.backtestDefaults);
   }
   return saveUiSettings(next);
-}
-
-export function subscribeUiSettings(fn) {
-  if (typeof fn !== "function") return function () {};
-  listeners.push(fn);
-  return function () {
-    listeners = listeners.filter(function (item) {
-      return item !== fn;
-    });
-  };
 }
