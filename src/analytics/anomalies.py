@@ -60,7 +60,7 @@ def scan_anomalies(
             anomalies=[],
         )
 
-    underlying = str(df.row(0, named=True)["underlying"])
+    underlying = str(df["underlying"][0])
 
     active = df.filter(pl.col("volume").is_not_null() & (pl.col("volume") > 0))
     if active.height == 0:
@@ -72,48 +72,78 @@ def scan_anomalies(
             anomalies=[],
         )
 
-    with_stats = active.with_columns(
-        pl.col("volume").cast(pl.Float64).mean().over(["expiry", "right"]).alias("_mean_vol"),
-        pl.col("volume").cast(pl.Float64).std(ddof=0).over(["expiry", "right"]).alias("_std_vol"),
+    vol_f = pl.col("volume").cast(pl.Float64)
+    oi_col = pl.col("open_interest")
+    oi_ok = oi_col.is_not_null() & (oi_col > 0)
+    mean_expr = vol_f.mean().over(["expiry", "right"])
+    std_expr = vol_f.std(ddof=0).over(["expiry", "right"])
+    std_ok = (
+        mean_expr.is_not_null()
+        & std_expr.is_not_null()
+        & mean_expr.is_finite()
+        & std_expr.is_finite()
+        & (std_expr >= _STD_EPSILON)
     )
 
+    flagged_df = (
+        active.with_columns(
+            pl.when(oi_ok)
+            .then(vol_f / oi_col.cast(pl.Float64))
+            .otherwise(pl.lit(None, dtype=pl.Float64))
+            .alias("vol_oi_ratio"),
+            pl.when(oi_ok)
+            .then(pl.col("volume") > oi_col)
+            .otherwise(pl.lit(False))
+            .alias("is_vol_gt_oi"),
+            pl.when(std_ok)
+            .then((vol_f - mean_expr) / std_expr)
+            .otherwise(pl.lit(0.0, dtype=pl.Float64))
+            .alias("volume_zscore"),
+        )
+        .with_columns(
+            (pl.col("volume_zscore") >= zscore_threshold).alias("is_high_vol_zscore"),
+        )
+        .filter(pl.col("is_vol_gt_oi") | pl.col("is_high_vol_zscore"))
+        .sort(
+            ["is_vol_gt_oi", "vol_oi_ratio", "volume_zscore"],
+            descending=[True, True, True],
+            nulls_last=True,
+        )
+    )
+
+    if flagged_df.height == 0:
+        return AnomaliesReport(
+            underlying=underlying,
+            total_flagged=0,
+            vol_gt_oi_count=0,
+            high_zscore_count=0,
+            anomalies=[],
+        )
+
+    vol_gt_oi_count = flagged_df.filter(pl.col("is_vol_gt_oi")).height
+    high_zscore_count = flagged_df.filter(pl.col("is_high_vol_zscore")).height
+
     flagged: list[ContractAnomaly] = []
-    vol_gt_oi_count = 0
-    high_zscore_count = 0
-
-    for row in with_stats.iter_rows(named=True):
-        vol_int = int(row["volume"])
-        raw_oi = row["open_interest"]
-        oi_int: int | None = int(raw_oi) if raw_oi is not None else None
-
-        if oi_int is not None and oi_int > 0:
-            vol_oi_ratio: float | None = float(vol_int) / float(oi_int)
-            is_vol_gt_oi = vol_int > oi_int
-        else:
-            vol_oi_ratio = None
-            is_vol_gt_oi = False
-
-        mean_val = row["_mean_vol"]
-        std_val = row["_std_vol"]
-        if mean_val is None or std_val is None or float(std_val) < _STD_EPSILON:
-            zscore = 0.0
-        else:
-            zscore = (float(vol_int) - float(mean_val)) / float(std_val)
-
-        is_high_zscore = zscore >= zscore_threshold
-
-        if not (is_vol_gt_oi or is_high_zscore):
-            continue
-
-        if is_vol_gt_oi:
-            vol_gt_oi_count += 1
-        if is_high_zscore:
-            high_zscore_count += 1
-
+    for row in flagged_df.select(
+        [
+            "option_conid",
+            "expiry",
+            "dte",
+            "strike",
+            "right",
+            "moneyness_pct",
+            "mark_price",
+            "volume",
+            "open_interest",
+            "vol_oi_ratio",
+            "volume_zscore",
+            "is_vol_gt_oi",
+            "is_high_vol_zscore",
+        ]
+    ).iter_rows(named=True):
         raw_mark = row["mark_price"]
-        mark_val: float | None = float(raw_mark) if raw_mark is not None else None
+        raw_oi = row["open_interest"]
         right_str: OptionRight = "C" if str(row["right"]) == "C" else "P"
-
         flagged.append(
             ContractAnomaly(
                 option_conid=int(row["option_conid"]),
@@ -122,25 +152,15 @@ def scan_anomalies(
                 strike=float(row["strike"]),
                 right=right_str,
                 moneyness_pct=float(row["moneyness_pct"]),
-                mark_price=mark_val,
-                volume=vol_int,
-                open_interest=oi_int,
-                vol_oi_ratio=vol_oi_ratio,
-                volume_zscore=zscore,
-                is_vol_gt_oi=is_vol_gt_oi,
-                is_high_vol_zscore=is_high_zscore,
+                mark_price=float(raw_mark) if raw_mark is not None else None,
+                volume=int(row["volume"]),
+                open_interest=int(raw_oi) if raw_oi is not None else None,
+                vol_oi_ratio=row["vol_oi_ratio"],
+                volume_zscore=float(row["volume_zscore"]),
+                is_vol_gt_oi=bool(row["is_vol_gt_oi"]),
+                is_high_vol_zscore=bool(row["is_high_vol_zscore"]),
             )
         )
-
-    flagged.sort(
-        key=lambda a: (
-            a.is_vol_gt_oi,
-            a.vol_oi_ratio is not None,
-            a.vol_oi_ratio if a.vol_oi_ratio is not None else float("-inf"),
-            a.volume_zscore,
-        ),
-        reverse=True,
-    )
 
     return AnomaliesReport(
         underlying=underlying,

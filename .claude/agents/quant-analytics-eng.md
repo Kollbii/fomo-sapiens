@@ -59,7 +59,11 @@ silent: the UI renders them confidently. Correctness first, then vectorization, 
 - `tests/unit/test_bsm_and_analytics.py`
 - `tests/unit/test_strategies.py`
 - `tests/unit/test_screener_search.py`
+- `tests/unit/_ledger_test_helpers.py`
 - `tests/unit/test_ledger_analytics.py`
+- `tests/unit/test_ledger_classifier_and_rolls.py`
+- `tests/unit/test_ledger_assignments_and_stock.py`
+- `tests/unit/test_ledger_open_positions.py`
 - `tests/unit/test_backtest_pricing.py`
 - `tests/unit/test_backtest_engine.py`
 - `tests/unit/test_backtest_fast_cache.py`

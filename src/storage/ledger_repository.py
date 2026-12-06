@@ -111,11 +111,11 @@ def _matches_secondary(gw: LedgerExecutionRow, fx: LedgerExecutionRow) -> bool:
 
 
 _LIFECYCLE_EVENTS: frozenset[str] = frozenset({"EXPIRED", "ASSIGNED", "EXERCISED"})
+LifecycleKey = tuple[str, str, str | None, float | None, str | None, str, float, str, str]
+SecondaryBucketKey = tuple[str, str, str | None, str | None, str]
 
 
-def _lifecycle_key(
-    row: LedgerExecutionRow,
-) -> tuple[str, str, str | None, float | None, str | None, str, float, str, str]:
+def _lifecycle_key(row: LedgerExecutionRow) -> LifecycleKey:
     strike_norm = round(row.strike, 6) if row.strike is not None else None
     return (
         row.underlying,
@@ -128,6 +128,11 @@ def _lifecycle_key(
         row.executed_at[:10],
         row.event_code,
     )
+
+
+def _secondary_bucket_key(row: LedgerExecutionRow) -> SecondaryBucketKey:
+    """Exact-equality bucket key for secondary matching (never hashes floats)."""
+    return (row.underlying, row.asset_class, row.expiry, row.right, row.side)
 
 
 def _merge_execution_metadata(
@@ -145,6 +150,244 @@ def _merge_execution_metadata(
         if getattr(primary, field_name) is None and getattr(fallback, field_name) is not None:
             updates[field_name] = getattr(fallback, field_name)
     return primary.model_copy(update=updates) if updates else primary
+
+
+class _ExecutionIndex:
+    """Insertion-ordered bucket indices alongside `by_id` to avoid O(N*M) upsert scans."""
+
+    def __init__(self, initial_rows: Iterable[LedgerExecutionRow] = ()) -> None:
+        self.by_id: dict[str, LedgerExecutionRow] = {}
+        self.lifecycle_syn_idx: dict[LifecycleKey, list[str]] = {}
+        self.lifecycle_real_idx: dict[LifecycleKey, list[str]] = {}
+        self.secondary_gw_idx: dict[SecondaryBucketKey, list[str]] = {}
+        self.secondary_fx_idx: dict[SecondaryBucketKey, list[str]] = {}
+        for row in initial_rows:
+            self.put(row)
+
+    def _index_row(self, row: LedgerExecutionRow) -> None:
+        eid = row.exec_id
+        if row.event_code in _LIFECYCLE_EVENTS:
+            lk = _lifecycle_key(row)
+            target = (
+                self.lifecycle_syn_idx if eid.startswith("sha256:") else self.lifecycle_real_idx
+            )
+            target.setdefault(lk, []).append(eid)
+        if row.source == "GATEWAY_LIVE":
+            self.secondary_gw_idx.setdefault(_secondary_bucket_key(row), []).append(eid)
+        elif row.source in FLEX_SOURCES:
+            self.secondary_fx_idx.setdefault(_secondary_bucket_key(row), []).append(eid)
+
+    def _remove_from_bucket(
+        self,
+        index: dict[Any, list[str]],
+        key: Any,
+        exec_id: str,
+    ) -> None:
+        bucket = index.get(key)
+        if bucket is None:
+            return
+        try:
+            bucket.remove(exec_id)
+        except ValueError:
+            return
+        if not bucket:
+            del index[key]
+
+    def _unindex_row(self, row: LedgerExecutionRow) -> None:
+        eid = row.exec_id
+        if row.event_code in _LIFECYCLE_EVENTS:
+            target = (
+                self.lifecycle_syn_idx if eid.startswith("sha256:") else self.lifecycle_real_idx
+            )
+            self._remove_from_bucket(target, _lifecycle_key(row), eid)
+        if row.source == "GATEWAY_LIVE":
+            self._remove_from_bucket(self.secondary_gw_idx, _secondary_bucket_key(row), eid)
+        elif row.source in FLEX_SOURCES:
+            self._remove_from_bucket(self.secondary_fx_idx, _secondary_bucket_key(row), eid)
+
+    def put(self, row: LedgerExecutionRow) -> None:
+        eid = row.exec_id
+        existing = self.by_id.get(eid)
+        if existing is None:
+            self.by_id[eid] = row
+            self._index_row(row)
+            return
+        same_buckets = (
+            existing.source == row.source
+            and existing.event_code == row.event_code
+            and _lifecycle_key(existing) == _lifecycle_key(row)
+            and _secondary_bucket_key(existing) == _secondary_bucket_key(row)
+        )
+        if same_buckets:
+            self.by_id[eid] = row
+            return
+        self._unindex_row(existing)
+        self.by_id[eid] = row
+        self._index_row(row)
+
+    def remove(self, exec_id: str) -> LedgerExecutionRow | None:
+        row = self.by_id.pop(exec_id, None)
+        if row is not None:
+            self._unindex_row(row)
+        return row
+
+    def find_lifecycle_syn(self, inc: LedgerExecutionRow) -> LedgerExecutionRow | None:
+        inc_key = _lifecycle_key(inc)
+        for eid in self.lifecycle_syn_idx.get(inc_key, ()):
+            row = self.by_id.get(eid)
+            if (
+                row is not None
+                and row.exec_id.startswith("sha256:")
+                and row.event_code in _LIFECYCLE_EVENTS
+                and _lifecycle_key(row) == inc_key
+            ):
+                return row
+        return None
+
+    def find_lifecycle_real(self, inc: LedgerExecutionRow) -> LedgerExecutionRow | None:
+        inc_key = _lifecycle_key(inc)
+        for eid in self.lifecycle_real_idx.get(inc_key, ()):
+            row = self.by_id.get(eid)
+            if (
+                row is not None
+                and not row.exec_id.startswith("sha256:")
+                and row.event_code in _LIFECYCLE_EVENTS
+                and _lifecycle_key(row) == inc_key
+            ):
+                return row
+        return None
+
+    def find_gateway_match(self, inc: LedgerExecutionRow) -> LedgerExecutionRow | None:
+        for eid in self.secondary_gw_idx.get(_secondary_bucket_key(inc), ()):
+            row = self.by_id.get(eid)
+            if row is not None and row.source == "GATEWAY_LIVE" and _matches_secondary(row, inc):
+                return row
+        return None
+
+    def find_flex_match(
+        self, inc: LedgerExecutionRow, used_fx_ids: set[str]
+    ) -> LedgerExecutionRow | None:
+        for eid in self.secondary_fx_idx.get(_secondary_bucket_key(inc), ()):
+            row = self.by_id.get(eid)
+            if (
+                row is not None
+                and row.source in FLEX_SOURCES
+                and row.exec_id not in used_fx_ids
+                and _matches_secondary(inc, row)
+            ):
+                return row
+        return None
+
+
+def _try_merge_lifecycle_syn(
+    index: _ExecutionIndex,
+    inc: LedgerExecutionRow,
+    inserted_ids: set[str],
+    updated_ids: set[str],
+    used_fx_ids: set[str],
+) -> bool:
+    if not (
+        inc.source in FLEX_SOURCES
+        and inc.event_code in _LIFECYCLE_EVENTS
+        and not inc.exec_id.startswith("sha256:")
+    ):
+        return False
+    syn_match = index.find_lifecycle_syn(inc)
+    if syn_match is None:
+        return False
+    if syn_match.source == "GATEWAY_LIVE":
+        used_fx_ids.add(inc.exec_id)
+    index.remove(syn_match.exec_id)
+    cur = index.by_id.get(inc.exec_id)
+    merged = _merge_execution_metadata(inc, cur) if cur is not None else inc
+    merged = _merge_execution_metadata(merged, syn_match)
+    index.put(merged)
+    if syn_match.exec_id in inserted_ids:
+        inserted_ids.remove(syn_match.exec_id)
+        if cur is None:
+            inserted_ids.add(inc.exec_id)
+        elif inc.exec_id not in inserted_ids:
+            updated_ids.add(inc.exec_id)
+    elif cur is None or inc.exec_id not in inserted_ids:
+        updated_ids.add(inc.exec_id)
+    return True
+
+
+def _try_merge_lifecycle_real(
+    index: _ExecutionIndex,
+    inc: LedgerExecutionRow,
+    inserted_ids: set[str],
+    updated_ids: set[str],
+    used_fx_ids: set[str],
+) -> bool:
+    if not (inc.exec_id.startswith("sha256:") and inc.event_code in _LIFECYCLE_EVENTS):
+        return False
+    real_match = index.find_lifecycle_real(inc)
+    if real_match is None:
+        return False
+    if inc.source == "GATEWAY_LIVE" and real_match.source in FLEX_SOURCES:
+        used_fx_ids.add(real_match.exec_id)
+    if inc.exec_id in index.by_id:
+        index.remove(inc.exec_id)
+        inserted_ids.discard(inc.exec_id)
+        if real_match.exec_id not in inserted_ids:
+            updated_ids.add(real_match.exec_id)
+    updated = _merge_execution_metadata(real_match, inc)
+    if updated != real_match:
+        index.put(updated)
+        if real_match.exec_id not in inserted_ids:
+            updated_ids.add(real_match.exec_id)
+    return True
+
+
+def _try_merge_exact_id(
+    index: _ExecutionIndex,
+    inc: LedgerExecutionRow,
+    inserted_ids: set[str],
+    updated_ids: set[str],
+    used_fx_ids: set[str],
+) -> bool:
+    cur = index.by_id.get(inc.exec_id)
+    if cur is None:
+        return False
+    if cur.source in FLEX_SOURCES and inc.source == "GATEWAY_LIVE":
+        used_fx_ids.add(cur.exec_id)
+        return True
+    merged = _merge_execution_metadata(inc, cur)
+    if merged != cur:
+        index.put(merged)
+        if inc.exec_id not in inserted_ids:
+            updated_ids.add(inc.exec_id)
+    return True
+
+
+def _try_merge_secondary(
+    index: _ExecutionIndex,
+    inc: LedgerExecutionRow,
+    inserted_ids: set[str],
+    updated_ids: set[str],
+    used_fx_ids: set[str],
+) -> bool:
+    if inc.source in FLEX_SOURCES:
+        gw_match = index.find_gateway_match(inc)
+        if gw_match is None:
+            return False
+        used_fx_ids.add(inc.exec_id)
+        index.remove(gw_match.exec_id)
+        merged = _merge_execution_metadata(inc, gw_match)
+        index.put(merged)
+        if gw_match.exec_id in inserted_ids:
+            inserted_ids.remove(gw_match.exec_id)
+            inserted_ids.add(inc.exec_id)
+        else:
+            updated_ids.add(inc.exec_id)
+        return True
+
+    fx_match = index.find_flex_match(inc, used_fx_ids)
+    if fx_match is None:
+        return False
+    used_fx_ids.add(fx_match.exec_id)
+    return True
 
 
 def _reconcile_gateway_duplicates(
@@ -166,11 +409,16 @@ def _reconcile_gateway_duplicates(
     if not fx_rows or not gw_rows:
         return 0
 
+    fx_buckets: dict[SecondaryBucketKey, list[LedgerExecutionRow]] = {}
+    for fx in fx_rows:
+        fx_buckets.setdefault(_secondary_bucket_key(fx), []).append(fx)
+
     paired_fx: set[str] = set(used_fx_ids) if used_fx_ids is not None else set()
     removed = 0
     for gw in gw_rows:
+        candidates = fx_buckets.get(_secondary_bucket_key(gw), ())
         match = next(
-            (fx for fx in fx_rows if fx.exec_id not in paired_fx and _matches_secondary(gw, fx)),
+            (fx for fx in candidates if fx.exec_id not in paired_fx and _matches_secondary(gw, fx)),
             None,
         )
         if match is None:
@@ -352,134 +600,31 @@ class LedgerRepository:
         with self._lock:
             self.ensure_layout()
             existing_df = self.load_executions()
-            by_id: dict[str, LedgerExecutionRow] = {}
-            for rec in existing_df.to_dicts():
-                model = LedgerExecutionRow.model_validate(rec)
-                by_id[model.exec_id] = model
-
+            index = _ExecutionIndex(
+                LedgerExecutionRow.model_validate(rec) for rec in existing_df.to_dicts()
+            )
             inserted_ids: set[str] = set()
             updated_ids: set[str] = set()
             used_fx_ids: set[str] = set()
 
             for inc in incoming:
                 if (
-                    inc.source in FLEX_SOURCES
-                    and inc.event_code in _LIFECYCLE_EVENTS
-                    and not inc.exec_id.startswith("sha256:")
+                    _try_merge_lifecycle_syn(index, inc, inserted_ids, updated_ids, used_fx_ids)
+                    or _try_merge_lifecycle_real(index, inc, inserted_ids, updated_ids, used_fx_ids)
+                    or _try_merge_exact_id(index, inc, inserted_ids, updated_ids, used_fx_ids)
+                    or _try_merge_secondary(index, inc, inserted_ids, updated_ids, used_fx_ids)
                 ):
-                    inc_key = _lifecycle_key(inc)
-                    syn_match = next(
-                        (
-                            row
-                            for row in by_id.values()
-                            if row.exec_id.startswith("sha256:")
-                            and row.event_code in _LIFECYCLE_EVENTS
-                            and _lifecycle_key(row) == inc_key
-                        ),
-                        None,
-                    )
-                    if syn_match is not None:
-                        if syn_match.source == "GATEWAY_LIVE":
-                            used_fx_ids.add(inc.exec_id)
-                        del by_id[syn_match.exec_id]
-                        cur = by_id.get(inc.exec_id)
-                        merged = _merge_execution_metadata(inc, cur) if cur is not None else inc
-                        merged = _merge_execution_metadata(merged, syn_match)
-                        by_id[inc.exec_id] = merged
-                        if syn_match.exec_id in inserted_ids:
-                            inserted_ids.remove(syn_match.exec_id)
-                            if cur is None:
-                                inserted_ids.add(inc.exec_id)
-                            elif inc.exec_id not in inserted_ids:
-                                updated_ids.add(inc.exec_id)
-                        elif cur is None or inc.exec_id not in inserted_ids:
-                            updated_ids.add(inc.exec_id)
-                        continue
-
-                if inc.exec_id.startswith("sha256:") and inc.event_code in _LIFECYCLE_EVENTS:
-                    inc_key = _lifecycle_key(inc)
-                    real_match = next(
-                        (
-                            row
-                            for row in by_id.values()
-                            if not row.exec_id.startswith("sha256:")
-                            and row.event_code in _LIFECYCLE_EVENTS
-                            and _lifecycle_key(row) == inc_key
-                        ),
-                        None,
-                    )
-                    if real_match is not None:
-                        if inc.source == "GATEWAY_LIVE" and real_match.source in FLEX_SOURCES:
-                            used_fx_ids.add(real_match.exec_id)
-                        if inc.exec_id in by_id:
-                            del by_id[inc.exec_id]
-                            inserted_ids.discard(inc.exec_id)
-                            if real_match.exec_id not in inserted_ids:
-                                updated_ids.add(real_match.exec_id)
-                        updated = _merge_execution_metadata(real_match, inc)
-                        if updated != real_match:
-                            by_id[real_match.exec_id] = updated
-                            if real_match.exec_id not in inserted_ids:
-                                updated_ids.add(real_match.exec_id)
-                        continue
-
-                if inc.exec_id in by_id:
-                    cur = by_id[inc.exec_id]
-                    if cur.source in FLEX_SOURCES and inc.source == "GATEWAY_LIVE":
-                        used_fx_ids.add(cur.exec_id)
-                        continue
-                    merged = _merge_execution_metadata(inc, cur)
-                    if merged != cur:
-                        by_id[inc.exec_id] = merged
-                        if inc.exec_id not in inserted_ids:
-                            updated_ids.add(inc.exec_id)
                     continue
-
-                if inc.source in FLEX_SOURCES:
-                    gw_match = next(
-                        (
-                            row
-                            for row in by_id.values()
-                            if row.source == "GATEWAY_LIVE" and _matches_secondary(row, inc)
-                        ),
-                        None,
-                    )
-                    if gw_match is not None:
-                        used_fx_ids.add(inc.exec_id)
-                        del by_id[gw_match.exec_id]
-                        merged = _merge_execution_metadata(inc, gw_match)
-                        by_id[inc.exec_id] = merged
-                        if gw_match.exec_id in inserted_ids:
-                            inserted_ids.remove(gw_match.exec_id)
-                            inserted_ids.add(inc.exec_id)
-                        else:
-                            updated_ids.add(inc.exec_id)
-                        continue
-                else:
-                    fx_match = next(
-                        (
-                            row
-                            for row in by_id.values()
-                            if row.source in FLEX_SOURCES
-                            and row.exec_id not in used_fx_ids
-                            and _matches_secondary(inc, row)
-                        ),
-                        None,
-                    )
-                    if fx_match is not None:
-                        used_fx_ids.add(fx_match.exec_id)
-                        continue
-
-                by_id[inc.exec_id] = inc
+                index.put(inc)
                 inserted_ids.add(inc.exec_id)
 
             _reconcile_gateway_duplicates(
-                by_id,
+                index.by_id,
                 inserted_ids,
                 updated_ids,
                 used_fx_ids=used_fx_ids,
             )
-            self._write_executions_locked(by_id.values())
+            self._write_executions_locked(index.by_id.values())
             return (len(inserted_ids), len(updated_ids))
 
     def replace_positions(self, rows: Sequence[LedgerPositionRow | Mapping[str, Any]]) -> int:

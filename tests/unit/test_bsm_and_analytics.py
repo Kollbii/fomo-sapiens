@@ -676,3 +676,121 @@ def test_enrich_missing_greeks_does_not_preserve_non_finite_ibkr_model() -> None
     enriched = enrich_missing_greeks(df)
     assert enriched["greeks_source"][0] == "BSM_FALLBACK"
     assert math.isfinite(float(enriched["iv"][0]))
+
+
+def test_vectorized_analytics_edge_invariants() -> None:
+    # 1. enrich_missing_greeks preserves IBKR_MODEL verbatim even if a secondary greek is None
+    #    and turns failed candidates into Polars None (never NaN).
+    df_bsm = _to_df(
+        [
+            _make_row(
+                conid=1,
+                right="C",
+                spot=100.0,
+                strike=100.0,
+                dte=30,
+                mark_price=9.99,
+                greeks_source="IBKR_MODEL",
+                iv=0.25,
+                delta=0.52,
+                gamma=0.03,
+                theta=None,
+                vega=0.11,
+            ),
+            _make_row(
+                conid=2,
+                right="C",
+                spot=100.0,
+                strike=80.0,
+                dte=30,
+                mark_price=19.0,  # below intrinsic -> unsolvable
+                greeks_source="NONE",
+                iv=0.99,
+                delta=0.99,
+            ),
+        ]
+    )
+    enriched = enrich_missing_greeks(df_bsm)
+    assert enriched.row(0, named=True)["greeks_source"] == "IBKR_MODEL"
+    assert enriched.row(0, named=True)["theta"] is None
+    assert enriched.row(0, named=True)["iv"] == pytest.approx(0.25)
+    failed = enriched.row(1, named=True)
+    assert failed["greeks_source"] == "NONE"
+    assert all(failed[c] is None for c in ("iv", "delta", "gamma", "theta", "vega"))
+
+    # 2. scan_anomalies handles constant volume (std=0 -> zscore=0.0) and zero/null volume.
+    df_anom = _to_df(
+        [
+            _make_row(conid=10, right="C", strike=95.0, volume=50, open_interest=25),
+            _make_row(conid=11, right="C", strike=100.0, volume=50, open_interest=200),
+            _make_row(conid=12, right="C", strike=105.0, volume=0, open_interest=10),
+        ]
+    )
+    anom = scan_anomalies(df_anom)
+    assert anom.total_flagged == 1
+    assert anom.anomalies[0].option_conid == 10
+    assert anom.anomalies[0].volume_zscore == 0.0
+
+    # 3. build_multi_dte_profiles: first-row moneyness ("C" before "P"), last-row overwrite on
+    #    duplicates, non-finite -> None, and lower-strike ATM tie-breaking.
+    r_call_1 = {
+        **_make_row(
+            conid=21,
+            right="C",
+            spot=100.0,
+            strike=95.0,
+            dte=30,
+            expiry="2026-12-18",
+            mark_price=6.0,
+            iv=0.30,
+            delta=math.nan,
+        ),
+        "moneyness_pct": -5.0,
+    }
+    r_call_2 = {
+        **_make_row(
+            conid=22,
+            right="C",
+            spot=100.0,
+            strike=95.0,
+            dte=30,
+            expiry="2026-12-18",
+            mark_price=6.5,
+            iv=0.32,
+            delta=0.65,
+        ),
+        "moneyness_pct": -4.9,
+    }
+    r_put_95 = {
+        **_make_row(
+            conid=23,
+            right="P",
+            spot=100.0,
+            strike=95.0,
+            dte=30,
+            expiry="2026-12-18",
+            mark_price=1.5,
+            iv=math.inf,
+            delta=-0.35,
+        ),
+        "moneyness_pct": -5.5,
+    }
+    r_call_105 = _make_row(
+        conid=24,
+        right="C",
+        spot=100.0,
+        strike=105.0,
+        dte=30,
+        expiry="2026-12-18",
+        mark_price=2.0,
+        iv=0.28,
+    )
+    profiles = build_multi_dte_profiles(_to_df([r_put_95, r_call_1, r_call_2, r_call_105]))
+    assert len(profiles.expiries) == 1
+    exp = profiles.expiries[0]
+    assert exp.atm_strike == 95.0  # equidistant 95 vs 105 from 100 -> lower strike wins
+    assert exp.strikes[0].moneyness_pct == pytest.approx(-5.0)
+    assert exp.strikes[0].call_mark == pytest.approx(6.5)  # last-row overwrite
+    assert exp.strikes[0].call_delta == pytest.approx(0.65)
+    assert exp.strikes[0].put_iv is None  # non-finite -> None
+    assert exp.atm_iv == pytest.approx(0.32)

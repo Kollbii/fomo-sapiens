@@ -56,9 +56,6 @@ extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Body", "f
 "src/analytics/strategies/repick.py" = ["C901"]
 "src/analytics/backtest/sensitivity.py" = ["C901"]
 "src/services/backtest.py" = ["C901"]
-"src/analytics/ledger/engine.py" = ["C901"]
-"src/storage/ledger_repository.py" = ["C901"]
-"src/broker/flex.py" = ["C901"]
 
 [tool.mypy]
 python_version = "3.11"

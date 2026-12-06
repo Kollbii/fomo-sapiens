@@ -47,8 +47,8 @@
     rel="stylesheet"
   />
   {#- Cascade order matters: tokens first, settings before responsive, responsive last. #}
-  {%- for sheet in ["tokens", "layout", "controls", "charts", "corridor", "strategy_lab", "ledger", "snapshot_picker", "backtest", "screener", "chain_table", "settings", "responsive"] %}
-  <link rel="stylesheet" href="/static/css/{{ sheet }}.css?v=20261202d" />
+  {%- for sheet in ["tokens", "layout", "controls", "charts", "corridor", "strategy_lab", "ledger", "snapshot_picker", "backtest", "backtest_robustness", "screener", "chain_table", "settings", "responsive"] %}
+  <link rel="stylesheet" href="/static/css/{{ sheet }}.css?v=20261206a" />
   {%- endfor %}
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
   {% block head_extra %}{% endblock %}

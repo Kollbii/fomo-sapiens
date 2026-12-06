@@ -285,7 +285,7 @@ def test_backtest_robustness_ui_markup_and_assets_served(
                 assert "&bull;" not in r_rob_js.text
                 assert "&mdash;" not in r_rob_js.text
 
-                r_css = await client.get("/static/css/backtest.css")
+                r_css = await client.get("/static/css/backtest_robustness.css")
                 assert r_css.status_code == 200
                 assert ".bt-rob-verdict--pass" in r_css.text
                 assert ".bt-rob-mc-charts" in r_css.text
