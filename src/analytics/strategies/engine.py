@@ -603,15 +603,17 @@ def strategy_risk_metrics(
     leg_strikes = [st.row.strike for st in states]
     diag_lo = 0.01
     diag_hi = max(spot, max(leg_strikes)) * 3.5
-    if all(st.row.dte == short_dte for st in states):
-        diag_grid = np.unique(
-            np.round(np.array([diag_lo, spot, *leg_strikes, diag_hi], dtype=np.float64), 4)
+    diag_raw = (
+        np.array([diag_lo, spot, *leg_strikes, diag_hi], dtype=np.float64)
+        if all(st.row.dte == short_dte for st in states)
+        else np.concatenate(
+            [
+                np.linspace(diag_lo, diag_hi, 320, dtype=np.float64),
+                np.array([spot, *leg_strikes], dtype=np.float64),
+            ]
         )
-    else:
-        diag_uniform = np.linspace(diag_lo, diag_hi, 320, dtype=np.float64)
-        diag_grid = np.unique(
-            np.round(np.concatenate([diag_uniform, np.array([spot, *leg_strikes])]), 4)
-        )
+    )
+    diag_grid: FloatArray = np.asarray(np.unique(np.round(diag_raw, 4)), dtype=np.float64)
     diag_expiry_pnl = evaluate_pnl_grid(
         diag_grid,
         states,
@@ -717,7 +719,9 @@ def _build_display_grid(spot: float, leg_strikes: list[float]) -> FloatArray:
     hi = max(spot * 1.28, high_k * 1.15)
     uniform = np.linspace(lo, hi, 121, dtype=np.float64)
     knots = np.array([spot, *leg_strikes], dtype=np.float64)
-    merged = np.unique(np.round(np.concatenate([uniform, knots]), 4))
+    merged: FloatArray = np.asarray(
+        np.unique(np.round(np.concatenate([uniform, knots]), 4)), dtype=np.float64
+    )
     return merged
 
 
