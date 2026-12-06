@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -30,102 +29,7 @@ from src.storage.csv_repository import CSVRepository
 from src.storage.ledger_repository import LedgerRepository
 from src.storage.ledger_schema import LedgerExecutionRow, LedgerPositionRow
 from tests.support.aio import noop_sleep, run_coro
-from tests.support.ib_fakes import FakeEvent
-
-
-class _FakeServiceIB:
-    """Deterministic async IB mock for Gateway sync and MTM refresh tests."""
-
-    def __init__(self, *, offline: bool = False) -> None:
-        self._connected = False
-        self.offline = offline
-        self.errorEvent = FakeEvent()
-        self.wrapper = SimpleNamespace(clientId=0)
-        self.fills_opt: list[Any] = []
-        self.fills_stk: list[Any] = []
-        self.positions_result: list[Any] = []
-        self.quote_by_conid: dict[int, tuple[float, float, float, float]] = {}
-
-        async def _connect_async(host: str, port: int, client_id: int, timeout_sec: float) -> None:
-            if self.offline:
-                raise ConnectionRefusedError("Gateway offline")
-            self._connected = True
-
-        self.client = SimpleNamespace(connectAsync=_connect_async)
-
-    def isConnected(self) -> bool:  # noqa: N802
-        return self._connected
-
-    def disconnect(self) -> None:
-        self._connected = False
-
-    def reqMarketDataType(self, data_type: int) -> None:  # noqa: N802
-        return None
-
-    async def reqExecutionsAsync(self, execFilter: Any = None) -> list[Any]:  # noqa: N802, N803
-        sec_type = getattr(execFilter, "secType", "") if execFilter is not None else ""
-        if sec_type == "OPT":
-            return list(self.fills_opt)
-        if sec_type == "STK":
-            return list(self.fills_stk)
-        return [*self.fills_opt, *self.fills_stk]
-
-    async def reqPositionsAsync(self) -> list[Any]:  # noqa: N802
-        return list(self.positions_result)
-
-    def reqMktData(  # noqa: N802
-        self,
-        contract: Any,
-        genericTickList: str = "",  # noqa: N803
-        snapshot: bool = False,
-        regulatorySnapshot: bool = False,  # noqa: N803
-    ) -> Any:
-        conid = int(getattr(contract, "conId", 0) or 0)
-        bid, ask, last, close = self.quote_by_conid.get(conid, (4.0, 4.2, 4.1, 4.05))
-        return SimpleNamespace(
-            contract=contract,
-            bid=bid,
-            ask=ask,
-            last=last,
-            close=close,
-            marketDataType=3,
-        )
-
-    def cancelMktData(self, contract: Any) -> None:  # noqa: N802
-        return None
-
-
-def _make_flex_client(payload_by_query: dict[str, bytes]) -> tuple[FlexWebServiceClient, list[str]]:
-    requested_queries: list[str] = []
-    ref_to_query: dict[str, str] = {}
-
-    async def fake_http_fetch(url: str) -> bytes:
-        if "SendRequest" in url:
-            qid = ""
-            for part in url.split("?", 1)[-1].split("&"):
-                if part.startswith("q="):
-                    qid = part.split("=", 1)[1]
-            requested_queries.append(qid)
-            ref = f"REF-{qid}"
-            ref_to_query[ref] = qid
-            return (
-                b"<FlexStatementResponse timestamp='20261112'>"
-                b"<Status>Success</Status>"
-                + f"<ReferenceCode>{ref}</ReferenceCode>".encode("ascii")
-                + b"<Url>https://ndcdyn.interactivebrokers.com/GetStatement</Url>"
-                b"</FlexStatementResponse>"
-            )
-        for ref, qid in ref_to_query.items():
-            if f"q={ref}" in url:
-                return payload_by_query[qid]
-        return b""
-
-    client = FlexWebServiceClient(
-        token="secret-tok-xyz",
-        http_fetch=fake_http_fetch,
-        sleep=noop_sleep,
-    )
-    return client, requested_queries
+from tests.support.factories import FakeLedgerIB, make_flex_client
 
 
 def _xml_statement(
@@ -202,12 +106,13 @@ def test_flex_service_error_reexported_from_core_exceptions() -> None:
 def test_sync_mode_auto_full_then_monthly_and_config_errors(tmp_path: Path) -> None:
     fixed_now = datetime(2026, 11, 12, 16, 0, tzinfo=UTC)
     repo = LedgerRepository("data/ledger", root=tmp_path)
-    flex_client, queries = _make_flex_client(
+    flex_client, queries = make_flex_client(
         {
             "ACT365": _xml_statement(exec_id="exec-365", open_positions_xml=_open_pos_xml()),
             "MON30": _xml_statement(exec_id="exec-mon", open_positions_xml=_open_pos_xml()),
             "TCONF": _xml_statement(exec_id="exec-tconf"),
-        }
+        },
+        token="secret-tok-xyz",
     )
     cfg = _settings(trade_conf_id="TCONF")
     svc = LedgerService(
@@ -269,7 +174,7 @@ def test_sync_mode_auto_full_then_monthly_and_config_errors(tmp_path: Path) -> N
 
 def test_sync_flex_plus_gateway_dedup_and_graceful_gateway_offline(tmp_path: Path) -> None:
     repo = LedgerRepository("data/ledger", root=tmp_path)
-    flex_client, _ = _make_flex_client(
+    flex_client, _ = make_flex_client(
         {
             "ACT365": _xml_statement(
                 exec_id="exec-dup-1",
@@ -281,7 +186,7 @@ def test_sync_flex_plus_gateway_dedup_and_graceful_gateway_offline(tmp_path: Pat
     )
 
     # Setup Gateway mock returning duplicate exec-dup-1 + new fill exec-gw-2 + position
-    fake_ib = _FakeServiceIB(offline=False)
+    fake_ib = FakeLedgerIB(offline=False)
     opt_contract = Contract(
         conId=700001,
         symbol="NVDA",
@@ -357,7 +262,7 @@ def test_sync_flex_plus_gateway_dedup_and_graceful_gateway_offline(tmp_path: Pat
     assert pos_row["mark_price"] == pytest.approx(4.90)
 
     # Gateway offline degrades gracefully when Flex succeeds
-    offline_ib = _FakeServiceIB(offline=True)
+    offline_ib = FakeLedgerIB(offline=True)
     offline_broker = IBKRBrokerClient(cfg, ib_factory=lambda: offline_ib)
     svc_offline = LedgerService(
         settings=cfg, repo=repo, broker_client=offline_broker, flex_client=flex_client
@@ -375,9 +280,7 @@ def test_sync_flex_plus_gateway_dedup_and_graceful_gateway_offline(tmp_path: Pat
     svc_gw_only = LedgerService(
         settings=gw_only_cfg,
         repo=LedgerRepository("data/ledger", root=tmp_path / "gw_only"),
-        broker_client=IBKRBrokerClient(
-            gw_only_cfg, ib_factory=lambda: _FakeServiceIB(offline=True)
-        ),
+        broker_client=IBKRBrokerClient(gw_only_cfg, ib_factory=lambda: FakeLedgerIB(offline=True)),
     )
     with pytest.raises(GatewayConnectionError):
         run_coro(svc_gw_only.sync_ledger(mode="auto"))
@@ -482,7 +385,7 @@ def test_refresh_open_mtm_updates_unrealized_only_and_cap_notice(tmp_path: Path)
         ]
     )
 
-    fake_ib = _FakeServiceIB()
+    fake_ib = FakeLedgerIB()
     fake_ib.quote_by_conid[700001] = (3.9, 4.1, 4.0, 4.05)  # mid = 4.0
     cfg = _settings()
     broker = IBKRBrokerClient(cfg, ib_factory=lambda: fake_ib)
@@ -532,13 +435,13 @@ def test_refresh_open_mtm_updates_unrealized_only_and_cap_notice(tmp_path: Path)
 
 def test_dashboard_validation_and_analyzer_service_delegation(tmp_path: Path) -> None:
     cfg = _settings(trade_conf_id="TCONF", gateway_sync_enabled=True)
-    flex_client, _ = _make_flex_client(
+    flex_client, _ = make_flex_client(
         {
             "ACT365": _xml_statement(exec_id="az-exec-1", open_positions_xml=_open_pos_xml()),
             "TCONF": _xml_statement(exec_id="az-exec-2"),
         }
     )
-    fake_ib = _FakeServiceIB()
+    fake_ib = FakeLedgerIB()
     broker = IBKRBrokerClient(cfg, ib_factory=lambda: fake_ib)
     chain_repo = CSVRepository(cfg.storage, root=tmp_path)
     ledger_repo = LedgerRepository(cfg.ledger.ledger_dir, root=tmp_path)
@@ -619,7 +522,7 @@ def test_analyzer_service_auto_syncs_paper_trades_on_import_sync_and_startup(
   </FlexStatements>
 </FlexQueryResponse>
 """
-    closed_flex_client, _ = _make_flex_client({"ACT365": closed_xml})
+    closed_flex_client, _ = make_flex_client({"ACT365": closed_xml})
 
     # 1) Internal LedgerService created by AnalyzerService wires on_ledger_changed automatically.
     internal_root = tmp_path / "internal"
@@ -627,7 +530,7 @@ def test_analyzer_service_auto_syncs_paper_trades_on_import_sync_and_startup(
     internal_analyzer = AnalyzerService(
         settings=cfg,
         repo=internal_repo,
-        broker_client=IBKRBrokerClient(cfg, ib_factory=_FakeServiceIB),
+        broker_client=IBKRBrokerClient(cfg, ib_factory=FakeLedgerIB),
     )
     internal_analyzer.ledger.flex_client = closed_flex_client
     internal_analyzer.ledger.now_fn = pin_now
@@ -687,14 +590,14 @@ def test_analyzer_service_auto_syncs_paper_trades_on_import_sync_and_startup(
     ext_ledger = LedgerService(
         settings=cfg,
         repo=ext_ledger_repo,
-        broker_client=IBKRBrokerClient(cfg, ib_factory=_FakeServiceIB),
+        broker_client=IBKRBrokerClient(cfg, ib_factory=FakeLedgerIB),
         flex_client=closed_flex_client,
         now_fn=pin_now,
     )
     ext_analyzer = AnalyzerService(
         settings=cfg,
         repo=ext_repo,
-        broker_client=IBKRBrokerClient(cfg, ib_factory=_FakeServiceIB),
+        broker_client=IBKRBrokerClient(cfg, ib_factory=FakeLedgerIB),
         ledger_service=ext_ledger,
     )
     ext_analyzer.paper_trades.clock = pin_now
@@ -731,7 +634,7 @@ def test_sync_gateway_reconciles_closed_and_resized_flex_positions(tmp_path: Pat
         'positionValue="-280.0" fifoPnlUnrealized="40.0" reportDate="20261112" />'
         "</OpenPositions>"
     )
-    flex_client, _ = _make_flex_client(
+    flex_client, _ = make_flex_client(
         {"ACT365": _xml_statement(exec_id="exec-flex-2pos", open_positions_xml=two_positions_xml)}
     )
 
@@ -745,7 +648,7 @@ def test_sync_gateway_reconciles_closed_and_resized_flex_positions(tmp_path: Pat
         multiplier="100",
         currency="USD",
     )
-    fake_ib = _FakeServiceIB(offline=False)
+    fake_ib = FakeLedgerIB(offline=False)
     fake_ib.positions_result = [
         Position(account="U1234567", contract=nvda_contract, position=-1.0, avgCost=540.0),
     ]
@@ -826,7 +729,7 @@ def test_sync_gateway_only_carries_existing_marks_and_preserves_stk_when_exclude
         currency="USD",
     )
     aapl_stk = Contract(conId=265598, symbol="AAPL", secType="STK", currency="USD")
-    fake_ib = _FakeServiceIB(offline=False)
+    fake_ib = FakeLedgerIB(offline=False)
     fake_ib.positions_result = [
         Position(account="U1234567", contract=nvda_contract, position=-2.0, avgCost=540.0),
         Position(account="U1234567", contract=aapl_stk, position=100.0, avgCost=210.0),
@@ -864,7 +767,7 @@ def test_import_ledger_file_uses_sync_state_total_executions_without_trailing_cs
 ) -> None:
     repo = LedgerRepository("data/ledger", root=tmp_path)
     cfg = Settings(ledger=LedgerSettings())
-    broker = IBKRBrokerClient(cfg, ib_factory=lambda: _FakeServiceIB(offline=True))
+    broker = IBKRBrokerClient(cfg, ib_factory=lambda: FakeLedgerIB(offline=True))
     svc = LedgerService(settings=cfg, repo=repo, broker_client=broker)
 
     events: list[str] = []
@@ -900,7 +803,7 @@ def test_ledger_service_caches_compiled_data_across_filters_and_invalidates_on_i
 ) -> None:
     repo = LedgerRepository("data/ledger", root=tmp_path)
     cfg = Settings(ledger=LedgerSettings())
-    broker = IBKRBrokerClient(cfg, ib_factory=lambda: _FakeServiceIB(offline=True))
+    broker = IBKRBrokerClient(cfg, ib_factory=lambda: FakeLedgerIB(offline=True))
     svc = LedgerService(settings=cfg, repo=repo, broker_client=broker)
 
     csv_payload = (
@@ -940,3 +843,119 @@ def test_ledger_service_caches_compiled_data_across_filters_and_invalidates_on_i
     r4 = svc.get_ledger_dashboard(window="ALL", ticker="ALL")
     assert compile_calls == 2
     assert r4.report.kpis.net_premium_ex_fee == pytest.approx(1050.0)
+
+
+def test_sync_ledger_releases_refresh_lock_during_flex_fetch_and_offloads_blocking_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = LedgerRepository("data/ledger", root=tmp_path)
+    cfg = _settings(monthly_id=None, gateway_sync_enabled=True)
+    fake_ib = FakeLedgerIB()
+    ts = datetime(2026, 11, 12, 15, 30, tzinfo=UTC)
+    opt_contract = Contract(
+        secType="OPT",
+        conId=700001,
+        symbol="NVDA",
+        localSymbol="NVDA  261218C00140000",
+        lastTradeDateOrContractMonth="20261218",
+        strike=140.0,
+        right="C",
+        multiplier="100",
+        currency="USD",
+    )
+    fake_ib.positions_result = [
+        Position(account="U1234567", contract=opt_contract, position=-2.0, avgCost=540.0),
+    ]
+    broker = IBKRBrokerClient(cfg, ib_factory=lambda: fake_ib)
+
+    lock_held = False
+    lock_events: list[tuple[str, bool]] = []
+    runner_calls = 0
+
+    async def _acquire(owner: str, _timeout: float = 0.0) -> bool:
+        nonlocal lock_held
+        if lock_held:
+            return False
+        lock_held = True
+        lock_events.append((f"acquire:{owner}", lock_held))
+        return True
+
+    def _release() -> None:
+        nonlocal lock_held
+        lock_held = False
+        lock_events.append(("release", lock_held))
+
+    async def _spy_runner(fn: Any) -> Any:
+        nonlocal runner_calls
+        runner_calls += 1
+        return fn()
+
+    xml_bytes = _xml_statement(exec_id="exec-flex-lock-1", open_positions_xml=_open_pos_xml())
+
+    class _RecordingFlexClient(FlexWebServiceClient):
+        async def fetch_statement(self, query_id: str, *, token: str | None = None) -> bytes:
+            lock_events.append(("flex_fetch", lock_held))
+            return xml_bytes
+
+    orig_req_exec = fake_ib.reqExecutionsAsync
+
+    async def _tracked_exec(exec_filter: Any = None) -> list[Any]:
+        lock_events.append(("gateway_exec", lock_held))
+        return await orig_req_exec(exec_filter)
+
+    monkeypatch.setattr(fake_ib, "reqExecutionsAsync", _tracked_exec)
+
+    svc = LedgerService(
+        settings=cfg,
+        repo=repo,
+        broker_client=broker,
+        flex_client=_RecordingFlexClient(token="secret-tok-xyz", sleep=noop_sleep),
+        now_fn=lambda: ts,
+        sleep=noop_sleep,
+        runner=_spy_runner,
+        refresh_acquire=_acquire,
+        refresh_release=_release,
+    )
+
+    res = run_coro(svc.sync_ledger(mode="full"))
+    assert res.gateway_synced is True
+    assert not lock_held
+    # Flex HTTPS fetch ran BEFORE refresh_lock was acquired; Gateway sync ran WITH it held.
+    assert ("flex_fetch", False) in lock_events
+    assert ("gateway_exec", True) in lock_events
+    assert lock_events.index(("flex_fetch", False)) < lock_events.index(
+        ("acquire:ledger:sync", True)
+    )
+    assert lock_events[-1] == ("release", False)
+    # Offloaded: has_existing_history + parse_flex + batched _persist_sync
+    assert runner_calls == 3
+
+    # refresh_open_mtm also offloads position loading & validation
+    before_mtm = runner_calls
+    mtm_res = run_coro(svc.refresh_open_mtm())
+    assert mtm_res.refreshed_count == 1
+    assert runner_calls == before_mtm + 1
+
+    # If Flex fails, refresh_lock is never acquired at all.
+    lock_events.clear()
+
+    class _FailingFlexClient(FlexWebServiceClient):
+        async def fetch_statement(self, query_id: str, *, token: str | None = None) -> bytes:
+            lock_events.append(("flex_fail", lock_held))
+            raise FlexServiceError("Flex upstream 503")
+
+    svc_fail = LedgerService(
+        settings=cfg,
+        repo=repo,
+        broker_client=broker,
+        flex_client=_FailingFlexClient(token="secret-tok-xyz", sleep=noop_sleep),
+        now_fn=lambda: ts,
+        sleep=noop_sleep,
+        runner=_spy_runner,
+        refresh_acquire=_acquire,
+        refresh_release=_release,
+    )
+    with pytest.raises(FlexServiceError, match="503"):
+        run_coro(svc_fail.sync_ledger(mode="full"))
+    assert lock_events == [("flex_fail", False)]
+    assert not lock_held

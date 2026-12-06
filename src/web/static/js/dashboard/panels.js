@@ -1,4 +1,4 @@
-/* IBKR Options Analyzer dashboard — Workspace modes, Panel visibility bar (`.panel-toggle-pill`), and persistence. */
+/* IBKR Options Analyzer dashboard — Workspace modes (`screener`|`desk`|`portfolio`|`backtest`|`all`), panel visibility, and persistence. */
 
 import {
   DEFAULT_PANEL_VISIBILITY,
@@ -11,14 +11,15 @@ import {
   state,
 } from "./state.js";
 import {
-  isStrategyAutoPopulateEnabled,
-  readJsonPref,
-  readPref,
-  removePref,
   themeVars,
   writeJsonPref,
   writePref,
 } from "./helpers.js";
+import {
+  loadUiSettings,
+  removePref,
+  updateUiSettings,
+} from "./settings_store.js";
 import {
   purgeCharts,
   renderAnomaliesChart,
@@ -26,29 +27,30 @@ import {
   renderIvSmileChart,
   renderWallsChart,
 } from "./charts.js";
-import {
-  maybeAutoPopulateStrategy,
-  renderStrategyPayoffChart,
-} from "./strategy_lab.js";
-import {
-  buildLocalCorridorPreview,
-  renderCorridorChart,
-  stopCorridorStream,
-} from "./corridor.js";
-import {
-  renderLedgerChart,
-} from "./ledger.js";
-import {
-  renderBacktestChart,
-} from "./backtest_charts.js";
-import {
-  rerenderRobustnessChartsOnTheme,
-} from "./backtest_robustness.js";
+
+var panelLifecycles = {};
+
+export function registerPanelLifecycle(panelId, hooks) {
+  if (!panelId || !hooks || typeof hooks !== "object") return;
+  if (!panelLifecycles[panelId]) panelLifecycles[panelId] = [];
+  panelLifecycles[panelId].push(hooks);
+}
+
+function invokePanelHooks(panelId, method, arg1, arg2) {
+  var list = panelLifecycles[panelId];
+  if (!list || !list.length) return;
+  for (var i = 0; i < list.length; i++) {
+    var fn = list[i] && list[i][method];
+    if (typeof fn === "function") {
+      fn(arg1, arg2);
+    }
+  }
+}
 
 // ------------------------------------------------------------------ Panel Visibility
 export function readPanelVisibility() {
   var next = cloneDefaultPanelVisibility();
-  var parsed = readJsonPref(PANEL_VISIBILITY_KEY, null);
+  var parsed = loadUiSettings().panelVisibility;
   if (!parsed || typeof parsed !== "object") return next;
   Object.keys(DEFAULT_PANEL_VISIBILITY).forEach(function (panelId) {
     if (typeof parsed[panelId] === "boolean") {
@@ -59,14 +61,16 @@ export function readPanelVisibility() {
 }
 
 function writePanelVisibility(vis) {
+  updateUiSettings({ panelVisibility: vis });
   writeJsonPref(PANEL_VISIBILITY_KEY, vis);
 }
 
 function clearPanelVisibilityOverrides() {
+  updateUiSettings({ panelVisibility: cloneDefaultPanelVisibility() });
   removePref(PANEL_VISIBILITY_KEY);
 }
 
-export var VALID_WORKSPACE_MODES = ["desk", "portfolio", "backtest", "all"];
+var VALID_WORKSPACE_MODES = ["screener", "desk", "portfolio", "backtest", "all"];
 
 export function normalizeWorkspaceMode(rawMode) {
   var val = String(rawMode || "").trim().toLowerCase();
@@ -80,17 +84,24 @@ export function isPanelInWorkspace(panelId, mode) {
 }
 
 export function workspaceForPanel(panelId) {
+  if (panelId === "best_option") return "screener";
   if (panelId === "trade_ledger") return "portfolio";
   if (panelId === "backtest") return "backtest";
   return "desk";
 }
 
 export function readWorkspaceMode() {
-  return normalizeWorkspaceMode(readPref(WORKSPACE_MODE_KEY, null));
+  var mode = normalizeWorkspaceMode(loadUiSettings().workspaceMode);
+  if (mode === "all" && !state.showAllTab) {
+    return DEFAULT_WORKSPACE_MODE;
+  }
+  return mode;
 }
 
-export function writeWorkspaceMode(mode) {
-  writePref(WORKSPACE_MODE_KEY, normalizeWorkspaceMode(mode));
+function writeWorkspaceMode(mode) {
+  var norm = normalizeWorkspaceMode(mode);
+  updateUiSettings({ workspaceMode: norm });
+  writePref(WORKSPACE_MODE_KEY, norm);
 }
 
 export function isPanelVisible(panelId) {
@@ -98,7 +109,7 @@ export function isPanelVisible(panelId) {
   if (!isPanelInWorkspace(panelId, mode)) {
     return false;
   }
-  if (mode === "portfolio" || mode === "backtest") {
+  if (mode === "screener" || mode === "portfolio" || mode === "backtest") {
     return true;
   }
   if (!state.panelVisibility || typeof state.panelVisibility[panelId] !== "boolean") {
@@ -107,15 +118,23 @@ export function isPanelVisible(panelId) {
   return state.panelVisibility[panelId];
 }
 
-function syncWorkspaceTabsUI(mode) {
+export function syncWorkspaceTabsUI(mode) {
+  var activeMode = mode || normalizeWorkspaceMode(state.workspaceMode);
   if (typeof document !== "undefined" && document.documentElement) {
-    document.documentElement.setAttribute("data-workspace-mode", mode);
+    document.documentElement.setAttribute("data-workspace-mode", activeMode);
+    document.documentElement.setAttribute(
+      "data-show-kpi-strip",
+      state.showKpiStrip ? "true" : "false"
+    );
   }
   var buttons = document.querySelectorAll("[data-workspace-tab]");
   for (var i = 0; i < buttons.length; i++) {
     var btn = buttons[i];
     var tabMode = btn.getAttribute("data-workspace-tab");
-    var active = tabMode === mode;
+    if (tabMode === "all") {
+      btn.hidden = !state.showAllTab;
+    }
+    var active = tabMode === activeMode;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   }
@@ -124,21 +143,12 @@ function syncWorkspaceTabsUI(mode) {
 function syncPanelVisibilityUI(vis) {
   var mode = normalizeWorkspaceMode(state.workspaceMode);
   syncWorkspaceTabsUI(mode);
-  var barEl = dom.panelVisibilityControls || document.getElementById("panel-visibility-controls");
-  if (barEl) {
-    barEl.hidden = mode === "portfolio" || mode === "backtest";
-  }
-  var buttons = document.querySelectorAll(
-    "#panel-visibility-controls [data-panel-target]"
-  );
-  for (var i = 0; i < buttons.length; i++) {
-    var btn = buttons[i];
-    var target = btn.getAttribute("data-panel-target");
+  var settingChecks = document.querySelectorAll("[data-setting-panel]");
+  for (var i = 0; i < settingChecks.length; i++) {
+    var cb = settingChecks[i];
+    var target = cb.getAttribute("data-setting-panel");
     if (!target) continue;
-    btn.hidden = !isPanelInWorkspace(target, mode);
-    var on = Boolean(vis[target]);
-    btn.setAttribute("aria-pressed", on ? "true" : "false");
-    btn.classList.toggle("active", on);
+    cb.checked = Boolean(vis[target]);
   }
   var cards = document.querySelectorAll(".chart-grid .panel-card[data-panel-id]");
   for (var j = 0; j < cards.length; j++) {
@@ -156,16 +166,7 @@ function renderPanelChartById(panelId, data, t) {
   else if (panelId === "iv_smile") renderIvSmileChart(data, theme);
   else if (panelId === "anomalies") renderAnomaliesChart(data, theme);
   else if (panelId === "greeks") renderGreeksChart(data, theme);
-  else if (panelId === "corridor") {
-    var preview = state.corridorFrame || buildLocalCorridorPreview(data);
-    if (preview) renderCorridorChart(preview, theme);
-  } else if (panelId === "strategy") {
-    if (state.strategyEvaluation) {
-      renderStrategyPayoffChart(state.strategyEvaluation, theme);
-    } else if (isStrategyAutoPopulateEnabled() && data) {
-      maybeAutoPopulateStrategy(data);
-    }
-  }
+  else invokePanelHooks(panelId, "onShow", theme, data);
 }
 
 export function applyPanelVisibility(nextVis, options) {
@@ -178,8 +179,8 @@ export function applyPanelVisibility(nextVis, options) {
         : DEFAULT_PANEL_VISIBILITY[pid];
   });
 
-  if (!normalized.corridor && state.corridorStreaming) {
-    stopCorridorStream({ silent: true });
+  if (!normalized.corridor) {
+    invokePanelHooks("corridor", "onHide");
   }
 
   var revealed = [];
@@ -201,7 +202,6 @@ export function applyPanelVisibility(nextVis, options) {
   var nowBestOption = isPanelVisible("best_option");
   syncPanelVisibilityUI(normalized);
   if (wasBestOption !== nowBestOption) {
-    // Decoupled signal (no import cycle): the screener stops/resumes its live stream.
     document.dispatchEvent(
       new CustomEvent("ibkr:panel-visibility", {
         detail: { panelId: "best_option", visible: nowBestOption },
@@ -231,23 +231,12 @@ function scheduleRevealedPanelRenders(revealed) {
         '.chart-grid .panel-card[data-panel-id="' + pid + '"]'
       );
       if (card && card.classList.contains("is-hidden")) continue;
-      if (pid === "trade_ledger") {
-        if (state.ledgerData && state.ledgerData.report) {
-          renderLedgerChart(state.ledgerData.report, t);
+      if (pid === "walls" || pid === "iv_smile" || pid === "anomalies" || pid === "greeks") {
+        if (state.chainData) {
+          renderPanelChartById(pid, state.chainData, t);
         }
-      } else if (pid === "backtest") {
-        if (
-          state.backtestMode !== "ROBUSTNESS" &&
-          state.backtestResult &&
-          state.backtestResult.simulation
-        ) {
-          renderBacktestChart(state.backtestResult, t);
-        }
-        if (state.backtestMode === "ROBUSTNESS" && state.backtestRobustnessResult) {
-          rerenderRobustnessChartsOnTheme();
-        }
-      } else if (state.chainData) {
-        renderPanelChartById(pid, state.chainData, t);
+      } else {
+        invokePanelHooks(pid, "onShow", t, state.chainData);
       }
       var canvasEls = card ? card.querySelectorAll(".chart-canvas") : [];
       if (window.Plotly && window.Plotly.Plots) {
@@ -264,6 +253,9 @@ function scheduleRevealedPanelRenders(revealed) {
 export function applyWorkspaceMode(nextMode, options) {
   var opts = options || {};
   var mode = normalizeWorkspaceMode(nextMode);
+  if (mode === "all" && !state.showAllTab) {
+    mode = DEFAULT_WORKSPACE_MODE;
+  }
   var wasVisible = {};
   Object.keys(DEFAULT_PANEL_VISIBILITY).forEach(function (pid) {
     wasVisible[pid] = isPanelVisible(pid);
@@ -275,8 +267,8 @@ export function applyWorkspaceMode(nextMode, options) {
   }
 
   var corridorNowVisible = isPanelVisible("corridor");
-  if (wasVisible.corridor && !corridorNowVisible && state.corridorStreaming) {
-    stopCorridorStream({ silent: true });
+  if (wasVisible.corridor && !corridorNowVisible) {
+    invokePanelHooks("corridor", "onHide");
   }
 
   syncPanelVisibilityUI(state.panelVisibility);
@@ -320,10 +312,9 @@ export function renderAllCharts(data) {
   if (isPanelVisible("anomalies")) renderAnomaliesChart(data, t);
   if (isPanelVisible("greeks")) renderGreeksChart(data, t);
   if (isPanelVisible("corridor")) {
-    var cFrame = state.corridorFrame || buildLocalCorridorPreview(data);
-    if (cFrame) renderCorridorChart(cFrame, t);
+    invokePanelHooks("corridor", "onRender", t, data);
   }
-  if (isPanelVisible("strategy") && state.strategyEvaluation) {
-    renderStrategyPayoffChart(state.strategyEvaluation, t);
+  if (isPanelVisible("strategy")) {
+    invokePanelHooks("strategy", "onRender", t, data);
   }
 }

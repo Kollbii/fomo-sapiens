@@ -8,18 +8,16 @@ import {
   baseLayout,
 } from "./charts.js";
 import {
+  signedMoney,
   themeVars,
 } from "./helpers.js";
-
-function signedDollar(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
-  var n = Number(val);
-  var absStr = Math.abs(n).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  return (n >= 0 ? "+$" : "-$") + absStr;
-}
+import {
+  renderChartIdlePlaceholder,
+  safePlotlyReact,
+} from "./plotly_helpers.js";
+import {
+  registerPanelLifecycle,
+} from "./panels.js";
 
 function fmtShortDollar(val) {
   var n = Number(val);
@@ -41,33 +39,12 @@ function setChartCaption(text) {
   }
 }
 
-function plotBacktestChart(traces, layout) {
-  dom.backtestChartEl.classList.remove("is-idle");
-  if (!dom.backtestChartEl.data) {
-    dom.backtestChartEl.innerHTML = "";
-  }
-  window.Plotly.react(dom.backtestChartEl, traces, layout, {
-    responsive: true,
-    displayModeBar: false,
-  });
-}
-
 export function renderBacktestEmptyPlaceholder(messageHtml) {
-  if (!dom.backtestChartEl) return;
-  if (typeof window.Plotly !== "undefined") {
-    window.Plotly.purge(dom.backtestChartEl);
-  }
-  dom.backtestChartEl.classList.add("is-idle");
-  dom.backtestChartEl.innerHTML =
-    '<div class="strategy-empty-state">' +
-    (messageHtml ||
-      "Configure rules and click <strong>RUN BACKTEST</strong> to simulate daily portfolio rules or replay a single trade.") +
-    "</div>";
-}
-
-export function purgeBacktestChart() {
-  setChartCaption("Portfolio Equity & Drawdown");
-  renderBacktestEmptyPlaceholder();
+  renderChartIdlePlaceholder(
+    dom.backtestChartEl,
+    messageHtml ||
+      "Configure rules and click <strong>RUN BACKTEST</strong> to simulate daily portfolio rules or replay a single trade."
+  );
 }
 
 function selectedTradeForChart(sim) {
@@ -124,7 +101,7 @@ function renderSystematicChart(sim, t) {
   var curve = Array.isArray(sim.equity_curve) ? sim.equity_curve : [];
   if (!curve.length) {
     setChartCaption("Portfolio Equity & Drawdown");
-    renderBacktestEmptyPlaceholder("No daily bars matched the selected date window.");
+    renderChartIdlePlaceholder(dom.backtestChartEl, "No daily bars matched the selected date window.");
     return;
   }
 
@@ -147,9 +124,9 @@ function renderSystematicChart(sim, t) {
           maximumFractionDigits: 2,
         }) +
         "<br>Realized: " +
-        signedDollar(pt.realized_pnl_dollars) +
+        signedMoney(pt.realized_pnl_dollars) +
         "<br>Unrealized: " +
-        signedDollar(pt.unrealized_pnl_dollars) +
+        signedMoney(pt.unrealized_pnl_dollars) +
         "<br>Drawdown: -$" +
         Math.abs(Number(pt.drawdown_dollars || 0)).toFixed(2) +
         " (" +
@@ -235,7 +212,7 @@ function renderSystematicChart(sim, t) {
     });
   }
 
-  plotBacktestChart([ddTrace, eqTrace], layout);
+  safePlotlyReact(dom.backtestChartEl, [ddTrace, eqTrace], layout);
 }
 
 function renderSingleTradeChart(sim, t) {
@@ -243,7 +220,8 @@ function renderSingleTradeChart(sim, t) {
   if (!trade || !Array.isArray(trade.steps) || !trade.steps.length) {
     if (sim.mode === "SYSTEMATIC" && state.backtestChartView === "TRADE") {
       setChartCaption("Selected Trade P&L \u2022 No trades");
-      renderBacktestEmptyPlaceholder(
+      renderChartIdlePlaceholder(
+        dom.backtestChartEl,
         "No simulated trades opened in this window. Switch to <strong>Equity &amp; Drawdown</strong> to inspect portfolio bars."
       );
       return;
@@ -328,9 +306,9 @@ function renderSingleTradeChart(sim, t) {
         : "<br>" +
           dailyLabel +
           ": " +
-          signedDollar(dailyPnl) +
+          signedMoney(dailyPnl) +
           "<br>Cumulative MTM P&L: " +
-          signedDollar(netPnl) +
+          signedMoney(netPnl) +
           "<br>Mark Source: " +
           markSrc) +
       "<br>DTE: " +
@@ -497,7 +475,7 @@ function renderSingleTradeChart(sim, t) {
     tickfont: { color: t.muted },
   };
 
-  plotBacktestChart(traces, layout);
+  safePlotlyReact(dom.backtestChartEl, traces, layout);
 }
 
 export function renderBacktestChart(result, theme) {
@@ -515,3 +493,15 @@ export function renderBacktestChart(result, theme) {
     renderSystematicChart(sim, t);
   }
 }
+
+registerPanelLifecycle("backtest", {
+  onShow: function (theme) {
+    if (
+      state.backtestMode !== "ROBUSTNESS" &&
+      state.backtestResult &&
+      state.backtestResult.simulation
+    ) {
+      renderBacktestChart(state.backtestResult, theme);
+    }
+  },
+});

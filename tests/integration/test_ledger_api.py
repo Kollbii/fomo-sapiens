@@ -2,21 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-import anyio
-import anyio.to_thread
 import httpx
 import pytest
 from ib_async import CommissionReport, Contract, Execution, Fill, Position
 
 from src.broker.client import IBKRBrokerClient
-from src.broker.flex import FlexWebServiceClient
 from src.core.config import IBKRSettings, LedgerSettings, Settings, StorageSettings
 from src.core.exceptions import FlexServiceError, InvalidRequestError
 from src.main import create_app
@@ -25,127 +19,9 @@ from src.storage.csv_repository import CSVRepository
 from src.storage.ledger_repository import LedgerRepository
 from src.web import api as web_api
 from tests.support.aio import noop_sleep, run_virtual_loop
-from tests.support.ib_fakes import FakeEvent
+from tests.support.factories import FakeLedgerIB, make_flex_client, patch_inline_threads
 
 _FLEX_TOKEN = "secret-flex-tok-999"
-
-
-class _FakeLedgerIB:
-    """Minimal async IB stub covering Gateway ledger fills, positions, and live MTM marks."""
-
-    def __init__(self, *, offline: bool = False) -> None:
-        self._connected = False
-        self.offline = offline
-        self.errorEvent = FakeEvent()
-        self.wrapper = SimpleNamespace(clientId=0)
-        self.fills_opt: list[Any] = []
-        self.fills_stk: list[Any] = []
-        self.positions_result: list[Any] = []
-        self.quote_by_conid: dict[int, tuple[float, float, float, float]] = {}
-
-        async def _connect_async(host: str, port: int, client_id: int, timeout_sec: float) -> None:
-            if self.offline:
-                raise ConnectionRefusedError("Gateway port 4001 offline")
-            self._connected = True
-
-        self.client = SimpleNamespace(connectAsync=_connect_async)
-
-    def isConnected(self) -> bool:  # noqa: N802
-        return self._connected
-
-    def disconnect(self) -> None:
-        self._connected = False
-
-    def reqMarketDataType(self, data_type: int) -> None:  # noqa: N802
-        return None
-
-    async def reqExecutionsAsync(self, execFilter: Any = None) -> list[Any]:  # noqa: N802, N803
-        sec_type = getattr(execFilter, "secType", "") if execFilter is not None else ""
-        if sec_type == "OPT":
-            return list(self.fills_opt)
-        if sec_type == "STK":
-            return list(self.fills_stk)
-        return [*self.fills_opt, *self.fills_stk]
-
-    async def reqPositionsAsync(self) -> list[Any]:  # noqa: N802
-        return list(self.positions_result)
-
-    def reqMktData(  # noqa: N802
-        self,
-        contract: Any,
-        genericTickList: str = "",  # noqa: N803
-        snapshot: bool = False,
-        regulatorySnapshot: bool = False,  # noqa: N803
-    ) -> Any:
-        conid = int(getattr(contract, "conId", 0) or 0)
-        bid, ask, last, close = self.quote_by_conid.get(conid, (4.0, 4.2, 4.1, 4.05))
-        return SimpleNamespace(
-            contract=contract,
-            bid=bid,
-            ask=ask,
-            last=last,
-            close=close,
-            marketDataType=3,
-        )
-
-    def cancelMktData(self, contract: Any) -> None:  # noqa: N802
-        return None
-
-
-def _patch_inline_anyio(monkeypatch: pytest.MonkeyPatch, app: Any) -> Any:
-    """Run Starlette anyio threadpool calls inline without OS socketpairs or worker threads."""
-
-    async def _run_sync_inline(func: Callable[..., Any], *args: Any, **_kwargs: Any) -> Any:
-        return func(*args)
-
-    monkeypatch.setattr(anyio.to_thread, "run_sync", _run_sync_inline)
-    monkeypatch.setattr(
-        anyio.CancelScope,
-        "__new__",
-        lambda _cls, **_kw: contextlib.nullcontext(),
-    )
-
-    async def _asgi_24(scope: Any, receive: Any, send: Any) -> None:
-        patched_scope = {**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}
-        await app(patched_scope, receive, send)
-
-    return _asgi_24
-
-
-def _make_flex_client(
-    payload_by_query: dict[str, bytes] | None = None,
-    *,
-    fail_with: Exception | None = None,
-) -> tuple[FlexWebServiceClient, list[str]]:
-    requested: list[str] = []
-    refs: dict[str, str] = {}
-    payloads = payload_by_query or {}
-
-    async def fake_fetch(url: str) -> bytes:
-        if fail_with is not None:
-            raise fail_with
-        if "SendRequest" in url:
-            qid = ""
-            for part in url.split("?", 1)[-1].split("&"):
-                if part.startswith("q="):
-                    qid = part.split("=", 1)[1]
-            requested.append(qid)
-            ref = f"REF-{qid}"
-            refs[ref] = qid
-            return (
-                b"<FlexStatementResponse timestamp='20261112'>"
-                b"<Status>Success</Status>"
-                + f"<ReferenceCode>{ref}</ReferenceCode>".encode("ascii")
-                + b"<Url>https://ndcdyn.interactivebrokers.com/GetStatement</Url>"
-                b"</FlexStatementResponse>"
-            )
-        for ref, qid in refs.items():
-            if f"q={ref}" in url:
-                return payloads[qid]
-        return b""
-
-    client = FlexWebServiceClient(token=_FLEX_TOKEN, http_fetch=fake_fetch, sleep=noop_sleep)
-    return client, requested
 
 
 def _build_app(
@@ -156,7 +32,7 @@ def _build_app(
     monthly_id: str | None = None,
     trade_conf_id: str | None = None,
     gateway_sync_enabled: bool = False,
-    fake_ib: _FakeLedgerIB | None = None,
+    fake_ib: FakeLedgerIB | None = None,
     payload_by_query: dict[str, bytes] | None = None,
     flex_fail_with: Exception | None = None,
 ) -> tuple[Any, LedgerRepository, list[str]]:
@@ -177,11 +53,12 @@ def _build_app(
     )
     csv_repo = CSVRepository(cfg.storage, root=tmp_path)
     ledger_repo = LedgerRepository(cfg.ledger.ledger_dir, root=tmp_path)
-    ib_instance = fake_ib or _FakeLedgerIB(offline=True)
+    ib_instance = fake_ib or FakeLedgerIB(offline=True)
     broker = IBKRBrokerClient(cfg, ib_factory=lambda: ib_instance)
-    flex_client, requested_queries = _make_flex_client(
+    flex_client, requested_queries = make_flex_client(
         payload_by_query,
         fail_with=flex_fail_with,
+        token=_FLEX_TOKEN,
     )
     fixed_now = datetime(2026, 11, 12, 16, 0, tzinfo=UTC)
     ledger_svc = LedgerService(
@@ -307,7 +184,7 @@ def test_ledger_html_surface_and_offline_empty_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, ledger_repo, _ = _build_app(tmp_path)
-    asgi_app = _patch_inline_anyio(monkeypatch, app)
+    asgi_app = patch_inline_threads(monkeypatch, app)
 
     async def _exercise() -> None:
         async with app.router.lifespan_context(app):
@@ -322,8 +199,8 @@ def test_ledger_html_surface_and_offline_empty_state(
                 assert r_html.status_code == 200
                 html = r_html.text
 
-                assert 'href="/static/css/ledger.css?v=20261124a"' in html
-                assert 'data-panel-target="trade_ledger"' in html
+                assert 'href="/static/css/ledger.css?v=20261206a"' in html
+                assert 'data-workspace-tab="portfolio"' in html
                 assert 'id="trade-ledger-card"' in html
                 assert 'data-panel-id="trade_ledger"' in html
                 for element_id in (
@@ -341,25 +218,41 @@ def test_ledger_html_surface_and_offline_empty_state(
                     "ledger-kpi-strip",
                     "ledger-split",
                     "ledger-split-splitter",
+                    "ledger-chart-toolbar",
+                    "ledger-chart-mode-group",
+                    "ledger-chart-toggles",
+                    "ledger-chart-show-premium",
+                    "ledger-chart-show-after-fee",
+                    "ledger-open-chart-mode-group",
                     "chart-ledger",
+                    "ledger-table-toolbar",
+                    "ledger-search-input",
+                    "ledger-status-filter",
+                    "ledger-expand-all-btn",
+                    "ledger-export-csv-btn",
                     "ledger-table-container",
+                    "ledger-table-head",
                     "ledger-table-body",
                 ):
                     assert f'id="{element_id}"' in html
 
-                r_js = await client.get("/static/js/dashboard/ledger.js")
-                assert r_js.status_code == 200
-                assert "&bull;" not in r_js.text
-                assert "&mdash;" not in r_js.text
-                for js_hook in (
-                    "computeLedgerDateAxisSpec",
-                    "syncLedgerTimelineForCurrentWidth",
-                    "attachLedgerTimelineHandlers",
-                    'lineLayout.xaxis.type = "date"',
-                    "ResizeObserver",
-                    "plotly_relayout",
-                ):
-                    assert js_hook in r_js.text
+                for mod_name in ("ledger.js", "ledger_chart.js", "ledger_tables.js", "events.js"):
+                    r_mod = await client.get(f"/static/js/dashboard/{mod_name}")
+                    assert r_mod.status_code == 200
+                    assert "&bull;" not in r_mod.text
+                    assert "&mdash;" not in r_mod.text
+                    assert "&amp;" not in r_mod.text
+                    if mod_name == "ledger_chart.js":
+                        for js_hook in (
+                            "computeLedgerDateAxisSpec",
+                            "syncLedgerTimelineForCurrentWidth",
+                            "attachLedgerTimelineHandlers",
+                            'lineLayout.xaxis.type = "date"',
+                            "ResizeObserver",
+                            "plotly_relayout",
+                            "ibkr:ledger-chart-filter",
+                        ):
+                            assert js_hook in r_mod.text
 
                 r_status = await client.get("/api/status")
                 assert r_status.status_code == 200
@@ -384,7 +277,7 @@ def test_ledger_import_and_dashboard_queries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, _, _ = _build_app(tmp_path)
-    asgi_app = _patch_inline_anyio(monkeypatch, app)
+    asgi_app = patch_inline_threads(monkeypatch, app)
 
     async def _exercise() -> None:
         transport = httpx.ASGITransport(app=asgi_app)
@@ -453,8 +346,24 @@ def test_ledger_import_and_dashboard_queries(
             # ALL includes AVGO (September) while 1M / 1W exclude September
             assert d_all["kpis"]["realized_pnl_ex_fee"] > d_1m["kpis"]["realized_pnl_ex_fee"]
             assert d_1m["kpis"]["realized_pnl_ex_fee"] >= d_1w["kpis"]["realized_pnl_ex_fee"]
+            for kpi_key in (
+                "profit_factor",
+                "expectancy_ex_fee",
+                "max_drawdown_ex_fee",
+                "fee_drag_pct",
+                "expiring_soon_count",
+                "avg_credit_captured_pct",
+            ):
+                assert kpi_key in d_all["kpis"]
             assert len(d_all["campaigns"]) >= 3
             assert len(d_all["chart_points"]) >= 1
+            for pt_key in (
+                "period_premium_ex_fee",
+                "cumulative_fees",
+                "cumulative_after_fee",
+                "drawdown_ex_fee",
+            ):
+                assert pt_key in d_all["chart_points"][0]
 
             # NVDA closed covered-call roll campaign preserves roll steps & fees
             nvda_campaigns = [
@@ -509,6 +418,8 @@ def test_ledger_import_and_dashboard_queries(
             assert len(open_pos) == 1
             assert open_pos[0]["underlying"] == "NVDA"
             assert open_pos[0]["mark_source"] == "FLEX_MARK"
+            assert "dte" in open_pos[0]
+            assert "profit_captured_pct" in open_pos[0]
 
             # 6. Validation errors on query parameters
             assert (await client.get("/api/ledger?ticker=BAD$SYM")).status_code == 422
@@ -523,7 +434,7 @@ def test_ledger_sync_routes_and_error_mapping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app_unconfigured, _, _ = _build_app(tmp_path / "unconfigured")
-    asgi_unconfigured = _patch_inline_anyio(monkeypatch, app_unconfigured)
+    asgi_unconfigured = patch_inline_threads(monkeypatch, app_unconfigured)
 
     app_flex_err, _, _ = _build_app(
         tmp_path / "flex_err",
@@ -531,9 +442,9 @@ def test_ledger_sync_routes_and_error_mapping(
         activity_id="ACT365",
         flex_fail_with=FlexServiceError("IBKR Flex returned error code 1018"),
     )
-    asgi_flex_err = _patch_inline_anyio(monkeypatch, app_flex_err)
+    asgi_flex_err = patch_inline_threads(monkeypatch, app_flex_err)
 
-    fake_ib = _FakeLedgerIB(offline=False)
+    fake_ib = FakeLedgerIB(offline=False)
     opt_contract = Contract(
         conId=700001,
         symbol="NVDA",
@@ -599,7 +510,7 @@ def test_ledger_sync_routes_and_error_mapping(
         fake_ib=fake_ib,
         payload_by_query={"ACT365": xml_payload, "MON30": xml_payload},
     )
-    asgi_ok = _patch_inline_anyio(monkeypatch, app_ok)
+    asgi_ok = patch_inline_threads(monkeypatch, app_ok)
 
     async def _exercise() -> None:
         # 1. Unconfigured sync raises ConfigurationError -> 422 JSON with detail
@@ -651,9 +562,9 @@ def test_ledger_sync_routes_and_error_mapping(
 def test_ledger_mtm_route_offline_and_live_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_ib = _FakeLedgerIB(offline=True)
+    fake_ib = FakeLedgerIB(offline=True)
     app, _, _ = _build_app(tmp_path, fake_ib=fake_ib)
-    asgi_app = _patch_inline_anyio(monkeypatch, app)
+    asgi_app = patch_inline_threads(monkeypatch, app)
 
     async def _exercise() -> None:
         transport = httpx.ASGITransport(app=asgi_app)
@@ -705,7 +616,7 @@ def test_ledger_import_security_and_bounded_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, _, _ = _build_app(tmp_path)
-    asgi_app = _patch_inline_anyio(monkeypatch, app)
+    asgi_app = patch_inline_threads(monkeypatch, app)
 
     async def _exercise() -> None:
         transport = httpx.ASGITransport(app=asgi_app)

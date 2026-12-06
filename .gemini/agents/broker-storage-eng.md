@@ -1,6 +1,6 @@
 ---
 name: broker-storage-eng
-description: Use for any change in src/core/ (config, exceptions, read-only guard, ticker validation), src/storage/ (27-column option-chain Polars schema, Mode 1 atomic CSV archive, snapshot index, data/ledger/ execution & open-position CSV/JSON archives), src/broker/ (ib-async client, DELAYED 3->4 / LIVE 1->2 cascade, weekly 30-120 DTE discovery, strike striding, <=80 paged fetcher, <=90 Wall Corridor streaming (`88` options + `1` spot, 10-line buffer < 100), Flex Web Service v3, opt-in ledger_sync), or src/services/ (`AnalyzerService`, corridor glue, `LedgerService`, `WatchlistService`, `BatchRefreshService`, `ScreenerService`, `ScreenerLiveService`), the live leg stream (`src/broker/live_legs.py`, `src/broker/corridor/lines.py`), and the server-persisted watchlist (`src/storage/watchlist_store.py`). Also use for IBKR error codes, pacing, disconnect recovery, and cancelMktData cleanup bugs.
+description: Use for any change in src/core/ (config, exceptions, calendar, time_utils — excluding security.py), src/storage/ (27-column option-chain Polars schema, Mode 1 atomic CSV archive, snapshot index, data/ledger/ execution & open-position CSV/JSON archives, logo_store, watchlist_store), src/broker/ (ib-async client, DELAYED 3->4 / LIVE 1->2 cascade, weekly 30-120 DTE + optional 0-29d Pass 2 discovery, strike striding, <=80 paged fetcher, <=90 Wall Corridor streaming, _stream_utils, live_legs, corridor/lines, Flex Web Service v3, opt-in ledger_sync), src/services/ (`AnalyzerService`, `RefreshCoordinator`, `ChainAnalyticsService`, `CorridorService`, `LedgerService`, `PaperTradeService`, `WatchlistService`, `BatchRefreshService`, `LogoService`, `ScreenerService`, `ScreenerLiveService`, `schemas/`), root infra (`Makefile`, `pyproject.toml`, `Dockerfile`, `docker-compose.yml`), and `tests/support/`. Also use for IBKR error codes, pacing, disconnect recovery, and cancelMktData cleanup bugs.
 kind: local
 tools:
 - read_file
@@ -41,12 +41,12 @@ weaken the read-only guarantee. Favor explicit invariants over cleverness.
 ## 4. Chain Discovery & Paging (`src/broker/contracts.py`, `src/broker/fetcher.py`)
 1. Qualify `Stock(symbol, "SMART", "USD")`; spot `last -> mid -> close`; spot `<= 0` -> `UnderlyingPriceUnavailableError`.
 2. `reqSecDefOptParamsAsync`; inspect all `SMART` chains, multiplier `"100"`.
-3. Expirations: inclusive `dte_min <= dte <= dte_max` (default `30..120`), one per ISO week, prefer Friday, else latest day of that week.
+3. Expirations: inclusive `dte_min <= dte <= dte_max` (default `30..120`), one per ISO week, prefer Friday, else latest day of that week; plus optional sequential Pass 2 `[short_dte_min, short_dte_max]` (`0..29` for Backtest) after Pass 1 `cancelMktData` cleanup.
 4. Strikes: `spot * (1 ± range_pct)`; `strike_step=None` = Auto (`choose_auto_strike_step` over canonical steps, `<= 28` strikes). Exact per-expiration strikes via `reqContractDetailsAsync` (when `options_chain.prefetch_exact_strikes=true`, default `false`; `Semaphore(3)` only inside a running loop, 900 s TTL cache, timeout falls back to `reqSecDefOptParams`) — prevents `Error 200` phantom strikes.
 5. Hard cap `max_total_contracts` = `max_contracts_per_page * max_pages_per_refresh` (80 x 5 = 400); auto-widen step + notice when exceeded. Reuse `conId > 0` (session cache lazy-seeded from fresh `<= 7`-day `latest` CSV via `known_conids_loader`); qualify missing contracts in `<= QUALIFY_CHUNK_SIZE` (`8`) micro-batches (`0.45 s` pause), and self-heal stale pre-cached `conId`s on IBKR Error `200` (`CONTRACT_NOT_FOUND_CODE`).
 6. Pages of `<= 80`; pause `PAGE_PACING_PAUSE_SEC = 0.55` before every `20` subscribe calls and inside `finally: _cancel_paced` (deferring `BaseException`/`CancelledError` until 100% cancels complete); poll `0.25 s` up to `2.25 s`; `0.35 s` inter-page cooldown (`1.0 s` on pacing warning). Generic ticks: delayed `"100,101,106"`, live `"100,101,104,106"`. `fetch_exact_contracts` quotes active non-expired paper-trade legs post-refresh (`<= 400` cap, zero background daemon).
 
-## 5. Wall Corridor (`src/broker/corridor/`: `models`, `quotes`, `selection`, `service`)
+## 5. Wall Corridor & Live Legs (`src/broker/corridor/`: `models`, `quotes`, `selection`, `service`, `lines`; `src/broker/live_legs.py`, `_stream_utils.py`)
 - Tier 0 Strategy legs (incl. off-expiry) -> Tier 1 primary wall side -> Tier 2 opposite right Call+Put pairs at walls + secondary expiry wall window -> Tier 3 ATM; `DEFAULT_WINDOW_STRIKES = 10` (`1..15`), `DEFAULT_CORRIDOR_MAX_CONTRACTS = 88` options + `1` spot = `89 <= CORRIDOR_MAX_CONTRACTS = 90` (10-line buffer < 100, else `PacingViolationError`), and `_subscribe_corridor()` paces at `PAGE_PACING_CHUNK_SIZE = 20` / `PAGE_PACING_PAUSE_SEC = 0.55`.
 - One-shot (`fetch_corridor_quotes`) and single-active stream (`stream_corridor_quotes`) must cancel 100% of subscriptions on stop, SSE disconnect, `gen.aclose()`, ticker/expiry switch, gateway drop, and lifespan exit. Every new code path needs a cleanup test in `test_corridor.py`.
 
@@ -55,8 +55,8 @@ weaken the read-only guarantee. Favor explicit invariants over cleverness.
 - `AnalyzerService.refresh_lock` (`asyncio.Lock`) serializes all IBKR pulls (`refresh_chain`, `fetch_corridor_quotes`, Gateway `LedgerService.sync_ledger`, `LedgerService.refresh_open_mtm`), tears down active corridor streams via `stop_all_streams()` prior to collection, and raises `RefreshBusyError` (`409 REFRESH_BUSY`) on contention so active lines stay below 100.
 - Corridor: derive `WallAnchors` via `wall_anchors_from_report(compute_walls(...))`, inject `make_bsm_greeks_fallback(rfr)` into `CorridorQuoteService`, validate + `ensure_connected()` before handing a stream generator to the web layer.
 - Trade Ledger: `LedgerService` orchestrates Flex Web Service v3 (`src/broker/flex.py`, `redact_flex_secrets()`), optional Gateway sync + `<= 60` MTM polling (`src/broker/ledger_sync.py`, storing live marks only in `_live_marks`), XML/CSV uploads (`MAX_LEDGER_IMPORT_BYTES` / `MAX_IMPORT_BYTES`, POSIX/`\` separator stripping, `StorageSchemaError` on malformed payloads), and `build_ledger_report()`.
-- Watchlist & batch: `WatchlistService` (`src/services/watchlist.py`) over `WatchlistStore` (`src/storage/watchlist_store.py`, atomic `data/watchlist.json`, cap `watchlist.max_size`); `BatchRefreshService` (`src/services/batch_refresh.py`) runs one sequential batch at a time, holds `AnalyzerService.refresh_lock` for the whole batch (`batch_owner` labels), supports cooperative cancel, bounded transient timeout retries (`watchlist.batch_timeout_retries = 2`, max `1`/ticker, `10.0 s` cooldown), and `aclose()`; `src/services/error_messages.py` (`describe_error`) sanitizes per-ticker errors.
-- Request/response models live in `src/services/schemas.py`; changing them is a public API change (`contracts_touched`).
+- Watchlist, Logos & Screener: `WatchlistService` (`src/services/watchlist.py`) over `WatchlistStore` (`src/storage/watchlist_store.py`, atomic `data/watchlist.json`, cap `watchlist.max_size`); `LogoService` (`src/services/logos.py`) over `LogoStore` (`src/storage/logo_store.py`, disk cache in `data/cache/logos/`); `BatchRefreshService` (`src/services/batch_refresh.py`) runs one sequential batch at a time, holds `AnalyzerService.refresh_lock` for the whole batch (`batch_owner` labels), supports cooperative cancel, bounded transient timeout retries (`watchlist.batch_timeout_retries = 2`, max `1`/ticker, `10.0 s` cooldown), and `aclose()`; `ScreenerService` (`src/services/screener.py`) & `ScreenerLiveService` (`src/services/screener_live.py`) rank cached opportunities and stream live leg quotes (`<= 88` options); `src/services/error_messages.py` (`describe_error`) sanitizes per-ticker errors.
+- Request/response models live in `src/services/schemas/` (or `schemas.py`); changing them is a public API change (`contracts_touched`).
 
 ## 6. Storage (`src/storage/`)
 - **Option chains & Snapshot Quality:** Exactly the 27 columns in `docs/DATA_SCHEMA.md` §2; `OptionContractRow` (Pydantic) and `OPTION_CHAIN_POLARS_SCHEMA` (Polars) must agree. Sentinels `-1.0`, `NaN`, `2147483647`, `<= 0` prices -> `null`. `SnapshotMeta` records `spot_source` (`LAST|MID|CLOSE`) and quote-coverage fields (`quality.py`).
@@ -72,30 +72,57 @@ weaken the read-only guarantee. Favor explicit invariants over cleverness.
 ## Scope (Context Diet)
 
 **Owns (may edit):**
+- `src/core/__init__.py`
 - `src/core/calendar.py`
 - `src/core/config.py`
 - `src/core/exceptions.py`
+- `src/core/redaction.py`
+- `src/core/time_utils.py`
 - `src/storage/`
 - `src/broker/`
 - `src/services/`
 - `config/settings.yaml`
 - `.env.example`
+- `scripts/__init__.py`
+- `scripts/fetch_massive_options.py`
+- `scripts/download_range.ps1`
+- `Makefile`
+- `pyproject.toml`
+- `uv.lock`
+- `Dockerfile`
+- `docker-compose.yml`
+- `.dockerignore`
+- `.gitignore`
+- `.github/workflows/ci.yml`
+- `tests/conftest.py`
+- `tests/support/`
 - `tests/unit/test_calendar.py`
 - `tests/unit/test_config.py`
+- `tests/unit/test_time_utils.py`
 - `tests/unit/test_broker_client.py`
 - `tests/unit/test_contracts.py`
 - `tests/unit/test_parser.py`
 - `tests/unit/test_fetcher.py`
 - `tests/unit/test_corridor.py`
+- `tests/unit/test_live_legs.py`
 - `tests/unit/test_snapshot_quality.py`
+- `tests/unit/test_atomic_storage.py`
 - `tests/unit/test_paper_trade_store.py`
 - `tests/unit/test_backtest_store.py`
 - `tests/unit/test_flex_and_ledger_storage.py`
+- `tests/unit/test_watchlist_store.py`
+- `tests/unit/test_logo_store_and_service.py`
 - `tests/unit/test_ledger_sync.py`
 - `tests/unit/test_analyzer_concurrency.py`
 - `tests/unit/test_ledger_service.py`
 - `tests/unit/test_paper_trades_service.py`
 - `tests/unit/test_backtest_service.py`
+- `tests/unit/test_watchlist_service.py`
+- `tests/unit/test_batch_refresh_service.py`
+- `tests/unit/test_screener_service.py`
+- `tests/unit/test_screener_live.py`
+- `tests/unit/test_layering.py`
+- `tests/unit/test_fetch_massive_options.py`
 - `tests/integration/test_csv_pipeline.py`
 
 **Reads (context diet — nothing else on startup):**
@@ -119,7 +146,7 @@ Model `gemini-4-argon`, thinking `thinkingLevel=HIGH`. Think step by step before
 ## Shared Sub-Agent Protocol (all agents)
 
 **Hard invariants — never violate, never "temporarily" relax:**
-1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`). Never weaken `src/core/security.py`.
+1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`) — the sole scoped exception is `reqExecutionsAsync`/`reqPositionsAsync` inside `src/broker/ledger_sync.py` when `ENABLE_GATEWAY_LEDGER_SYNC=true` (dropping account IDs immediately). Never weaken `src/core/security.py`.
 2. Every user ticker passes `TickerValidator.validate()` before touching file paths or IBKR contracts.
 3. Never request an unfiltered chain: weekly `[dte_min, dte_max]` DTE + `range_pct` + `strike_step` filters, pages `<= 80`, corridor `<= 90` (`88` options + `1` spot = `89 <= 90`, keeping a 10-line buffer below IBKR's 100-line ceiling), every `reqMktData` paired with `cancelMktData` in `finally:`.
 4. Never block the event loop (`time.sleep`, sync sockets). Use `asyncio.sleep` and `*Async` ib-async calls.
@@ -140,5 +167,5 @@ Model `gemini-4-argon`, thinking `thinkingLevel=HIGH`. Think step by step before
     contracts_touched: <public functions / API routes / CSV columns / config keys / CSS ids changed, or "none">
     tests: <command + result>
     docs_impact: <which docs/*.md need sync, or "none">
-    next: <suggested next agent: doc-sync-auditor | safety-reviewer | qa-git-runner | <domain agent>>
+    next: <suggested next agent: doc-sync-auditor | safety-reviewer | ux-ui-reviewer | qa-usability-eng | refactoring-specialist | performance-optimizer | qa-git-runner | <domain agent>>
     notes: <blockers, assumptions, risks — 1-3 lines>

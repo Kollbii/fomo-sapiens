@@ -1,0 +1,137 @@
+<!-- High-Density Option Chain Table -->
+<section class="chain-panel" aria-label="Option Chain Data Table">
+  <header class="table-toolbar">
+    <div>
+      <h2 class="panel-title">Option Chain Detail</h2>
+      <span id="table-row-count" class="panel-meta">0 CONTRACTS</span>
+    </div>
+    <div class="control-group">
+      <div id="dte-bucket-tabs" class="dte-bucket-tabs" role="group" aria-label="DTE Quick Range Filters">
+        <button type="button" class="dte-tab-btn active" data-dte-bucket="ALL" aria-pressed="true">
+          All (30&ndash;120d)
+        </button>
+        <button type="button" class="dte-tab-btn" data-dte-bucket="BUCKET:0-29" aria-pressed="false" hidden>
+          0&ndash;29d
+        </button>
+        <button type="button" class="dte-tab-btn" data-dte-bucket="BUCKET:30-60" aria-pressed="false">
+          30&ndash;60d
+        </button>
+        <button type="button" class="dte-tab-btn" data-dte-bucket="BUCKET:61-90" aria-pressed="false">
+          61&ndash;90d
+        </button>
+        <button type="button" class="dte-tab-btn" data-dte-bucket="BUCKET:91-120" aria-pressed="false">
+          91&ndash;120d
+        </button>
+      </div>
+      <label class="field-group">
+        <input id="filter-unusual" type="checkbox" />
+        <span class="field-label">Unusual Only</span>
+      </label>
+      <button
+        id="table-reset-filters-btn"
+        type="button"
+        class="btn btn-xs"
+        title="Clear all column header filters, toolbar filters, and sort order"
+      >
+        Reset Filters
+      </button>
+    </div>
+  </header>
+
+  <div class="table-scroll">
+    <table id="chain-table">
+      <thead>
+        <tr>
+          <th class="text-left" aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="expiry">Expiry<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="dte">DTE<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th class="text-left" aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="right">Right<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="strike">Strike<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="moneyness_pct">Moneyness %<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="bid">Bid<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="ask">Ask<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="mark_price">Mark<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="volume">Volume<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="open_interest">Open Int<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="vol_oi">Vol/OI<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="iv">IV %<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="delta">Delta<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="gamma">Gamma<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="theta">Theta<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="vega">Vega<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th class="text-left" aria-sort="none"><button type="button" class="th-sort-btn" data-sort-col="greeks_source">Source<span class="th-sort-ind" aria-hidden="true">&#8645;</span></button></th>
+          <th class="chain-leg-col">Leg</th>
+        </tr>
+        <tr class="table-filter-row">
+          <th class="text-left">
+            <select id="th-filter-expiry" class="th-filter-select" data-filter-col="expiry" aria-label="Filter Expiry">
+              <option value="">All</option>
+            </select>
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="dte" placeholder="30..60" title="Numeric filter: e.g. >30, <=60, 30..90" aria-label="Filter DTE" />
+          </th>
+          <th class="text-left">
+            <select id="th-filter-right" class="th-filter-select" data-filter-col="right" aria-label="Filter Right">
+              <option value="">All</option>
+              <option value="C">C</option>
+              <option value="P">P</option>
+            </select>
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="strike" placeholder=">100" title="Numeric filter: e.g. >100, 90..120" aria-label="Filter Strike" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="moneyness_pct" placeholder="-10..10" title="Moneyness % filter: e.g. >=-10, -10..10" aria-label="Filter Moneyness %" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="bid" placeholder=">0" title="Bid filter: e.g. >0, >=1.5, 1..5" aria-label="Filter Bid" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="ask" placeholder=">0" title="Ask filter: e.g. >0, <=10" aria-label="Filter Ask" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="mark_price" placeholder=">0" title="Mark filter: e.g. >=1" aria-label="Filter Mark" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="volume" placeholder=">=100" title="Volume filter: e.g. >0, >=500" aria-label="Filter Volume" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="open_interest" placeholder=">=100" title="Open Interest filter: e.g. >0, >=1000" aria-label="Filter Open Int" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="vol_oi" placeholder=">=1" title="Vol/OI ratio filter: e.g. >1, >=0.5" aria-label="Filter Vol/OI" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="iv" placeholder=">30" title="IV % filter: e.g. >40, 30..65" aria-label="Filter IV %" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="delta" placeholder="-0.4..0.5" title="Delta filter: e.g. >=0.2, -0.4..-0.15" aria-label="Filter Delta" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="gamma" placeholder=">0" title="Gamma filter: e.g. >=0.01" aria-label="Filter Gamma" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="theta" placeholder="<0" title="Theta filter: e.g. <=-0.05" aria-label="Filter Theta" />
+          </th>
+          <th>
+            <input type="text" class="th-filter-input" data-filter-col="vega" placeholder=">0" title="Vega filter: e.g. >=0.1" aria-label="Filter Vega" />
+          </th>
+          <th class="text-left">
+            <select id="th-filter-source" class="th-filter-select" data-filter-col="greeks_source" aria-label="Filter Source">
+              <option value="">All</option>
+              <option value="IBKR_MODEL">IBKR_MODEL</option>
+              <option value="BSM_FALLBACK">BSM_FALLBACK</option>
+              <option value="NONE">NONE</option>
+            </select>
+          </th>
+          <th class="chain-leg-col"></th>
+        </tr>
+      </thead>
+      <tbody id="chain-table-body">
+        <tr>
+          <td colspan="18" class="text-left">Loading cached snapshot...</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>

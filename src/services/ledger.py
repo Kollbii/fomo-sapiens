@@ -21,6 +21,7 @@ from src.analytics.ledger import (
 )
 from src.broker.client import IBKRBrokerClient, SleepFn
 from src.broker.flex import (
+    FlexQuerySource,
     FlexWebServiceClient,
     parse_activity_csv,
     parse_flex_xml,
@@ -39,6 +40,8 @@ from src.core.exceptions import (
     RefreshBusyError,
 )
 from src.core.security import TickerValidator
+from src.core.time_utils import ensure_utc, utc_now_iso
+from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.schemas import (
     MAX_LEDGER_IMPORT_BYTES,
     LedgerDashboardResponse,
@@ -153,6 +156,17 @@ RefreshAcquireFn = Callable[[str, float], Awaitable[bool]]
 RefreshReleaseFn = Callable[[], None]
 
 
+def _make_flex_parser_job(
+    raw_bytes: bytes, source: FlexQuerySource
+) -> Callable[[], tuple[list[LedgerExecutionRow], list[LedgerPositionRow]]]:
+    def _parse() -> tuple[list[LedgerExecutionRow], list[LedgerPositionRow]]:
+        if raw_bytes.lstrip().startswith(b"<"):
+            return parse_flex_xml(raw_bytes, default_source=source)
+        return parse_activity_csv(raw_bytes, default_source=source)
+
+    return _parse
+
+
 class LedgerService:
     """Coordinates Flex Web sync, manual XML/CSV import, Gateway sync, MTM, and analytics."""
 
@@ -165,6 +179,7 @@ class LedgerService:
         flex_client: FlexWebServiceClient | None = None,
         now_fn: Callable[[], datetime] | None = None,
         sleep: SleepFn = asyncio.sleep,
+        runner: BlockingRunner | None = None,
         corridor_stopper: CorridorStopper | None = None,
         screener_stopper: CorridorStopper | None = None,
         refresh_acquire: RefreshAcquireFn | None = None,
@@ -176,6 +191,7 @@ class LedgerService:
         self.repo = repo or LedgerRepository(self.settings.ledger.ledger_dir)
         self.broker_client = broker_client or IBKRBrokerClient(self.settings)
         self.sleep = sleep
+        self.runner: BlockingRunner = runner or default_blocking_runner
         self.flex_client = flex_client or FlexWebServiceClient(
             token=self.settings.ledger.flex_token,
             sleep=sleep,
@@ -189,6 +205,7 @@ class LedgerService:
         self._refresh_owner_getter = refresh_owner_getter
         self._on_ledger_changed = on_ledger_changed
         self._live_marks: dict[int, float] = {}
+        self._write_lock = threading.RLock()
         self._compiled_lock = threading.RLock()
         self._compiled_cache_key: (
             tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None, float] | None
@@ -196,7 +213,7 @@ class LedgerService:
         self._compiled_cache_data: CompiledLedgerData | None = None
 
     def _load_compiled(self, as_of: datetime) -> tuple[Any, Any, CompiledLedgerData | None]:
-        as_of_utc = as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC)
+        as_of_utc = ensure_utc(as_of)
         gap = self.settings.ledger.roll_max_gap_hours
         token = self.repo.cache_token()
         cache_key = (token[0], token[1], gap)
@@ -243,9 +260,7 @@ class LedgerService:
         return True
 
     def _utc_now_iso(self) -> str:
-        dt = self.now_fn()
-        dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return utc_now_iso(self.now_fn())
 
     def ensure_layout(self) -> None:
         """Create `data/ledger/` and `imports/` directories idempotently."""
@@ -382,32 +397,27 @@ class LedgerService:
         gateway_synced = False
         gateway_note: str | None = None
 
-        acquired = await self._acquire_ib_lock("ledger:sync") if run_gateway else False
-        try:
-            if can_run_flex:
-                has_history = self.repo.has_existing_history()
-                query_plan = select_flex_query_ids(
-                    cfg, mode=resolved_mode, has_existing_history=has_history
-                )
-                for query_id, source in query_plan:
-                    raw_bytes = await self.flex_client.fetch_statement(
-                        query_id, token=cfg.flex_token
-                    )
-                    if raw_bytes.lstrip().startswith(b"<"):
-                        q_execs, q_positions = parse_flex_xml(raw_bytes, default_source=source)
-                    else:
-                        q_execs, q_positions = parse_activity_csv(raw_bytes, default_source=source)
-                    queries_run.append(f"{source}:{query_id}")
-                    flex_execs.extend(q_execs)
-                    if source in ("FLEX_ACTIVITY_365", "FLEX_MONTHLY"):
-                        flex_positions = list(q_positions)
-                        flex_primary_label = "monthly" if source == "FLEX_MONTHLY" else "full"
-                    elif q_positions and flex_positions is None:
-                        flex_positions = list(q_positions)
-                if not flex_primary_label and queries_run:
-                    flex_primary_label = "trade_conf"
+        if can_run_flex:
+            has_history = await self.runner(self.repo.has_existing_history)
+            query_plan = select_flex_query_ids(
+                cfg, mode=resolved_mode, has_existing_history=has_history
+            )
+            for query_id, source in query_plan:
+                raw_bytes = await self.flex_client.fetch_statement(query_id, token=cfg.flex_token)
+                q_execs, q_positions = await self.runner(_make_flex_parser_job(raw_bytes, source))
+                queries_run.append(f"{source}:{query_id}")
+                flex_execs.extend(q_execs)
+                if source in ("FLEX_ACTIVITY_365", "FLEX_MONTHLY"):
+                    flex_positions = list(q_positions)
+                    flex_primary_label = "monthly" if source == "FLEX_MONTHLY" else "full"
+                elif q_positions and flex_positions is None:
+                    flex_positions = list(q_positions)
+            if not flex_primary_label and queries_run:
+                flex_primary_label = "trade_conf"
 
-            if run_gateway:
+        if run_gateway:
+            acquired = await self._acquire_ib_lock("ledger:sync")
+            try:
                 if self.corridor_stopper is not None:
                     stopped_lines = await self.corridor_stopper()
                     if stopped_lines > 0:
@@ -437,30 +447,13 @@ class LedgerService:
                         raise
                     gateway_note = f"Gateway offline ({exc}); Flex results preserved."
                     notices.append(gateway_note)
-        finally:
-            if acquired and self._refresh_release is not None:
-                self._refresh_release()
+            finally:
+                if acquired and self._refresh_release is not None:
+                    self._refresh_release()
 
         # Upsert Flex first, then Gateway so Gateway fills never overwrite settled Flex rows
         # and intra-run Flex+Gateway duplicates settle cleanly without double-counting.
         combined_execs = [*flex_execs, *gw_execs]
-        inserted, updated = self.repo.upsert_executions(combined_execs)
-
-        existing_pos_df = self.repo.load_positions()
-        existing_positions = [
-            LedgerPositionRow.model_validate(r) for r in existing_pos_df.to_dicts()
-        ]
-        final_positions = _merge_positions(
-            flex_positions,
-            gw_positions,
-            gateway_synced=gateway_synced,
-            existing_positions=existing_positions,
-            include_stock=cfg.gateway_include_stock,
-        )
-        if final_positions is not None:
-            open_count = self.repo.replace_positions(final_positions)
-        else:
-            open_count = existing_pos_df.height
 
         if can_run_flex and gateway_synced:
             mode_used = f"{flex_primary_label}+gateway"
@@ -470,8 +463,32 @@ class LedgerService:
             mode_used = "gateway"
 
         synced_at = self._utc_now_iso()
-        sync_state = self.repo.save_sync_state(last_sync_at=synced_at, last_sync_mode=mode_used)
-        self._notify_ledger_changed()
+
+        def _merge_and_replace_positions() -> int:
+            existing_pos_df = self.repo.load_positions()
+            existing_positions = [
+                LedgerPositionRow.model_validate(r) for r in existing_pos_df.to_dicts()
+            ]
+            final_positions = _merge_positions(
+                flex_positions,
+                gw_positions,
+                gateway_synced=gateway_synced,
+                existing_positions=existing_positions,
+                include_stock=cfg.gateway_include_stock,
+            )
+            if final_positions is not None:
+                return self.repo.replace_positions(final_positions)
+            return existing_pos_df.height
+
+        def _persist_sync() -> tuple[int, int, int, dict[str, Any]]:
+            with self._write_lock:
+                ins, upd = self.repo.upsert_executions(combined_execs)
+                op_count = _merge_and_replace_positions()
+                st = self.repo.save_sync_state(last_sync_at=synced_at, last_sync_mode=mode_used)
+                self._notify_ledger_changed()
+                return ins, upd, op_count, st
+
+        inserted, updated, open_count, sync_state = await self.runner(_persist_sync)
         total_executions = int(sync_state["total_executions"])
 
         return LedgerSyncResponse(
@@ -517,16 +534,17 @@ class LedgerService:
         if not execs and not positions:
             notices.append(f"No OPT or STK trades/positions found in {safe_name}.")
 
-        inserted, updated = self.repo.upsert_executions(execs)
-        positions_imported = 0
-        if positions:
-            positions_imported = self.repo.replace_positions(positions)
+        with self._write_lock:
+            inserted, updated = self.repo.upsert_executions(execs)
+            positions_imported = 0
+            if positions:
+                positions_imported = self.repo.replace_positions(positions)
 
-        sync_state = self.repo.save_sync_state(
-            last_sync_at=self._utc_now_iso(),
-            last_sync_mode=f"import:{file_format.lower()}",
-        )
-        self._notify_ledger_changed()
+            sync_state = self.repo.save_sync_state(
+                last_sync_at=self._utc_now_iso(),
+                last_sync_mode=f"import:{file_format.lower()}",
+            )
+            self._notify_ledger_changed()
         total_executions = int(sync_state["total_executions"])
         return LedgerImportResponse(
             filename=safe_name,
@@ -540,8 +558,15 @@ class LedgerService:
 
     async def refresh_open_mtm(self) -> LedgerMTMRefreshResponse:
         """Refresh live mark prices for open ledger positions (read-only, in-memory only)."""
-        positions_df = self.repo.load_positions()
-        if positions_df.is_empty():
+
+        def _load_validated_positions() -> list[LedgerPositionRow]:
+            positions_df = self.repo.load_positions()
+            if positions_df.is_empty():
+                return []
+            return [LedgerPositionRow.model_validate(r) for r in positions_df.to_dicts()]
+
+        pos_models = await self.runner(_load_validated_positions)
+        if not pos_models:
             return LedgerMTMRefreshResponse(
                 refreshed_count=0,
                 skipped_count=0,
@@ -549,8 +574,6 @@ class LedgerService:
                 updated_at=self._utc_now_iso(),
                 notices=["No open positions available to refresh."],
             )
-
-        pos_models = [LedgerPositionRow.model_validate(r) for r in positions_df.to_dicts()]
         all_valid_conids: list[int] = []
         seen: set[int] = set()
         for pos in pos_models:

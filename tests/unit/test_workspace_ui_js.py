@@ -2,251 +2,30 @@
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
-import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD_DIR = REPO_ROOT / "src" / "web" / "static" / "js" / "dashboard"
+from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_PREAMBLE = """
-import { pathToFileURL } from "node:url";
-import assert from "node:assert/strict";
-
-const ROOT = process.env.DASHBOARD_ROOT;
-const modUrl = (name) => pathToFileURL(`${ROOT}/${name}`).href;
-
-const store = {};
 const scrollCalls = [];
-const scrollIntoViewCalls = [];
-
-class FakeClassList {
-  constructor(owner) {
-    this.owner = owner;
-    this._set = new Set();
-  }
-  _syncFromString(str) {
-    this._set = new Set(String(str || "").split(/\\s+/).filter(Boolean));
-  }
-  _syncToOwner() {
-    this.owner._className = Array.from(this._set).join(" ");
-  }
-  add(...names) {
-    for (const n of names) {
-      if (n) this._set.add(String(n));
-    }
-    this._syncToOwner();
-  }
-  remove(...names) {
-    for (const n of names) this._set.delete(String(n));
-    this._syncToOwner();
-  }
-  toggle(name, force) {
-    if (force === true) this._set.add(name);
-    else if (force === false) this._set.delete(name);
-    else if (this._set.has(name)) this._set.delete(name);
-    else this._set.add(name);
-    this._syncToOwner();
-    return this._set.has(name);
-  }
-  contains(name) {
-    return this._set.has(name);
-  }
-}
-
-function matchesSingleSelector(el, selector) {
-  if (!el || !selector) return false;
-  if (selector.startsWith(".")) {
-    return el.classList && el.classList.contains(selector.slice(1));
-  }
-  if (selector.startsWith("#")) {
-    return el.id === selector.slice(1);
-  }
-  const attrMatch = selector.match(/^\\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\\]]*)["']?)?\\]$/);
-  if (attrMatch) {
-    const val = el.getAttribute ? el.getAttribute(attrMatch[1]) : null;
-    if (val === null) return false;
-    return attrMatch[2] === undefined ? true : val === attrMatch[2];
-  }
-  return el.tagName === selector.toUpperCase();
-}
-
-function matchesCompoundSelector(el, selector) {
-  const parts = String(selector || "").trim().split(/\\s+/);
-  if (parts.length === 1) {
-    const segs = parts[0].match(/(?:#[^.#\\[]+|\\.[^.#\\[]+|\\[[^\\]]+\\]|[^.#\\[]+)/g) || [];
-    return segs.every((s) => matchesSingleSelector(el, s));
-  }
-  if (!matchesCompoundSelector(el, parts[parts.length - 1])) return false;
-  let cur = el.parentNode;
-  for (let i = parts.length - 2; i >= 0; i--) {
-    while (cur && !matchesCompoundSelector(cur, parts[i])) {
-      cur = cur.parentNode;
-    }
-    if (!cur) return false;
-    cur = cur.parentNode;
-  }
-  return true;
-}
-
-class FakeNode {
-  constructor(tagName = "div", id = "") {
-    this.tagName = String(tagName).toUpperCase();
-    this.id = id;
-    this._className = "";
-    this.classList = new FakeClassList(this);
-    this.attributes = {};
-    this.children = [];
-    this.listeners = {};
-    this.value = "";
-    this.textContent = "";
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this._innerHTML = "";
-    this.style = {};
-    this.dataset = {};
-    this.parentNode = null;
-    this.focused = false;
-    this._rectBottom = 120;
-  }
-  get innerHTML() {
-    return this._innerHTML;
-  }
-  set innerHTML(val) {
-    this._innerHTML = String(val || "");
-  }
-  scrollIntoView() {
-    scrollIntoViewCalls.push(this.id || this.getAttribute("data-panel-id") || this.tagName);
-  }
-  get className() {
-    return this._className;
-  }
-  set className(val) {
-    this._className = String(val || "");
-    this.classList._syncFromString(this._className);
-  }
-  setAttribute(name, val) {
-    this.attributes[name] = String(val);
-  }
-  getAttribute(name) {
-    return Object.prototype.hasOwnProperty.call(this.attributes, name)
-      ? this.attributes[name]
-      : null;
-  }
-  appendChild(child) {
-    if (!child) return child;
-    if (child.parentNode && child.parentNode !== this) {
-      child.parentNode.removeChild(child);
-    }
-    child.parentNode = this;
-    if (!this.children.includes(child)) {
-      this.children.push(child);
-    }
-    return child;
-  }
-  removeChild(child) {
-    const idx = this.children.indexOf(child);
-    if (idx !== -1) {
-      this.children.splice(idx, 1);
-      child.parentNode = null;
-    }
-    return child;
-  }
-  contains(node) {
-    let cur = node;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-  focus() {
-    this.focused = true;
-  }
-  getBoundingClientRect() {
-    return { left: 0, top: 0, right: 1000, bottom: this._rectBottom, width: 1000, height: 120 };
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners[type]) this.listeners[type] = [];
-    this.listeners[type].push(fn);
-  }
-  dispatchEvent(ev) {
-    const eventObj = ev || { type: "" };
-    if (!eventObj.target) eventObj.target = this;
-    eventObj.defaultPrevented = Boolean(eventObj.defaultPrevented);
-    let stopped = false;
-    eventObj.preventDefault = () => { eventObj.defaultPrevented = true; };
-    eventObj.stopPropagation = () => { stopped = true; };
-    let cur = this;
-    while (cur && !stopped) {
-      const handlers = (cur.listeners[eventObj.type] || []).slice();
-      for (const fn of handlers) {
-        eventObj.currentTarget = cur;
-        fn.call(cur, eventObj);
-      }
-      cur = cur.parentNode;
-    }
-    return !eventObj.defaultPrevented;
-  }
-  closest(selector) {
-    let cur = this;
-    while (cur) {
-      if (matchesCompoundSelector(cur, selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelector(selector) {
-    const all = this.querySelectorAll(selector);
-    return all.length ? all[0] : null;
-  }
-  querySelectorAll(selector) {
-    const out = [];
-    for (const ch of this.children) {
-      if (matchesCompoundSelector(ch, selector)) out.push(ch);
-      out.push(...ch.querySelectorAll(selector));
-    }
-    return out;
-  }
-}
-
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.setAttribute("data-theme", "print");
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const byId = {};
-function makeEl(tag, id, cls = "") {
-  const el = new FakeNode(tag, id);
-  if (cls) el.className = cls;
-  if (id) byId[id] = el;
-  bodyEl.appendChild(el);
-  return el;
-}
 
 const controlBar = makeEl("section", "", "control-bar");
 const workspaceTabs = makeEl("div", "workspace-tabs");
 controlBar.appendChild(workspaceTabs);
-for (const mode of ["desk", "portfolio", "backtest", "all"]) {
+for (const mode of ["screener", "desk", "portfolio", "backtest", "all"]) {
   const b = new FakeNode("button");
   b.className = "workspace-tab";
   b.setAttribute("data-workspace-tab", mode);
+  if (mode === "all") b.hidden = true;
   workspaceTabs.appendChild(b);
 }
 
 const stickyBar = makeEl("aside", "sticky-context-bar", "sticky-context-bar");
 stickyBar.setAttribute("aria-hidden", "true");
+stickyBar.inert = true;
 const stickyTabs = makeEl("div", "sticky-workspace-tabs");
 stickyBar.appendChild(stickyTabs);
-for (const mode of ["desk", "portfolio", "backtest", "all"]) {
+for (const mode of ["screener", "desk", "portfolio", "backtest", "all"]) {
   const b = new FakeNode("button");
   b.className = "workspace-tab workspace-tab--compact";
   b.setAttribute("data-workspace-tab", mode);
@@ -283,7 +62,13 @@ dteSel.value = "120";
 const shortDteCb = makeEl("input", "include-short-dte-toggle");
 shortDteCb.checked = true;
 
-const panelBar = makeEl("div", "panel-visibility-controls");
+const settingsDrawer = makeEl("aside", "settings-drawer");
+for (const pid of ["walls", "iv_smile", "anomalies", "greeks", "corridor", "strategy"]) {
+  const cb = new FakeNode("input");
+  cb.type = "checkbox";
+  cb.setAttribute("data-setting-panel", pid);
+  settingsDrawer.appendChild(cb);
+}
 const allPanels = [
   "walls",
   "iv_smile",
@@ -295,12 +80,6 @@ const allPanels = [
   "backtest",
   "best_option",
 ];
-for (const pid of allPanels) {
-  const pill = new FakeNode("button");
-  pill.className = "panel-toggle-pill";
-  pill.setAttribute("data-panel-target", pid);
-  panelBar.appendChild(pill);
-}
 
 const chartGrid = makeEl("section", "", "chart-grid");
 for (const pid of allPanels) {
@@ -374,77 +153,24 @@ makeEl("tbody", "chain-table-body");
 makeEl("span", "table-row-count");
 makeEl("div", "dte-bucket-tabs");
 
-globalThis.Node = FakeNode;
-globalThis.Element = FakeNode;
-
 const outsideBtn = makeEl("button", "outside-el");
-const customEvents = [];
 
 let observerCallback = null;
-globalThis.window = {
-  document: docNode,
-  localStorage: {
-    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
-    setItem: (k, v) => { store[k] = String(v); },
-    removeItem: (k) => { delete store[k]; },
-  },
+domEnv.setSyncTimeout(true);
+globalThis.document.readyState = "complete";
+Object.assign(globalThis.window, {
   IntersectionObserver: function FakeObserver(cb) {
     observerCallback = cb;
     return { observe() {} };
   },
   scrollTo: (opts) => scrollCalls.push(opts),
-  addEventListener: () => {},
   requestAnimationFrame: () => {},
-  setTimeout: (fn) => { fn(); return 1; },
-  clearTimeout: () => {},
-  getComputedStyle: () => ({ getPropertyValue: () => "#111111" }),
-  Plotly: { Plots: { resize() {} }, purge() {}, react() {} },
-};
-
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  readyState: "complete",
-  getElementById: (id) => byId[id] || null,
-  querySelector: (sel) => docNode.querySelector(sel),
-  querySelectorAll: (sel) => docNode.querySelectorAll(sel),
-  createElement: (tag) => new FakeNode(tag),
-  addEventListener: (t, fn) => docNode.addEventListener(t, fn),
-  dispatchEvent: (ev) => {
-    customEvents.push(ev);
-    return docNode.dispatchEvent(ev);
-  },
-};
-globalThis.CustomEvent = class FakeCustomEvent {
-  constructor(type, init = {}) {
-    this.type = type;
-    this.detail = init.detail;
-  }
-};
-globalThis.Event = class FakeEvent {
-  constructor(type) { this.type = type; }
-};
+});
 """
 
 
 def _run_node(script_body: str) -> dict[str, Any]:
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node.js not available")
-    env = dict(os.environ)
-    env["DASHBOARD_ROOT"] = str(DASHBOARD_DIR)
-    proc = subprocess.run(
-        [node, "--input-type=module", "-e", NODE_PREAMBLE + "\n" + script_body],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=20,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Node failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    parsed: dict[str, Any] = json.loads(lines[-1])
-    return parsed
+    return run_node_scenario(NODE_PREAMBLE, script_body)
 
 
 def test_workspace_modes_and_sticky_controls() -> None:
@@ -471,22 +197,31 @@ def test_workspace_modes_and_sticky_controls() -> None:
         const { wireWorkspaceControls } = workspaceMod;
 
         assert.equal(normalizeWorkspaceMode("PORTFOLIO"), "portfolio");
-        assert.equal(normalizeWorkspaceMode("invalid"), "desk");
-        assert.equal(isPanelInWorkspace("best_option", "desk"), true);
+        assert.equal(normalizeWorkspaceMode("invalid"), "screener");
+        assert.equal(isPanelInWorkspace("best_option", "screener"), true);
+        assert.equal(isPanelInWorkspace("best_option", "desk"), false);
         assert.equal(isPanelInWorkspace("trade_ledger", "desk"), false);
+        assert.equal(workspaceForPanel("best_option"), "screener");
         assert.equal(workspaceForPanel("trade_ledger"), "portfolio");
         assert.equal(workspaceForPanel("backtest"), "backtest");
         assert.equal(workspaceForPanel("strategy"), "desk");
 
         applyPanelVisibility(state.panelVisibility, { skipRender: true });
+        applyWorkspaceMode("screener", { persist: false, skipRender: true });
+        assert.equal(htmlEl.getAttribute("data-workspace-mode"), "screener");
+        assert.equal(htmlEl.getAttribute("data-show-kpi-strip"), "false");
+        assert.equal(isPanelVisible("best_option"), true);
+        assert.equal(isPanelVisible("walls"), false);
+        assert.equal(workspaceTabs.querySelector('[data-workspace-tab="all"]').hidden, true);
+
         applyWorkspaceMode("desk", { persist: false, skipRender: true });
         assert.equal(htmlEl.getAttribute("data-workspace-mode"), "desk");
-        assert.equal(isPanelVisible("best_option"), true);
+        assert.equal(isPanelVisible("best_option"), false);
+        assert.equal(isPanelVisible("walls"), true);
         assert.equal(isPanelVisible("trade_ledger"), false);
         assert.equal(isPanelVisible("iv_smile"), false);
-        assert.equal(panelBar.hidden, false);
         assert.equal(
-          panelBar.querySelector('[data-panel-target="trade_ledger"]').hidden,
+          settingsDrawer.querySelector('[data-setting-panel="walls"]').checked,
           true
         );
 
@@ -496,9 +231,13 @@ def test_workspace_modes_and_sticky_controls() -> None:
         assert.equal(htmlEl.getAttribute("data-workspace-mode"), "portfolio");
         assert.equal(isPanelVisible("trade_ledger"), true);
         assert.equal(isPanelVisible("best_option"), false);
-        assert.equal(panelBar.hidden, true);
-        assert.equal(customEvents[0].type, "ibkr:panel-visibility");
-        assert.equal(customEvents[0].detail.visible, false);
+
+        ensurePanelVisible("best_option");
+        assert.equal(state.workspaceMode, "screener");
+        const visFired = customEvents.some(
+          (e) => e.type === "ibkr:panel-visibility" && e.detail.visible === true
+        );
+        assert.equal(visFired, true);
 
         ensurePanelVisible("backtest");
         assert.equal(state.workspaceMode, "backtest");
@@ -508,15 +247,16 @@ def test_workspace_modes_and_sticky_controls() -> None:
         assert.equal(state.workspaceMode, "desk");
         assert.equal(isPanelVisible("strategy"), true);
 
+        // "all" tab requires state.showAllTab === true
         applyWorkspaceMode("all", { persist: true, skipRender: true });
+        assert.equal(state.workspaceMode, "screener");
+        state.showAllTab = true;
+        applyWorkspaceMode("all", { persist: true, skipRender: true });
+        assert.equal(state.workspaceMode, "all");
+        assert.equal(workspaceTabs.querySelector('[data-workspace-tab="all"]').hidden, false);
         assert.equal(isPanelVisible("trade_ledger"), true);
         assert.equal(isPanelVisible("backtest"), true);
         assert.equal(isPanelVisible("best_option"), true);
-        assert.equal(panelBar.hidden, false);
-        assert.equal(
-          panelBar.querySelector('[data-panel-target="trade_ledger"]').hidden,
-          false
-        );
 
         // Sticky bar telemetry update
         syncStickyContextBar({
@@ -560,6 +300,7 @@ def test_workspace_modes_and_sticky_controls() -> None:
         observerCallback([{ isIntersecting: false, boundingClientRect: { bottom: -10 } }]);
         assert.equal(stickyBar.classList.contains("is-visible"), true);
         assert.equal(stickyBar.getAttribute("aria-hidden"), "false");
+        assert.equal(stickyBar.inert, false);
 
         stickyTop.dispatchEvent({ type: "click" });
         assert.equal(scrollCalls.length, 1);
@@ -567,6 +308,7 @@ def test_workspace_modes_and_sticky_controls() -> None:
         observerCallback([{ isIntersecting: true, boundingClientRect: { bottom: 200 } }]);
         assert.equal(stickyBar.classList.contains("is-visible"), false);
         assert.equal(stickyBar.getAttribute("aria-hidden"), "true");
+        assert.equal(stickyBar.inert, true);
 
         // Clicking compact tab switches workspace mode
         const portTab = dom.stickyWorkspaceTabs.querySelector('[data-workspace-tab="portfolio"]');
@@ -795,6 +537,179 @@ def test_row4_market_ribbon_formatting_and_guided_flow_actions() -> None:
         scrollIntoViewCalls.length = 0;
         dom.kpiPutWall.dispatchEvent({ type: "keydown", key: "Enter" });
         assert.ok(scrollIntoViewCalls.includes("walls"));
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_network_404_capabilities_reset_chain_seq_and_grid_layout_reset() -> None:
+    result = _run_node(
+        """
+        window.fetch = (url, init) => nextFetchImpl(url, init);
+        const alertBanner = makeEl("div", "alert-banner");
+        alertBanner.hidden = true;
+        makeEl("select", "snapshot-select");
+
+        // Add .chart-canvas children (including a card with 2 canvases) and .panel-title to cards
+        const resizeCalls = [];
+        window.requestAnimationFrame = (cb) => {
+          cb(16);
+          return 1;
+        };
+        window.cancelAnimationFrame = () => {};
+        window.Plotly.Plots.resize = (el) => {
+          resizeCalls.push(el.id);
+        };
+        const wallsCard = chartGrid.querySelector('.panel-card[data-panel-id="walls"]');
+        wallsCard.id = "walls-card";
+        byId["walls-card"] = wallsCard;
+        wallsCard.classList.add("panel-card--span-6");
+        const wallsTitle = new FakeNode("h2");
+        wallsTitle.className = "panel-title";
+        wallsCard.appendChild(wallsTitle);
+        const canvasA = new FakeNode("div", "chart-walls-a");
+        canvasA.className = "chart-canvas";
+        canvasA.data = [{ x: [1], y: [2] }];
+        const canvasB = new FakeNode("div", "chart-walls-b");
+        canvasB.className = "chart-canvas";
+        canvasB.data = [{ x: [1], y: [2] }];
+        wallsCard.appendChild(canvasA);
+        wallsCard.appendChild(canvasB);
+
+        const { state, dom } = await import(modUrl("state.js"));
+        const { GRID_LAYOUT_KEY } = await import(modUrl("settings_store.js"));
+        const net = await import(modUrl("network.js"));
+        const grid = await import(modUrl("grid_layout.js"));
+
+        // 1. Grid layout: init, cycle span to 8/12, resetAllGridLayouts clears savedLayout
+        //    and restores "6/12", resizing ALL .chart-canvas children on the card.
+        grid.initChartResizeHandling();
+        const spanBtn = wallsCard.querySelector(".panel-span-btn");
+        assert.ok(spanBtn);
+        assert.equal(spanBtn.textContent, "6/12");
+
+        spanBtn.dispatchEvent({ type: "click" });
+        assert.equal(spanBtn.textContent, "8/12");
+        assert.ok(JSON.parse(store[GRID_LAYOUT_KEY])["walls-card"]);
+
+        resizeCalls.length = 0;
+        grid.resetAllGridLayouts();
+        assert.equal(store[GRID_LAYOUT_KEY], undefined);
+        assert.equal(spanBtn.textContent, "6/12");
+        assert.ok(resizeCalls.includes("chart-walls-a"));
+        assert.ok(resizeCalls.includes("chart-walls-b"));
+
+        // Re-clicking spanBtn starts cleanly from 6/12 -> 8/12 (closure savedLayout was cleared)
+        spanBtn.dispatchEvent({ type: "click" });
+        const persisted = JSON.parse(store[GRID_LAYOUT_KEY]);
+        assert.equal(persisted["walls-card"].span, 8);
+        assert.equal(Object.keys(persisted).length, 1);
+
+        // 2. network.js HTTP 404 calls resetControlCapabilities without throwing
+        for (const v of ["0.1", "0.2"]) {
+          const o = new FakeNode("option");
+          o.value = v;
+          o.textContent = v;
+          rangeSel.appendChild(o);
+        }
+        rangeSel.options[0].disabled = true;
+        rangeSel.options[0].textContent = "0.1 (N/A)";
+        nextFetchImpl = async (url) => {
+          const u = String(url);
+          if (u.startsWith("/api/snapshots/")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ snapshots: [] }),
+            };
+          }
+          if (u.startsWith("/api/chain/")) {
+            return {
+              ok: false,
+              status: 404,
+              text: async () => JSON.stringify({ detail: "Not found" }),
+            };
+          }
+          if (u.startsWith("/api/status")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ connected: false }),
+            };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ entries: [] }) };
+        };
+        await net.loadChain("AAPL", "");
+        assert.equal(state.chainData, null);
+        assert.equal(rangeSel.options[0].disabled, false);
+        assert.ok(alertBanner.innerHTML.includes("No cached snapshot exists for AAPL"));
+
+        // 3. Stale chainLoadSeq drops slow first response
+        let resolveSlowChain;
+        nextFetchImpl = async (url) => {
+          const u = String(url);
+          if (u.startsWith("/api/snapshots/")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({ snapshots: [] }),
+            };
+          }
+          if (u.startsWith("/api/chain/NVDA")) {
+            return await new Promise((res) => {
+              resolveSlowChain = () =>
+                res({
+                  ok: true,
+                  status: 200,
+                  text: async () => JSON.stringify({
+                    meta: {
+                      underlying: "NVDA",
+                      snapshot_id: "slow-nvda",
+                      underlying_price: 150,
+                      notices: [],
+                    },
+                    contracts: [],
+                    walls: {},
+                  }),
+                });
+            });
+          }
+          if (u.startsWith("/api/chain/MSFT")) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({
+                meta: {
+                  underlying: "MSFT",
+                  snapshot_id: "fast-msft",
+                  underlying_price: 400,
+                  notices: [],
+                },
+                contracts: [],
+                walls: {},
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ entries: [], trades: [] }),
+          };
+        };
+
+        const pSlow = net.loadChain("NVDA", "");
+        await new Promise((r) => setTimeout(r, 10));
+        const pFast = net.loadChain("MSFT", "");
+        await pFast;
+        assert.equal(state.ticker, "MSFT");
+        assert.equal(state.chainData.meta.snapshot_id, "fast-msft");
+        resolveSlowChain();
+        await pSlow;
+        // Slow NVDA response must NOT overwrite active MSFT chainData
+        assert.equal(state.ticker, "MSFT");
+        assert.equal(state.chainData.meta.snapshot_id, "fast-msft");
 
         console.log(JSON.stringify({ ok: true }));
         """

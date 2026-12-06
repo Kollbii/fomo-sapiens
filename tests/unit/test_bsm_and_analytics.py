@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,7 @@ from src.analytics.bsm_fallback import (
     bsm_price,
     enrich_missing_greeks,
     greeks_for_quotes,
+    solve_implied_volatility,
 )
 from src.analytics.term_greeks import MultiDTEStructureAnalyzer, build_multi_dte_profiles
 from src.analytics.walls import WallsAnalyzer, compute_walls
@@ -51,7 +53,7 @@ def _make_row(
         dte=dte,
         strike=strike,
         moneyness_pct=((strike - spot) / spot) * 100.0,
-        right=right,  # type: ignore[arg-type]
+        right=right,
         bid=mark_price,
         ask=mark_price,
         mid=mark_price,
@@ -65,7 +67,7 @@ def _make_row(
         gamma=gamma,
         theta=theta,
         vega=vega,
-        greeks_source=greeks_source,  # type: ignore[arg-type]
+        greeks_source=greeks_source,
     )
     return row.model_dump()
 
@@ -595,3 +597,200 @@ def test_compute_walls_single_pass_edge_cases() -> None:
     )
     assert zero_spot.aggregate_primary_call_wall is not None
     assert zero_spot.aggregate_primary_call_wall.distance_from_spot_pct == 0.0
+
+
+def test_bsm_invalid_domain_inputs_emit_zero_runtime_warnings() -> None:
+    # Row 0 is valid; rows 1..6 cover zero, negative, NaN, and Inf across spot/strike/t_years.
+    spot = np.array([100.0, 0.0, -5.0, np.nan, np.inf, 100.0, 100.0], dtype=np.float64)
+    strike = np.array([100.0, 100.0, 100.0, 100.0, np.inf, 0.0, -10.0], dtype=np.float64)
+    t_years = np.array([30.0 / 365.0, 0.1, 0.1, 0.1, 0.1, 0.0, -0.5], dtype=np.float64)
+    dte = np.array([30.0, 30.0, 30.0, 30.0, 30.0, 0.0, -10.0], dtype=np.float64)
+    is_call = np.array([True, True, False, True, False, True, False], dtype=np.bool_)
+    valid_price = float(
+        bsm_price(
+            np.array([100.0], dtype=np.float64),
+            np.array([100.0], dtype=np.float64),
+            np.array([30.0 / 365.0], dtype=np.float64),
+            0.0425,
+            np.array([0.30], dtype=np.float64),
+            np.array([True], dtype=np.bool_),
+        )[0]
+    )
+    mark_price = np.array([valid_price, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    fallback_iv = np.array([np.nan, 0.30, 0.30, 0.30, 0.30, 0.30, 0.30], dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solved_iv, solved_mask = solve_implied_volatility(
+            mark_price=mark_price,
+            spot=spot,
+            strike=strike,
+            t_years=t_years,
+            risk_free_rate=0.0425,
+            is_call=is_call,
+        )
+        quotes = greeks_for_quotes(
+            mark_price=mark_price,
+            spot=spot,
+            strike=strike,
+            dte=dte,
+            is_call=is_call,
+            fallback_iv=fallback_iv,
+        )
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
+
+    assert bool(solved_mask[0]) is True
+    assert solved_iv[0] == pytest.approx(0.30, abs=1e-4)
+    assert not np.any(solved_mask[1:])
+    assert np.all(np.isnan(solved_iv[1:]))
+
+    assert bool(quotes.usable[0]) is True
+    assert not np.any(quotes.usable[1:])
+    assert np.all(np.isnan(quotes.delta[1:]))
+    assert np.all(np.isnan(quotes.gamma[1:]))
+    assert np.all(np.isnan(quotes.theta[1:]))
+    assert np.all(np.isnan(quotes.vega[1:]))
+
+
+def test_enrich_missing_greeks_does_not_preserve_non_finite_ibkr_model() -> None:
+    df = _to_df(
+        [
+            _make_row(
+                conid=11,
+                right="C",
+                spot=100.0,
+                strike=100.0,
+                dte=30,
+                mark_price=3.60,
+                greeks_source="IBKR_MODEL",
+                iv=math.inf,
+                delta=0.5,
+                gamma=0.02,
+                theta=-0.05,
+                vega=0.12,
+            )
+        ]
+    )
+    enriched = enrich_missing_greeks(df)
+    assert enriched["greeks_source"][0] == "BSM_FALLBACK"
+    assert math.isfinite(float(enriched["iv"][0]))
+
+
+def test_vectorized_analytics_edge_invariants() -> None:
+    # 1. enrich_missing_greeks preserves IBKR_MODEL verbatim even if a secondary greek is None
+    #    and turns failed candidates into Polars None (never NaN).
+    df_bsm = _to_df(
+        [
+            _make_row(
+                conid=1,
+                right="C",
+                spot=100.0,
+                strike=100.0,
+                dte=30,
+                mark_price=9.99,
+                greeks_source="IBKR_MODEL",
+                iv=0.25,
+                delta=0.52,
+                gamma=0.03,
+                theta=None,
+                vega=0.11,
+            ),
+            _make_row(
+                conid=2,
+                right="C",
+                spot=100.0,
+                strike=80.0,
+                dte=30,
+                mark_price=19.0,  # below intrinsic -> unsolvable
+                greeks_source="NONE",
+                iv=0.99,
+                delta=0.99,
+            ),
+        ]
+    )
+    enriched = enrich_missing_greeks(df_bsm)
+    assert enriched.row(0, named=True)["greeks_source"] == "IBKR_MODEL"
+    assert enriched.row(0, named=True)["theta"] is None
+    assert enriched.row(0, named=True)["iv"] == pytest.approx(0.25)
+    failed = enriched.row(1, named=True)
+    assert failed["greeks_source"] == "NONE"
+    assert all(failed[c] is None for c in ("iv", "delta", "gamma", "theta", "vega"))
+
+    # 2. scan_anomalies handles constant volume (std=0 -> zscore=0.0) and zero/null volume.
+    df_anom = _to_df(
+        [
+            _make_row(conid=10, right="C", strike=95.0, volume=50, open_interest=25),
+            _make_row(conid=11, right="C", strike=100.0, volume=50, open_interest=200),
+            _make_row(conid=12, right="C", strike=105.0, volume=0, open_interest=10),
+        ]
+    )
+    anom = scan_anomalies(df_anom)
+    assert anom.total_flagged == 1
+    assert anom.anomalies[0].option_conid == 10
+    assert anom.anomalies[0].volume_zscore == 0.0
+
+    # 3. build_multi_dte_profiles: first-row moneyness ("C" before "P"), last-row overwrite on
+    #    duplicates, non-finite -> None, and lower-strike ATM tie-breaking.
+    r_call_1 = {
+        **_make_row(
+            conid=21,
+            right="C",
+            spot=100.0,
+            strike=95.0,
+            dte=30,
+            expiry="2026-12-18",
+            mark_price=6.0,
+            iv=0.30,
+            delta=math.nan,
+        ),
+        "moneyness_pct": -5.0,
+    }
+    r_call_2 = {
+        **_make_row(
+            conid=22,
+            right="C",
+            spot=100.0,
+            strike=95.0,
+            dte=30,
+            expiry="2026-12-18",
+            mark_price=6.5,
+            iv=0.32,
+            delta=0.65,
+        ),
+        "moneyness_pct": -4.9,
+    }
+    r_put_95 = {
+        **_make_row(
+            conid=23,
+            right="P",
+            spot=100.0,
+            strike=95.0,
+            dte=30,
+            expiry="2026-12-18",
+            mark_price=1.5,
+            iv=math.inf,
+            delta=-0.35,
+        ),
+        "moneyness_pct": -5.5,
+    }
+    r_call_105 = _make_row(
+        conid=24,
+        right="C",
+        spot=100.0,
+        strike=105.0,
+        dte=30,
+        expiry="2026-12-18",
+        mark_price=2.0,
+        iv=0.28,
+    )
+    profiles = build_multi_dte_profiles(_to_df([r_put_95, r_call_1, r_call_2, r_call_105]))
+    assert len(profiles.expiries) == 1
+    exp = profiles.expiries[0]
+    assert exp.atm_strike == 95.0  # equidistant 95 vs 105 from 100 -> lower strike wins
+    assert exp.strikes[0].moneyness_pct == pytest.approx(-5.0)
+    assert exp.strikes[0].call_mark == pytest.approx(6.5)  # last-row overwrite
+    assert exp.strikes[0].call_delta == pytest.approx(0.65)
+    assert exp.strikes[0].put_iv is None  # non-finite -> None
+    assert exp.atm_iv == pytest.approx(0.32)

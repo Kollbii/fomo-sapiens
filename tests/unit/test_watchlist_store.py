@@ -166,7 +166,9 @@ def test_settings_reject_seed_larger_than_max_size() -> None:
 
 
 # ---------------------------------------------------------------------- validation & guard
-@pytest.mark.parametrize("bad", ["../etc", "BRK.B", "", "ABCDEF", "NV DA", "ＮＶＤＡ"])
+@pytest.mark.parametrize(
+    "bad", ["../etc", "BRK.B", "", "ABCDEF", "NV DA", "\uff2e\uff36\uff24\uff21"]
+)
 def test_invalid_ticker_rejected_on_add(tmp_path: Path, bad: str) -> None:
     store = _store(tmp_path)
     with pytest.raises(InvalidTickerError):

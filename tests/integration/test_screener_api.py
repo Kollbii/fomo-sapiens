@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import httpx
 import pytest
@@ -35,14 +35,9 @@ from src.services.schemas import (
 )
 from src.storage.csv_repository import CSVRepository
 from tests.support.aio import run_virtual_loop
+from tests.support.factories import inline_to_thread as _inline
 
 SECRET = "token=SUPERSECRET at C:\\Users\\someone\\stack.py line 42"
-
-_T = TypeVar("_T")
-
-
-async def _inline(func: Callable[[], _T]) -> _T:
-    return func()
 
 
 def _app(tmp_path: Path) -> tuple[FastAPI, AnalyzerService]:

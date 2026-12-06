@@ -17,10 +17,18 @@ from typing import Any
 
 from ib_async import Stock
 
+from src.broker._stream_utils import (
+    generic_ticks_for_client,
+    raise_if_stream_busy,
+)
+from src.broker._stream_utils import (
+    quote_signature as _quote_signature,
+)
 from src.broker.client import IBKRBrokerClient, SleepFn
 from src.broker.contracts import extract_spot
 from src.broker.corridor.lines import (
     BurstPacer,
+    LinkGuard,
     MarketDataSession,
     build_quote_rows,
     contract_from_spec,
@@ -37,7 +45,6 @@ from src.broker.corridor.models import (
     GreeksFallback,
     corridor_quote_key,
 )
-from src.broker.fetcher import DELAYED_GENERIC_TICKS, LIVE_OPRA_GENERIC_TICKS
 from src.core.config import Settings
 from src.core.exceptions import (
     CorridorBusyError,
@@ -77,19 +84,6 @@ def _build_frame_quotes(
     return rows
 
 
-def _quote_signature(row: CorridorQuoteRow) -> tuple[Any, ...]:
-    return (
-        row.bid,
-        row.ask,
-        row.mid,
-        row.last,
-        row.volume,
-        row.open_interest,
-        row.iv,
-        row.delta,
-    )
-
-
 class CorridorQuoteService:
     """Manages bounded `<= 90`-contract Wall Corridor snapshots and constant streaming."""
 
@@ -114,9 +108,7 @@ class CorridorQuoteService:
         return len(self._active_sessions)
 
     def _generic_ticks(self) -> str:
-        if self.client.mode == "LIVE" and not self.client.live_subscription_missing:
-            return LIVE_OPRA_GENERIC_TICKS
-        return DELAYED_GENERIC_TICKS
+        return generic_ticks_for_client(self.client)
 
     def _cleanup_session(self, session: _ActiveCorridorSession) -> None:
         session.release(label="corridor")
@@ -194,6 +186,7 @@ class CorridorQuoteService:
         spot_contract: Any | None,
         *,
         generic_ticks: str,
+        link_guard: LinkGuard | None = None,
     ) -> tuple[list[Any], Any | None]:
         # Spot first (no generic ticks), then the options; one burst pacer for the whole set.
         requests: list[tuple[Any, str]] = []
@@ -205,6 +198,7 @@ class CorridorQuoteService:
             requests,
             pacer=BurstPacer(self.sleep),
             lost_message=_SUBSCRIBE_LOST_MESSAGE,
+            link_guard=link_guard,
         )
         if spot_contract is None:
             return tickers, None
@@ -225,43 +219,52 @@ class CorridorQuoteService:
         option_tickers: list[Any] = []
         spot_ticker: Any | None = None
 
-        async def _resubscribe(suffix: str) -> None:
-            nonlocal current, option_tickers, spot_ticker
-            self._cleanup_session(current)
-            current = _ActiveCorridorSession(
-                session_id=f"{current.session_id}-{suffix}",
-                ib=self.client.ib,
-            )
-            self._active_sessions[current.session_id] = current
-            option_tickers, spot_ticker = await self._subscribe_corridor(
-                current,
-                option_contracts,
-                spot_contract,
-                generic_ticks=self._generic_ticks(),
-            )
+        with self.client.link_watch() as link_since:
 
-        try:
-            option_tickers, spot_ticker = await self._subscribe_corridor(
-                current,
-                option_contracts,
-                spot_contract,
-                generic_ticks=self._generic_ticks(),
-            )
-            if current.stop_event.is_set():
-                return current, option_tickers, spot_ticker, []
-            notices = await poll_initial_quotes(
-                self.client,
-                self.settings,
-                sleep=self.sleep,
-                option_tickers=lambda: option_tickers,
-                stopped=lambda: current.stop_event.is_set(),
-                label="Corridor",
-                resubscribe=_resubscribe if resubscribe_on_fallback else None,
-            )
-            return current, option_tickers, spot_ticker, notices
-        except BaseException:
-            self._cleanup_session(current)
-            raise
+            def _sub_guard() -> None:
+                self.client.ensure_link_alive(since=link_since, stage="corridor quote subscription")
+
+            async def _resubscribe(suffix: str) -> None:
+                nonlocal current, option_tickers, spot_ticker
+                self._cleanup_session(current)
+                current = _ActiveCorridorSession(
+                    session_id=f"{current.session_id}-{suffix}",
+                    ib=self.client.ib,
+                )
+                self._active_sessions[current.session_id] = current
+                option_tickers, spot_ticker = await self._subscribe_corridor(
+                    current,
+                    option_contracts,
+                    spot_contract,
+                    generic_ticks=self._generic_ticks(),
+                    link_guard=_sub_guard,
+                )
+
+            try:
+                option_tickers, spot_ticker = await self._subscribe_corridor(
+                    current,
+                    option_contracts,
+                    spot_contract,
+                    generic_ticks=self._generic_ticks(),
+                    link_guard=_sub_guard,
+                )
+                if current.stop_event.is_set():
+                    return current, option_tickers, spot_ticker, []
+                notices = await poll_initial_quotes(
+                    self.client,
+                    self.settings,
+                    sleep=self.sleep,
+                    option_tickers=lambda: option_tickers,
+                    stopped=lambda: current.stop_event.is_set(),
+                    label="Corridor",
+                    resubscribe=_resubscribe if resubscribe_on_fallback else None,
+                )
+                if not current.stop_event.is_set():
+                    self.client.ensure_link_alive(since=link_since, stage="corridor initial quotes")
+                return current, option_tickers, spot_ticker, notices
+            except BaseException:
+                self._cleanup_session(current)
+                raise
 
     async def fetch_corridor_quotes(
         self,
@@ -275,65 +278,66 @@ class CorridorQuoteService:
 
         await self.client.ensure_connected()
         self.client.reset_market_data_type()
-        option_contracts, spot_contract = await self._prepare_contracts(selection)
+        with self.client.link_watch():
+            option_contracts, spot_contract = await self._prepare_contracts(selection)
 
-        session = _ActiveCorridorSession(
-            session_id=f"oneshot-{uuid.uuid4().hex[:8]}",
-            ib=self.client.ib,
-        )
-        self._active_sessions[session.session_id] = session
-
-        try:
-            session, option_tickers, spot_ticker, notices = await self._poll_initial_corridor(
-                session,
-                option_contracts,
-                spot_contract,
-                resubscribe_on_fallback=True,
+            session = _ActiveCorridorSession(
+                session_id=f"oneshot-{uuid.uuid4().hex[:8]}",
+                ib=self.client.ib,
             )
-            if session.stop_event.is_set() or len(option_tickers) != len(selection.specs):
-                raise OptionChainFetchError(
-                    "Corridor quote pull stopped before all contracts were subscribed"
+            self._active_sessions[session.session_id] = session
+
+            try:
+                session, option_tickers, spot_ticker, notices = await self._poll_initial_corridor(
+                    session,
+                    option_contracts,
+                    spot_contract,
+                    resubscribe_on_fallback=True,
                 )
+                if session.stop_event.is_set() or len(option_tickers) != len(selection.specs):
+                    raise OptionChainFetchError(
+                        "Corridor quote pull stopped before all contracts were subscribed"
+                    )
 
-            live_spot = (
-                extract_spot(spot_ticker) if spot_ticker is not None else None
-            ) or selection.underlying_price
-            ts_utc = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            quotes = _build_frame_quotes(
-                selection.specs,
-                option_tickers,
-                spot=float(live_spot),
-                updated_ts_utc=ts_utc,
-                greeks_fallback=self.greeks_fallback,
-            )
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            frame = CorridorQuoteFrame(
-                ticker=selection.ticker,
-                snapshot_id=snapshot_id,
-                target_expiry=selection.target_expiry,
-                target_dte=selection.target_dte,
-                window_strikes=selection.window_strikes,
-                max_contracts=selection.max_contracts,
-                subscribed_count=len(session.subscribed_contracts),
-                subscription_cap=CORRIDOR_MAX_CONTRACTS,
-                underlying_price=round(float(live_spot), 4),
-                market_data_type=self.client.get_active_market_data_type(),
-                primary_call_wall=selection.primary_call_wall,
-                primary_put_wall=selection.primary_put_wall,
-                wall_basis=selection.wall_basis,
-                updated_ts_utc=ts_utc,
-                sequence=1,
-                mode="ONE_SHOT",
-                elapsed_ms=elapsed_ms,
-                changed_keys=[corridor_quote_key(q.expiry, q.strike, q.right) for q in quotes],
-                quotes=quotes,
-                notices=notices,
-            )
-            if on_frame is not None:
-                on_frame(frame)
-            return frame
-        finally:
-            self._cleanup_session(session)
+                live_spot = (
+                    extract_spot(spot_ticker) if spot_ticker is not None else None
+                ) or selection.underlying_price
+                ts_utc = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                quotes = _build_frame_quotes(
+                    selection.specs,
+                    option_tickers,
+                    spot=float(live_spot),
+                    updated_ts_utc=ts_utc,
+                    greeks_fallback=self.greeks_fallback,
+                )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                frame = CorridorQuoteFrame(
+                    ticker=selection.ticker,
+                    snapshot_id=snapshot_id,
+                    target_expiry=selection.target_expiry,
+                    target_dte=selection.target_dte,
+                    window_strikes=selection.window_strikes,
+                    max_contracts=selection.max_contracts,
+                    subscribed_count=len(session.subscribed_contracts),
+                    subscription_cap=CORRIDOR_MAX_CONTRACTS,
+                    underlying_price=round(float(live_spot), 4),
+                    market_data_type=self.client.get_active_market_data_type(),
+                    primary_call_wall=selection.primary_call_wall,
+                    primary_put_wall=selection.primary_put_wall,
+                    wall_basis=selection.wall_basis,
+                    updated_ts_utc=ts_utc,
+                    sequence=1,
+                    mode="ONE_SHOT",
+                    elapsed_ms=elapsed_ms,
+                    changed_keys=[corridor_quote_key(q.expiry, q.strike, q.right) for q in quotes],
+                    quotes=quotes,
+                    notices=notices,
+                )
+                if on_frame is not None:
+                    on_frame(frame)
+                return frame
+            finally:
+                self._cleanup_session(session)
 
     async def stream_corridor_quotes(
         self,
@@ -362,8 +366,7 @@ class CorridorQuoteService:
         """
 
         def _raise_if_busy() -> None:
-            if is_busy is not None and is_busy():
-                raise CorridorBusyError(CORRIDOR_BUSY_MESSAGE)
+            raise_if_stream_busy(is_busy, lambda: CorridorBusyError(CORRIDOR_BUSY_MESSAGE))
 
         _raise_if_busy()
         # Ensure zero overlapping live streams so IBKR line count stays <= 90
@@ -371,107 +374,111 @@ class CorridorQuoteService:
 
         await self.client.ensure_connected()
         self.client.reset_market_data_type()
-        option_contracts, spot_contract = await self._prepare_contracts(selection)
+        with self.client.link_watch() as link_since:
+            option_contracts, spot_contract = await self._prepare_contracts(selection)
 
-        corridor_cfg = self.settings.corridor
-        eff_poll = (
-            float(poll_interval_sec)
-            if poll_interval_sec is not None
-            else corridor_cfg.stream_poll_interval_sec
-        )
-        session = _ActiveCorridorSession(
-            session_id=f"stream-{uuid.uuid4().hex[:8]}",
-            ib=self.client.ib,
-        )
-        self._active_sessions[session.session_id] = session
-
-        try:
-            # Same synchronous step as the registration above: nothing can acquire the
-            # refresh lock between this check and the first `reqMktData`.
-            register_notices = list(on_register()) if on_register is not None else []
-            _raise_if_busy()
-            session, option_tickers, spot_ticker, notices = await self._poll_initial_corridor(
-                session,
-                option_contracts,
-                spot_contract,
-                resubscribe_on_fallback=False,
+            corridor_cfg = self.settings.corridor
+            eff_poll = (
+                float(poll_interval_sec)
+                if poll_interval_sec is not None
+                else corridor_cfg.stream_poll_interval_sec
             )
-            notices = [*register_notices, *notices]
+            session = _ActiveCorridorSession(
+                session_id=f"stream-{uuid.uuid4().hex[:8]}",
+                ib=self.client.ib,
+            )
+            self._active_sessions[session.session_id] = session
 
-            last_sigs: dict[str, tuple[Any, ...]] = {}
-            last_spot: float | None = None
-            seq = 0
-            idle_elapsed = 0.0
-            heartbeat_sec = corridor_cfg.heartbeat_interval_sec
-
-            while not session.stop_event.is_set():
-                if await is_client_disconnected(is_disconnected):
-                    break
-                if not self.client.is_connected:
-                    raise GatewayConnectionError(
-                        "IBKR Gateway connection lost during live corridor stream"
-                    )
-
-                self.client.observe_tickers_market_data_type(option_tickers)
-                raw_spot = extract_spot(spot_ticker) if spot_ticker is not None else None
-                live_spot = float(raw_spot) if raw_spot is not None else selection.underlying_price
-                ts_utc = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                quotes = _build_frame_quotes(
-                    selection.specs,
-                    option_tickers,
-                    spot=live_spot,
-                    updated_ts_utc=ts_utc,
-                    greeks_fallback=self.greeks_fallback,
+            try:
+                # Same synchronous step as the registration above: nothing can acquire the
+                # refresh lock between this check and the first `reqMktData`.
+                register_notices = list(on_register()) if on_register is not None else []
+                _raise_if_busy()
+                session, option_tickers, spot_ticker, notices = await self._poll_initial_corridor(
+                    session,
+                    option_contracts,
+                    spot_contract,
+                    resubscribe_on_fallback=False,
                 )
+                notices = [*register_notices, *notices]
 
-                changed: list[str] = []
-                for q in quotes:
-                    qkey = corridor_quote_key(q.expiry, q.strike, q.right)
-                    sig = _quote_signature(q)
-                    if last_sigs.get(qkey) != sig:
-                        changed.append(qkey)
-                        last_sigs[qkey] = sig
+                last_sigs: dict[str, tuple[Any, ...]] = {}
+                last_spot: float | None = None
+                seq = 0
+                idle_elapsed = 0.0
+                heartbeat_sec = corridor_cfg.heartbeat_interval_sec
 
-                spot_changed = last_spot is None or abs(live_spot - last_spot) >= 0.005
-                should_emit = (
-                    seq == 0 or bool(changed) or spot_changed or idle_elapsed >= heartbeat_sec
-                )
-
-                if should_emit:
-                    seq += 1
-                    idle_elapsed = 0.0
-                    last_spot = live_spot
-                    frame = CorridorQuoteFrame(
-                        ticker=selection.ticker,
-                        snapshot_id=snapshot_id,
-                        target_expiry=selection.target_expiry,
-                        target_dte=selection.target_dte,
-                        window_strikes=selection.window_strikes,
-                        max_contracts=selection.max_contracts,
-                        subscribed_count=len(session.subscribed_contracts),
-                        subscription_cap=CORRIDOR_MAX_CONTRACTS,
-                        underlying_price=round(live_spot, 4),
-                        market_data_type=self.client.get_active_market_data_type(),
-                        primary_call_wall=selection.primary_call_wall,
-                        primary_put_wall=selection.primary_put_wall,
-                        wall_basis=selection.wall_basis,
-                        updated_ts_utc=ts_utc,
-                        sequence=seq,
-                        mode="STREAM",
-                        changed_keys=changed,
-                        quotes=quotes,
-                        notices=notices if seq == 1 else [],
-                    )
-                    if on_frame is not None:
-                        on_frame(frame)
-                    yield frame
-                    if max_frames is not None and seq >= max_frames:
+                while not session.stop_event.is_set():
+                    if await is_client_disconnected(is_disconnected):
                         break
-                else:
-                    idle_elapsed += eff_poll
+                    if not self.client.is_connected:
+                        raise GatewayConnectionError(
+                            "IBKR Gateway connection lost during live corridor stream"
+                        )
+                    self.client.ensure_link_alive(since=link_since, stage="live corridor stream")
 
-                if session.stop_event.is_set() or await is_client_disconnected(is_disconnected):
-                    break
-                await self.sleep(eff_poll)
-        finally:
-            self._cleanup_session(session)
+                    self.client.observe_tickers_market_data_type(option_tickers)
+                    raw_spot = extract_spot(spot_ticker) if spot_ticker is not None else None
+                    live_spot = (
+                        float(raw_spot) if raw_spot is not None else selection.underlying_price
+                    )
+                    ts_utc = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    quotes = _build_frame_quotes(
+                        selection.specs,
+                        option_tickers,
+                        spot=live_spot,
+                        updated_ts_utc=ts_utc,
+                        greeks_fallback=self.greeks_fallback,
+                    )
+
+                    changed: list[str] = []
+                    for q in quotes:
+                        qkey = corridor_quote_key(q.expiry, q.strike, q.right)
+                        sig = _quote_signature(q)
+                        if last_sigs.get(qkey) != sig:
+                            changed.append(qkey)
+                            last_sigs[qkey] = sig
+
+                    spot_changed = last_spot is None or abs(live_spot - last_spot) >= 0.005
+                    should_emit = (
+                        seq == 0 or bool(changed) or spot_changed or idle_elapsed >= heartbeat_sec
+                    )
+
+                    if should_emit:
+                        seq += 1
+                        idle_elapsed = 0.0
+                        last_spot = live_spot
+                        frame = CorridorQuoteFrame(
+                            ticker=selection.ticker,
+                            snapshot_id=snapshot_id,
+                            target_expiry=selection.target_expiry,
+                            target_dte=selection.target_dte,
+                            window_strikes=selection.window_strikes,
+                            max_contracts=selection.max_contracts,
+                            subscribed_count=len(session.subscribed_contracts),
+                            subscription_cap=CORRIDOR_MAX_CONTRACTS,
+                            underlying_price=round(live_spot, 4),
+                            market_data_type=self.client.get_active_market_data_type(),
+                            primary_call_wall=selection.primary_call_wall,
+                            primary_put_wall=selection.primary_put_wall,
+                            wall_basis=selection.wall_basis,
+                            updated_ts_utc=ts_utc,
+                            sequence=seq,
+                            mode="STREAM",
+                            changed_keys=changed,
+                            quotes=quotes,
+                            notices=notices if seq == 1 else [],
+                        )
+                        if on_frame is not None:
+                            on_frame(frame)
+                        yield frame
+                        if max_frames is not None and seq >= max_frames:
+                            break
+                    else:
+                        idle_elapsed += eff_poll
+
+                    if session.stop_event.is_set() or await is_client_disconnected(is_disconnected):
+                        break
+                    await self.sleep(eff_poll)
+            finally:
+                self._cleanup_session(session)

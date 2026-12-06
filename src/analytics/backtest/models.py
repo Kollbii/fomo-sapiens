@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -312,3 +313,61 @@ class BacktestSimulationResult(BaseModel):
     trades: list[BacktestTradeRecord] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ResolvedLegQuote:
+    """Resolved price components for one option leg quote row."""
+
+    price_used: float | None
+    natural_close_price: float | None
+    natural_open_price: float | None
+    price_source: LegPriceSource
+    used_fallback: bool
+    natural_close_fallback: bool
+    no_last_print: bool
+
+
+@dataclass(frozen=True)
+class EvaluatedStepData:
+    """Computed leg marks, dollar valuations, settlement flags, and status on one bar."""
+
+    legs: list[BacktestLegMark]
+    dte_min_leg: int
+    mark_value_dollars: float | None
+    natural_close_value_dollars: float | None
+    active_close_value_dollars: float | None
+    all_legs_settled: bool
+    any_leg_settled: bool
+    settlement_blocked: bool
+    unexpired_close_contracts: int
+    flags: list[str]
+    tracked_snapshot_ids: list[str]
+    status: StepStatus
+
+
+@dataclass(frozen=True)
+class BrokerFillAnchor:
+    """Entry cash and fill-price anchor for replaying an already-opened position."""
+
+    entry_date: str
+    entry_ts_utc: str
+    entry_snapshot_id: str
+    entry_net_cash_dollars: float
+    leg_entry_prices: Sequence[float | None] = ()
+
+
+@dataclass(frozen=True)
+class EntryBuildResult:
+    """Validated entry legs, cash/risk baselines, and day-0 step evaluation."""
+
+    legs: list[EvaluatedLeg]
+    entry_cash_mid_dollars: float
+    entry_cash_natural_dollars: float
+    entry_basis_dollars: float
+    max_profit_dollars: float | None
+    max_loss_dollars: float | None
+    max_loss_unbounded: bool
+    initial_step: EvaluatedStepData
+    selection_notes: list[str]
+    flags: list[str]

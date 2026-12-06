@@ -6,7 +6,7 @@ from typing import Literal
 
 import numpy as np
 import numpy.typing as npt
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.storage.schema import OptionRight
 
@@ -19,6 +19,8 @@ StrategyKind = Literal[
     "IRON_CONDOR",
     "BEAR_CALL_SPREAD",
     "BEAR_PUT_SPREAD",
+    "SHORT_PUT",
+    "COVERED_CALL",
     "CUSTOM",
 ]
 
@@ -29,6 +31,17 @@ PresetStrategyKind = Literal[
     "IRON_CONDOR",
     "BEAR_CALL_SPREAD",
     "BEAR_PUT_SPREAD",
+    "SHORT_PUT",
+    "COVERED_CALL",
+]
+
+ScreenerRankBy = Literal[
+    "desk_score",
+    "annualized_ror",
+    "ev_risk",
+    "ror",
+    "pop",
+    "theta_risk",
 ]
 
 LegSide = Literal["BUY", "SELL"]
@@ -41,6 +54,8 @@ PRESET_STRATEGIES: tuple[PresetStrategyKind, ...] = (
     "IRON_CONDOR",
     "BEAR_CALL_SPREAD",
     "BEAR_PUT_SPREAD",
+    "SHORT_PUT",
+    "COVERED_CALL",
 )
 
 # Why `repick_strategy_legs` kept the current legs (`None` on the result when it adjusted).
@@ -132,6 +147,35 @@ class StrategyRiskMetrics(BaseModel):
     expected_move_1sigma_high: float | None
     expected_return_on_risk_pct: float | None = None
     nearest_breakeven_distance_pct: float | None = None
+    annualized_ror_pct: float | None = None
+    natural_ror_pct: float | None = None
+    credit_to_width_pct: float | None = None
+    theta_to_risk_pct: float | None = None
+    spread_width_dollars: float | None = None
+    outside_1sigma: bool | None = None
+
+
+class ChainVolContext(BaseModel):
+    """Cached volatility surface summary at the strategy expiry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atm_iv_pct: float | None = None
+    skew_25d_pct: float | None = None
+    iv_term_slope_pct: float | None = None
+
+
+class DeskScoreBreakdown(BaseModel):
+    """Transparent 0-100 composite quality score and sub-component weights."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total: float
+    ev_score: float
+    yield_score: float
+    pop_score: float
+    liquidity_score: float
+    cushion_score: float
 
 
 class PositionGreeks(BaseModel):
@@ -171,6 +215,7 @@ class StrategyEvaluationResponse(BaseModel):
     days_forward: int
     iv_shift: float
     qty_multiplier: int
+    stock_shares: int = 0
     risk_free_rate: float
     primary_call_wall: float | None
     primary_put_wall: float | None
@@ -184,14 +229,19 @@ class StrategyEvaluationResponse(BaseModel):
 
 
 class StrategyCandidateFilters(BaseModel):
-    """Entry floors checked against an evaluated candidate's reported metrics.
+    """Entry floors & ceilings checked against an evaluated candidate's reported metrics.
 
-    Each floor is off when `None` or `0.0` (same convention as the builders and
-    `AnalyzerService._normalize_strategy_filters`) and applies to every structure:
-    - `min_net_credit_dollars`: per-unit Mid net credit `pricing.mid_cash_total / qty_multiplier`
-      (one spread when legs carry qty 1); a debit (negative credit) never meets an active floor.
-    - `min_ror_pct`: `risk.return_on_risk_pct` must be reported (not `None`) and `>=` the floor.
-    - `min_pop_pct`: `risk.prob_of_profit_pct` must be reported and `>=` the floor.
+    Each numeric floor/ceiling is off when `None` (or `0.0` for floor fields and positive caps):
+    - `min_net_credit_dollars`: per-unit Mid net credit `pricing.mid_cash_total / qty_multiplier`.
+    - `min_ror_pct` / `min_pop_pct` / `min_annualized_ror_pct` / `min_credit_to_width_pct`:
+      per-metric minimum thresholds.
+    - `max_spread_width_dollars`: max per-wing strike width (`risk.spread_width_dollars`).
+    - `max_risk_dollars`: max 1-unit `risk.max_loss / qty_multiplier` collateral.
+    - `short_delta_min` / `short_delta_max`: bounds on every short leg's `abs(delta)`.
+    - `max_slippage_pct`: upper bound on `pricing.slippage_pct`.
+    - `min_leg_open_interest` / `min_leg_volume`: minimum liquidity on every leg.
+    - `require_positive_natural`: credit strategies must still yield a net credit at natural fill.
+    - `require_outside_1sigma`: nearest break-even must lie outside the 1-sigma expected move.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -199,6 +249,27 @@ class StrategyCandidateFilters(BaseModel):
     min_net_credit_dollars: float | None = Field(default=None, ge=0.0)
     min_ror_pct: float | None = Field(default=None, ge=0.0)
     min_pop_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    max_spread_width_dollars: float | None = Field(default=None, ge=0.0)
+    max_risk_dollars: float | None = Field(default=None, ge=0.0)
+    min_credit_to_width_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    min_annualized_ror_pct: float | None = Field(default=None, ge=0.0)
+    short_delta_min: float | None = Field(default=None, ge=0.0, le=1.0)
+    short_delta_max: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_slippage_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    min_leg_open_interest: int | None = Field(default=None, ge=0)
+    min_leg_volume: int | None = Field(default=None, ge=0)
+    require_positive_natural: bool = False
+    require_outside_1sigma: bool = False
+
+    @model_validator(mode="after")
+    def _validate_delta_bounds(self) -> StrategyCandidateFilters:
+        if (
+            self.short_delta_min is not None
+            and self.short_delta_max is not None
+            and self.short_delta_min > self.short_delta_max
+        ):
+            raise ValueError("short_delta_min must be <= short_delta_max")
+        return self
 
 
 class StrategyRepickResult(BaseModel):

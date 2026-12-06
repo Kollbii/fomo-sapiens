@@ -81,6 +81,15 @@
             }
           }
         }
+      },
+      "qa-usability-eng": {
+        "modelConfig": {
+          "generateContentConfig": {
+            "thinkingConfig": {
+              "thinkingLevel": "MEDIUM"
+            }
+          }
+        }
       }
     }
   }

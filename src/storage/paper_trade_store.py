@@ -25,10 +25,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from src.core.calendar import et_date
 from src.core.exceptions import InvalidTickerError, SnapshotNotFoundError, StorageSchemaError
 from src.core.security import TickerValidator
-from src.storage._atomic import atomic_write_bytes, atomic_write_csv
+from src.storage._atomic import (
+    atomic_write_bytes,
+    atomic_write_csv,
+    read_validated_csv,
+    validate_utc_ts,
+)
 from src.storage.csv_repository import validate_frame
 from src.storage.schema import (
     COLUMNS,
+    NON_NULLABLE_COLUMNS,
     OPTION_CHAIN_POLARS_SCHEMA,
     SNAPSHOT_ID_RE,
     OptionContractRow,
@@ -61,10 +67,7 @@ def _validate_iso_date(value: str) -> str:
 
 
 def _validate_utc_ts(value: str) -> str:
-    if not value.endswith("Z"):
-        raise ValueError(f"timestamp must be ISO-8601 UTC ending in 'Z': {value!r}")
-    datetime.fromisoformat(value[:-1] + "+00:00")
-    return value
+    return validate_utc_ts(value)
 
 
 def _validate_snapshot_id_token(value: str) -> str:
@@ -563,19 +566,13 @@ class PaperTradeStore:
         path = self.quote_path(ticker, snapshot_id)
         if not path.is_file():
             raise SnapshotNotFoundError(f"Tracked-quote snapshot not found: {snapshot_id}")
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                header = fh.readline().strip().split(",")
-            if tuple(header) != COLUMNS:
-                raise StorageSchemaError(
-                    f"{path.name}: header does not match the {len(COLUMNS)}-column schema"
-                )
-            df = pl.read_csv(path, schema=OPTION_CHAIN_POLARS_SCHEMA)
-        except StorageSchemaError:
-            raise
-        except (pl.exceptions.PolarsError, UnicodeDecodeError, OSError) as exc:
-            raise StorageSchemaError(f"{path.name}: unreadable or corrupt CSV: {exc}") from exc
-        return validate_frame(df, path.name, OPTION_CHAIN_POLARS_SCHEMA)
+        return read_validated_csv(
+            path,
+            columns=COLUMNS,
+            schema=OPTION_CHAIN_POLARS_SCHEMA,
+            non_nullable=NON_NULLABLE_COLUMNS,
+            allow_empty=False,
+        )
 
     def list_quote_files(self, ticker: str) -> list[Path]:
         """List valid `{TICKER}_{YYYYMMDD_HHMMSS}.csv` files without creating directories."""

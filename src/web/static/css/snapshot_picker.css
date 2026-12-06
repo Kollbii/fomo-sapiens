@@ -51,7 +51,7 @@
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  z-index: 40;
+  z-index: var(--z-popover);
   min-width: 340px;
   max-height: 380px;
   overflow-y: auto;

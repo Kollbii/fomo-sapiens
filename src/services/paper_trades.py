@@ -39,6 +39,8 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
 )
 from src.core.security import TickerValidator
+from src.core.time_utils import ensure_utc, normalize_iso_expiry, today_et, utc_now_iso
+from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.schemas import (
     PaperTradesLedgerSyncResponse,
     PaperTradesListResponse,
@@ -90,15 +92,10 @@ def map_ledger_strategy(strategy_type: LedgerStrategyType | str) -> tuple[Strate
 
 
 def _to_iso_expiry(raw: str) -> str:
-    cleaned = raw.strip()
-    if re.fullmatch(r"\d{8}", cleaned):
-        iso = f"{cleaned[:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-        date.fromisoformat(iso)
-        return iso
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
-        date.fromisoformat(cleaned)
-        return cleaned
-    raise ValueError(f"Invalid option expiry {raw!r}")
+    iso = normalize_iso_expiry(raw)
+    if iso is None:
+        raise ValueError(f"Invalid option expiry {raw!r}")
+    return iso
 
 
 def _parse_opened_dt(raw: str | None) -> datetime | None:
@@ -144,11 +141,13 @@ class PaperTradeService:
         *,
         store: PaperTradeStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        runner: BlockingRunner | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
         self.fetcher = fetcher
         self.clock = clock or fetcher.clock
+        self.runner: BlockingRunner = runner or default_blocking_runner
         self._lock = threading.RLock()
         if store is not None:
             self.store = store
@@ -160,14 +159,13 @@ class PaperTradeService:
             )
 
     def _now_utc(self) -> datetime:
-        dt = self.clock()
-        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return ensure_utc(self.clock())
 
     def _now_iso(self) -> str:
-        return self._now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+        return utc_now_iso(self.clock())
 
     def _today_et(self) -> date:
-        return et_date(self._now_utc())
+        return today_et(self.clock())
 
     def ensure_layout(self) -> None:
         """Provision metadata and tracked directories idempotently."""
@@ -401,12 +399,13 @@ class PaperTradeService:
             )
             return None
 
-        leg_counts = [max(1, int(round(abs(op.quantity)))) for op in group]
+        leg_counts = [max(1, round(abs(op.quantity))) for op in group]
         trade_qty = max(1, math.gcd(*leg_counts))
         trade_legs: list[PaperTradeLeg] = []
         try:
             for op, count_i in zip(group, leg_counts, strict=True):
-                assert op.expiry is not None and op.strike is not None and op.right is not None
+                if op.expiry is None or op.strike is None or op.right is None:
+                    raise ValueError("Open option position missing expiry, strike, or right.")
                 avg_px = float(op.avg_cost_price)
                 entry_px = max(0.0, round(avg_px, 4)) if math.isfinite(avg_px) else None
                 trade_legs.append(
@@ -454,7 +453,7 @@ class PaperTradeService:
             created_from_snapshot_id = None
 
         entry_net_cash = round(-sum(float(op.cost_basis_ex_fee) for op in group), 2) or 0.0
-        digest = hashlib.sha1(f"{symbol}:{group_key}".encode()).hexdigest()[:8]
+        digest = hashlib.sha256(f"{symbol}:{group_key}".encode()).hexdigest()[:8]
         trade_id = f"{symbol}-{market_date.replace('-', '')}-{digest}"
 
         try:
@@ -542,7 +541,7 @@ class PaperTradeService:
         excluded = already_quoted_keys or set()
         try:
             today_iso = self._today_et().isoformat()
-            trades = self._load_synced_trades()
+            trades = await self.runner(self._load_synced_trades)
             active_for_ticker = [t for t in trades if t.status == "ACTIVE" and t.ticker == symbol]
             non_active_for_ticker = [
                 t for t in trades if t.status != "ACTIVE" and t.ticker == symbol
@@ -613,22 +612,28 @@ class PaperTradeService:
                 raise OptionChainFetchError(
                     f"No quotes returned for active {symbol} paper-trade legs"
                 )
-            raw_df = pl.DataFrame(
-                [r.model_dump() for r in result.rows],
-                schema=OPTION_CHAIN_POLARS_SCHEMA,
-            )
-            needs_bsm = (
-                raw_df.filter((pl.col("greeks_source") == "NONE") | pl.col("iv").is_null()).height
-                > 0
-            )
-            rows_to_save: Sequence[Any] = (
-                BSMFallbackEngine.enrich_missing_greeks(
-                    raw_df, risk_free_rate=self.settings.analytics.risk_free_rate
-                ).to_dicts()
-                if needs_bsm
-                else result.rows
-            )
-            self.store.save_quotes(symbol, rows_to_save)
+
+            def _enrich_and_save_quotes() -> None:
+                raw_df = pl.DataFrame(
+                    [r.model_dump() for r in result.rows],
+                    schema=OPTION_CHAIN_POLARS_SCHEMA,
+                )
+                needs_bsm = (
+                    raw_df.filter(
+                        (pl.col("greeks_source") == "NONE") | pl.col("iv").is_null()
+                    ).height
+                    > 0
+                )
+                rows_to_save: Sequence[Any] = (
+                    BSMFallbackEngine.enrich_missing_greeks(
+                        raw_df, risk_free_rate=self.settings.analytics.risk_free_rate
+                    ).to_dicts()
+                    if needs_bsm
+                    else result.rows
+                )
+                self.store.save_quotes(symbol, rows_to_save)
+
+            await self.runner(_enrich_and_save_quotes)
 
             quoted_keys = {(r.expiry, round(r.strike, 4), r.right) for r in result.rows}
             quoted_trade_ids = [
@@ -650,18 +655,22 @@ class PaperTradeService:
                 spot_source=result.spot_source,
                 market_data_type=result.market_data_type,
             )
-            self.store.append_quote_record(record)
+            await self.runner(lambda: self.store.append_quote_record(record))
             if quoted_trade_ids:
                 quoted_set = set(quoted_trade_ids)
-                with self._lock:
-                    latest = self._load_synced_trades()
-                    updated = [
-                        t.model_copy(update={"last_quote_utc": result.snapshot_ts_utc})
-                        if (t.id in quoted_set and t.status == "ACTIVE")
-                        else t
-                        for t in latest
-                    ]
-                    self.store.save_trades(updated)
+
+                def _update_last_quote_utc() -> None:
+                    with self._lock:
+                        latest = self._load_synced_trades()
+                        updated = [
+                            t.model_copy(update={"last_quote_utc": result.snapshot_ts_utc})
+                            if (t.id in quoted_set and t.status == "ACTIVE")
+                            else t
+                            for t in latest
+                        ]
+                        self.store.save_trades(updated)
+
+                await self.runner(_update_last_quote_utc)
 
             notices = list(result.notices)
             if result.missing:
@@ -694,7 +703,7 @@ class PaperTradeService:
                 error=str(exc),
             )
             try:
-                self.store.append_quote_record(err_rec)
+                await self.runner(lambda: self.store.append_quote_record(err_rec))
             except (AnalyzerError, OSError, ValueError) as log_exc:  # pragma: no cover - defensive
                 logger.warning("failed to append paper quote error log: %s", log_exc)
             return err_rec, [f"Paper trade leg quote refresh warning for {symbol}: {exc}"]

@@ -449,7 +449,7 @@ def load_settings(
 
     try:
         env_path = Path(env_file) if env_file is not None else DEFAULT_ENV_PATH
-        overrides = _EnvOverrides(_env_file=env_path)  # type: ignore[call-arg]
+        overrides = _EnvOverrides(_env_file=env_path)
         for field, section, key in _ENV_MAP:
             value = getattr(overrides, field)
             if value is not None:

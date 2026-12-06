@@ -1,0 +1,323 @@
+/* IBKR Options Analyzer dashboard — DOM event bindings for KPI ribbon, top controls, Walls/Greeks charts & chain table. */
+
+import {
+  dom,
+  state,
+} from "./state.js";
+import {
+  clearAlertBanner,
+  currentTheme,
+  isStrategyAutoPopulateEnabled,
+  syncAutoFollowOptionLabels,
+  syncPullScopeSummary,
+  themeVars,
+  writePref,
+  writeTickerPullPrefs,
+} from "./helpers.js";
+import { updateUiSettings } from "./settings_store.js";
+import {
+  renderGreeksChart,
+  renderWallsChart,
+  syncWallsSplitCheckboxState,
+} from "./charts.js";
+import {
+  ensurePanelVisible,
+  isPanelVisible,
+} from "./panels.js";
+import {
+  TABLE_COLUMN_BY_KEY,
+  renderTable,
+  resetAllTableFilters,
+  syncDteBucketTabs,
+  syncTableHeaderSortUI,
+  updateHeaderFilterHighlights,
+  writeTableSortPref,
+} from "./chain_table.js";
+import {
+  addSpecificStrategyLeg,
+  autoBuildStrategy,
+  buildSeedLegsFromChain,
+  renderStrategyLegsTable,
+} from "./strategy_lab.js";
+import {
+  syncCorridorWithStrategy,
+} from "./corridor.js";
+import {
+  loadChain,
+  refreshFromIBKR,
+} from "./network.js";
+import {
+  copyWallsAiPrompt,
+} from "./ai_prompt.js";
+import {
+  applyThemeChoice,
+} from "./settings_drawer.js";
+
+function scrollElIntoView(el) {
+  if (!el) return;
+  var target = el.closest ? el.closest(".panel-card, .chain-panel") || el : el;
+  if (typeof target.scrollIntoView !== "function") return;
+  var stickyRect =
+    dom.stickyContextBar && typeof dom.stickyContextBar.getBoundingClientRect === "function"
+      ? dom.stickyContextBar.getBoundingClientRect()
+      : null;
+  var stickyH = stickyRect && stickyRect.height > 0 ? Math.round(stickyRect.height) : 46;
+  var offsetPx = stickyH + 12;
+  if (target.style) {
+    target.style.scrollMarginTop = offsetPx + "px";
+  }
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+export function handleKpiRibbonAction(action) {
+  if (action === "walls") {
+    ensurePanelVisible("walls");
+    scrollElIntoView(document.querySelector('.panel-card[data-panel-id="walls"]'));
+  } else if (action === "corridor") {
+    ensurePanelVisible("corridor");
+    scrollElIntoView(document.getElementById("wall-corridor-card"));
+  } else if (action === "build-walls") {
+    ensurePanelVisible("strategy");
+    scrollElIntoView(document.getElementById("strategy-lab-card"));
+    if (state.chainData) {
+      autoBuildStrategy(state.strategyKind);
+    }
+  } else if (action === "anomalies") {
+    ensurePanelVisible("anomalies");
+    scrollElIntoView(document.querySelector('.panel-card[data-panel-id="anomalies"]'));
+  } else if (action === "chain-unusual") {
+    if (dom.filterUnusual) {
+      dom.filterUnusual.checked = true;
+    }
+    if (state.chainData) {
+      renderTable(state.chainData);
+    }
+    scrollElIntoView(document.getElementById("chain-table"));
+  } else if (action === "chain") {
+    scrollElIntoView(document.getElementById("chain-table"));
+  }
+}
+
+export function bindControlEvents() {
+  if (dom.kpiStrip) {
+    dom.kpiStrip.addEventListener("click", function (ev) {
+      var trigger =
+        ev.target && ev.target.closest ? ev.target.closest("[data-kpi-action]") : null;
+      if (!trigger) return;
+      handleKpiRibbonAction(trigger.getAttribute("data-kpi-action"));
+    });
+    dom.kpiStrip.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      var trigger =
+        ev.target && ev.target.closest ? ev.target.closest("[data-kpi-action]") : null;
+      if (!trigger || trigger.tagName === "BUTTON") return;
+      if (ev.preventDefault) ev.preventDefault();
+      handleKpiRibbonAction(trigger.getAttribute("data-kpi-action"));
+    });
+  }
+  if (dom.themeToggle) {
+    dom.themeToggle.addEventListener("click", function () {
+      applyThemeChoice(currentTheme() === "terminal" ? "print" : "terminal");
+    });
+  }
+
+  if (dom.snapshotSelect) {
+    dom.snapshotSelect.addEventListener("change", function () {
+      var snapId = dom.snapshotSelect.value;
+      loadChain(state.ticker, snapId);
+    });
+  }
+
+  if (dom.refreshBtn) {
+    dom.refreshBtn.addEventListener("click", refreshFromIBKR);
+  }
+
+  if (dom.alertBanner) {
+    dom.alertBanner.addEventListener("click", function (ev) {
+      var closeBtn =
+        ev.target && ev.target.closest ? ev.target.closest("#alert-banner-close, .alert-banner-close") : null;
+      if (closeBtn) {
+        clearAlertBanner();
+      }
+    });
+  }
+
+  [dom.rangeSelect, dom.stepSelect, dom.includeShortDteToggle].forEach(function (ctrl) {
+    if (ctrl) {
+      ctrl.addEventListener("change", function () {
+        writeTickerPullPrefs(state.ticker);
+        syncPullScopeSummary();
+      });
+    }
+  });
+
+  if (dom.dteMaxSelect) {
+    dom.dteMaxSelect.addEventListener("change", function () {
+      writeTickerPullPrefs(state.ticker);
+      syncPullScopeSummary();
+      var activeSnap = dom.snapshotSelect ? dom.snapshotSelect.value : state.snapshotId || "";
+      loadChain(state.ticker, activeSnap);
+    });
+  }
+
+  if (dom.wallsCopyAiBtn) {
+    dom.wallsCopyAiBtn.addEventListener("click", copyWallsAiPrompt);
+  }
+
+  if (dom.greeksMetricSelect) {
+    dom.greeksMetricSelect.addEventListener("change", function () {
+      if (state.chainData && isPanelVisible("greeks")) {
+        renderGreeksChart(state.chainData, themeVars());
+      }
+    });
+  }
+
+  function onWallsControlChange(ev) {
+    if (dom.wallsViewSelect) writePref("ibkr_walls_view", dom.wallsViewSelect.value);
+    if (dom.wallsMetricSelect) writePref("ibkr_walls_metric", dom.wallsMetricSelect.value);
+    if (dom.wallsSplitDte) writePref("ibkr_walls_split_dte", dom.wallsSplitDte.checked);
+    if (dom.wallsShowAnomalies) {
+      writePref("ibkr_walls_show_anomalies", dom.wallsShowAnomalies.checked);
+    }
+    updateUiSettings({
+      wallsView: dom.wallsViewSelect ? dom.wallsViewSelect.value : "ladder",
+      wallsMetric: dom.wallsMetricSelect ? dom.wallsMetricSelect.value : "auto",
+      wallsSplitDte: Boolean(dom.wallsSplitDte && dom.wallsSplitDte.checked),
+      wallsShowAnomalies: dom.wallsShowAnomalies ? Boolean(dom.wallsShowAnomalies.checked) : true,
+    });
+    syncWallsSplitCheckboxState();
+    if (state.chainData && isPanelVisible("walls")) {
+      renderWallsChart(state.chainData, themeVars());
+    }
+    if (ev && ev.target === dom.wallsDteSelect && state.chainData) {
+      syncAutoFollowOptionLabels(state.chainData);
+      var willAutoBuild = Boolean(
+        dom.strategyExpirySelect &&
+          !dom.strategyExpirySelect.value &&
+          state.strategyKind !== "CUSTOM" &&
+          (isStrategyAutoPopulateEnabled() || Boolean(state.strategyEvaluation))
+      );
+      if (willAutoBuild) {
+        autoBuildStrategy(state.strategyKind, { silent: true });
+      } else if (
+        state.strategyKind !== "CUSTOM" &&
+        !state.strategyEvaluation &&
+        !state.strategyEvaluationDirty
+      ) {
+        state.strategyLegs = buildSeedLegsFromChain(state.chainData);
+        renderStrategyLegsTable();
+      }
+      if (!dom.corridorExpirySelect || !dom.corridorExpirySelect.value) {
+        syncCorridorWithStrategy();
+      }
+    }
+  }
+
+  [
+    dom.wallsViewSelect,
+    dom.wallsMetricSelect,
+    dom.wallsDteSelect,
+    dom.wallsSplitDte,
+    dom.wallsShowAnomalies,
+  ].forEach(function (ctrl) {
+    if (ctrl) {
+      ctrl.addEventListener("change", onWallsControlChange);
+    }
+  });
+
+  if (dom.filterUnusual) {
+    dom.filterUnusual.addEventListener("change", function () {
+      updateHeaderFilterHighlights();
+      syncDteBucketTabs(state.chainData);
+      renderTable(state.chainData);
+    });
+  }
+
+  if (dom.dteBucketTabs) {
+    dom.dteBucketTabs.addEventListener("click", function (ev) {
+      var btn =
+        ev.target && ev.target.closest ? ev.target.closest("[data-dte-bucket]") : null;
+      if (!btn || btn.disabled) return;
+      var bucketVal = btn.getAttribute("data-dte-bucket") || "ALL";
+      state.tableDteFilter = bucketVal;
+      if (dom.thFilterExpiry) {
+        dom.thFilterExpiry.value = "";
+        state.tableFilters.expiry = "";
+        updateHeaderFilterHighlights();
+      }
+      syncDteBucketTabs(state.chainData);
+      renderTable(state.chainData);
+    });
+  }
+
+  if (dom.tableResetFiltersBtn) {
+    dom.tableResetFiltersBtn.addEventListener("click", resetAllTableFilters);
+  }
+
+  if (dom.tableBody) {
+    dom.tableBody.addEventListener("click", function (ev) {
+      var legBtn =
+        ev.target && ev.target.closest ? ev.target.closest(".chain-add-leg-btn") : null;
+      if (!legBtn) return;
+      addSpecificStrategyLeg(
+        legBtn.getAttribute("data-leg-expiry"),
+        legBtn.getAttribute("data-leg-right"),
+        legBtn.getAttribute("data-leg-strike")
+      );
+    });
+  }
+
+  if (dom.chainTableHead) {
+    dom.chainTableHead.addEventListener("click", function (ev) {
+      var sortBtn =
+        ev.target && ev.target.closest ? ev.target.closest(".th-sort-btn[data-sort-col]") : null;
+      if (!sortBtn) return;
+      var col = sortBtn.getAttribute("data-sort-col");
+      var colDef = col ? TABLE_COLUMN_BY_KEY[col] : null;
+      if (!colDef) return;
+
+      var firstDir = colDef.defaultDir || "asc";
+      var secondDir = firstDir === "asc" ? "desc" : "asc";
+      if (!state.tableSort || state.tableSort.col !== col) {
+        state.tableSort = { col: col, dir: firstDir };
+      } else if (state.tableSort.dir === firstDir) {
+        state.tableSort = { col: col, dir: secondDir };
+      } else {
+        state.tableSort = { col: null, dir: null };
+      }
+      writeTableSortPref(state.tableSort);
+      syncTableHeaderSortUI();
+      renderTable(state.chainData);
+    });
+
+    function onHeaderFilterChange(ev) {
+      var target = ev.target;
+      if (!target || !target.getAttribute) return;
+      var col = target.getAttribute("data-filter-col");
+      if (!col || !TABLE_COLUMN_BY_KEY[col]) return;
+
+      var val = String(target.value || "").trim();
+      state.tableFilters[col] = val;
+
+      if (col === "expiry") {
+        state.tableDteFilter = val || "ALL";
+        syncDteBucketTabs(state.chainData);
+      }
+
+      updateHeaderFilterHighlights();
+      renderTable(state.chainData);
+    }
+
+    dom.chainTableHead.addEventListener("input", function (ev) {
+      if (ev.target && ev.target.classList && ev.target.classList.contains("th-filter-input")) {
+        onHeaderFilterChange(ev);
+      }
+    });
+
+    dom.chainTableHead.addEventListener("change", function (ev) {
+      if (ev.target && ev.target.classList && ev.target.classList.contains("th-filter-select")) {
+        onHeaderFilterChange(ev);
+      }
+    });
+  }
+}

@@ -11,8 +11,11 @@ from typing import Any, Literal
 from ib_async import Contract, ExecutionFilter, Option, Stock
 
 from src.broker.client import IBKRBrokerClient, SleepFn, poll_until
+from src.broker.corridor.lines import BurstPacer
 from src.broker.corridor.quotes import compute_mid
+from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.core.exceptions import ConfigurationError, PacingViolationError
+from src.core.time_utils import parse_utc_iso
 from src.storage.ledger_schema import (
     LedgerEventCode,
     LedgerExecutionRow,
@@ -33,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 MAX_MARK_CONTRACTS = 60
 MARK_PACING_CHUNK_SIZE = 20
-MARK_PACING_YIELD_SEC = 0.01
 EMPTY_MARK_FALLBACK_THRESHOLD = 0.80
 _ALLOWED_SEC_TYPES: frozenset[str] = frozenset({"OPT", "STK"})
 
@@ -258,8 +260,8 @@ _EXPECTED_LIFECYCLE_STK_SIDE: dict[tuple[str, str], LedgerSide] = {
 def _parse_utc_iso_dt(ts: str) -> datetime:
     text = ts.strip()
     if text.endswith("Z"):
-        return datetime.fromisoformat(text[:-1] + "+00:00").astimezone(UTC)
-    return datetime.fromisoformat(normalize_utc_timestamp(text)[:-1] + "+00:00").astimezone(UTC)
+        return parse_utc_iso(text)
+    return parse_utc_iso(normalize_utc_timestamp(text))
 
 
 def _tag_gateway_lifecycle_events(
@@ -511,43 +513,52 @@ async def refresh_open_option_marks(
         subscribed: list[Contract] = []
         tickers: list[tuple[int, Any]] = []
         stage = f"ledger mark refresh ({len(contract_pairs)} contracts)"
-        try:
-            for idx, (conid, contract) in enumerate(contract_pairs):
-                tk = ib.reqMktData(contract, "", False, False)
-                subscribed.append(contract)
-                tickers.append((conid, tk))
-                if (idx + 1) % MARK_PACING_CHUNK_SIZE == 0 and idx + 1 < len(contract_pairs):
-                    await sleep(MARK_PACING_YIELD_SEC)
+        with broker.link_watch() as link_since:
+            sub_pacer = BurstPacer(sleep, chunk_size=MARK_PACING_CHUNK_SIZE)
+            try:
+                for conid, contract in contract_pairs:
+                    broker.ensure_still_connected(stage=stage)
+                    broker.ensure_link_alive(since=link_since, stage=stage)
+                    if sub_pacer.pause_due():
+                        await sleep(PAGE_PACING_PAUSE_SEC)
+                        broker.ensure_still_connected(stage=stage)
+                        broker.ensure_link_alive(since=link_since, stage=stage)
+                    tk = ib.reqMktData(contract, "", False, False)
+                    subscribed.append(contract)
+                    tickers.append((conid, tk))
+                    sub_pacer.sent += 1
 
-            await poll_until(
-                lambda: all(_extract_ticker_mark(tk) is not None for _, tk in tickers),
-                collect_timeout_sec,
-                poll_interval_sec,
-                sleep,
-            )
-            broker.ensure_still_connected(stage=stage)
-            return tickers
-        except Exception as exc:
-            broker.handle_stage_error(exc, stage=stage)
-            raise
-        finally:
-            pending_cancel_exc: BaseException | None = None
-            for idx, contract in enumerate(subscribed):
-                try:
-                    ib.cancelMktData(contract)
-                except Exception:  # pragma: no cover - defensive cleanup
-                    logger.exception("cancelMktData failed for conId=%s", contract.conId)
-                if (
-                    pending_cancel_exc is None
-                    and (idx + 1) % MARK_PACING_CHUNK_SIZE == 0
-                    and idx + 1 < len(subscribed)
-                ):
+                await poll_until(
+                    lambda: (
+                        broker.link_lost_since(link_since)
+                        or all(_extract_ticker_mark(tk) is not None for _, tk in tickers)
+                    ),
+                    collect_timeout_sec,
+                    poll_interval_sec,
+                    sleep,
+                )
+                broker.ensure_still_connected(stage=stage)
+                broker.ensure_link_alive(since=link_since, stage=stage)
+                return tickers
+            except Exception as exc:
+                broker.handle_stage_error(exc, stage=stage)
+                raise
+            finally:
+                cancel_pacer = BurstPacer(sleep, chunk_size=MARK_PACING_CHUNK_SIZE)
+                pending_cancel_exc: BaseException | None = None
+                for contract in subscribed:
+                    if pending_cancel_exc is None and cancel_pacer.pause_due():
+                        try:
+                            await sleep(PAGE_PACING_PAUSE_SEC)
+                        except BaseException as cancel_exc:
+                            pending_cancel_exc = cancel_exc
                     try:
-                        await sleep(MARK_PACING_YIELD_SEC)
-                    except BaseException as cancel_exc:
-                        pending_cancel_exc = cancel_exc
-            if pending_cancel_exc is not None:
-                raise pending_cancel_exc
+                        ib.cancelMktData(contract)
+                    except Exception:  # pragma: no cover - defensive cleanup
+                        logger.exception("cancelMktData failed for conId=%s", contract.conId)
+                    cancel_pacer.sent += 1
+                if pending_cancel_exc is not None:
+                    raise pending_cancel_exc
 
     tickers = await _collect_once()
     if broker.live_subscription_missing:

@@ -1,0 +1,147 @@
+<!-- Targeted Wall Strike Corridor (+-10 Strikes, <= 90 Contracts) & Live Streaming -->
+<article
+  id="wall-corridor-card"
+  class="panel-card panel-card--span-12 panel-card--corridor"
+  data-panel-id="corridor"
+  data-default-span="12"
+>
+  <header class="panel-header panel-header--corridor">
+    <div class="panel-title-stack">
+      <h2 class="panel-title">Wall Strike Corridor</h2>
+      <span id="corridor-status-badge" class="panel-meta">IDLE &bull; MANUAL</span>
+    </div>
+    <div class="panel-controls panel-controls--corridor">
+      <span
+        id="corridor-subs-badge"
+        class="badge badge--info"
+        title="Active IBKR reqMktData subscriptions in the corridor (hard ceiling: 90 = 88 options + 1 spot, keeping a 10-line safety buffer below IBKR's 100-line limit)"
+      >
+        0 / 90 SUBS
+      </span>
+      <label class="field-group">
+        <span class="field-label">DTE / Exp</span>
+        <select
+          id="corridor-expiry-select"
+          class="select-control"
+          aria-label="Corridor target expiration"
+          title="Target expiration for Wall Corridor; Auto follows Strategy Lab when active or the governing Put &amp; Call Walls DTE selection"
+        >
+          <option value="">Auto (Follow Walls)</option>
+        </select>
+      </label>
+      <label class="field-group">
+        <span class="field-label">Window</span>
+        <select
+          id="corridor-window-select"
+          class="select-control"
+          aria-label="Corridor strike window around Put and Call Walls"
+        >
+          <option value="5">&plusmn;5 Strikes</option>
+          <option value="7">&plusmn;7 Strikes</option>
+          <option value="10" selected>&plusmn;10 Strikes</option>
+        </select>
+      </label>
+      <button
+        id="corridor-refresh-btn"
+        type="button"
+        class="btn btn-primary btn--network btn-xs"
+        data-action-scope="network"
+        title="Fetch one-shot IBKR quotes for Wall Corridor contracts (&le; 90 subs)"
+      >
+        Refresh Corridor Quotes
+      </button>
+      <label
+        class="corridor-stream-switch corridor-stream-switch--network"
+        title="Opt-in Live Constant Streaming via IBKR Network (&le; 90 subscriptions; auto-cancels on toggle off or navigation)"
+      >
+        <input
+          id="corridor-stream-toggle"
+          type="checkbox"
+          role="switch"
+          aria-label="Enable Live Constant Streaming"
+        />
+        <span class="corridor-switch-track" aria-hidden="true"></span>
+        <span class="scope-dot scope-dot--network" aria-hidden="true"></span>
+        <span class="corridor-switch-text">Live Stream</span>
+      </label>
+      <label
+        class="field-group field-group--checkbox"
+        title="When checked, live Corridor ticks and quote refreshes automatically re-price active Strategy Lab legs"
+      >
+        <input id="corridor-auto-reprice" type="checkbox" />
+        <span class="field-label">Auto Re-Price</span>
+      </label>
+    </div>
+  </header>
+
+  <div class="corridor-workspace">
+    <div class="corridor-kpi-strip">
+      <div class="corridor-kpi-card corridor-kpi-card--put">
+        <span class="strategy-kpi-label">Put Wall Anchor</span>
+        <strong id="corridor-kpi-pw" class="strategy-kpi-value">&mdash;</strong>
+        <span id="corridor-kpi-pw-sub" class="strategy-kpi-sub">Put corridor avg mid / spread</span>
+      </div>
+      <div class="corridor-kpi-card corridor-kpi-card--call">
+        <span class="strategy-kpi-label">Call Wall Anchor</span>
+        <strong id="corridor-kpi-cw" class="strategy-kpi-value">&mdash;</strong>
+        <span id="corridor-kpi-cw-sub" class="strategy-kpi-sub">Call corridor avg mid / spread</span>
+      </div>
+      <div class="corridor-kpi-card">
+        <span class="strategy-kpi-label">Corridor Spot &amp; Feed</span>
+        <strong id="corridor-kpi-spot" class="strategy-kpi-value">&mdash;</strong>
+        <span id="corridor-kpi-spot-sub" class="strategy-kpi-sub">Cached baseline (manual)</span>
+      </div>
+      <div class="corridor-kpi-card">
+        <span class="strategy-kpi-label">Corridor Latency / Sync</span>
+        <strong id="corridor-kpi-sync" class="strategy-kpi-value">IDLE</strong>
+        <span id="corridor-kpi-sync-sub" class="strategy-kpi-sub">Click Refresh or toggle Streaming ON</span>
+      </div>
+    </div>
+
+    <div class="corridor-split">
+      <section class="corridor-ladder-pane" aria-label="Wall Corridor Quote Ladder">
+        <div class="corridor-table-wrap">
+          <table id="corridor-table" class="corridor-ladder-table">
+            <thead>
+              <tr class="corridor-thead-groups">
+                <th colspan="5" class="corridor-group-th corridor-group-calls">CALLS</th>
+                <th colspan="1" class="corridor-group-th corridor-group-strike">STRIKE</th>
+                <th colspan="5" class="corridor-group-th corridor-group-puts">PUTS</th>
+              </tr>
+              <tr class="corridor-thead-cols">
+                <th class="num corridor-col-call">IV</th>
+                <th class="num corridor-col-call">&Delta;</th>
+                <th class="num corridor-col-call">Bid</th>
+                <th class="num corridor-col-call">Mid</th>
+                <th class="num corridor-col-call">Ask</th>
+                <th class="corridor-col-strike">Strike</th>
+                <th class="num corridor-col-put">Bid</th>
+                <th class="num corridor-col-put">Mid</th>
+                <th class="num corridor-col-put">Ask</th>
+                <th class="num corridor-col-put">&Delta;</th>
+                <th class="num corridor-col-put">IV</th>
+              </tr>
+            </thead>
+            <tbody id="corridor-tbody">
+              <tr>
+                <td colspan="11" class="empty-row">No corridor quotes loaded.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="corridor-chart-pane" aria-label="Wall Corridor Bid-Ask and Mid Ladder Chart">
+        <div
+          id="chart-corridor-ladder"
+          class="chart-canvas chart-canvas--corridor is-idle"
+          aria-label="Wall Strike Corridor Chart"
+        >
+          <div class="strategy-empty-state">
+            Click "Fetch Corridor Quotes" to load live &plusmn;10 strike bid/mid/ask quotes around Put &amp; Call Walls.
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</article>

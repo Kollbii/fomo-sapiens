@@ -280,7 +280,7 @@ def test_ledger_settings_defaults_env_overrides_and_secret_redaction(tmp_path: P
 
     # Frozen immutability & validation bounds
     with pytest.raises(ValidationError):
-        s.ledger.gateway_sync_enabled = False
+        s.ledger.gateway_sync_enabled = False  # type: ignore[misc]
 
     bad_env = tmp_path / "bad_ledger.env"
     bad_env.write_text("LEDGER_ROLL_MAX_GAP_HOURS=0\n", encoding="utf-8")

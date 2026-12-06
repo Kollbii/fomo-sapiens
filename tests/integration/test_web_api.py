@@ -177,7 +177,8 @@ def test_index_and_status_and_snapshots_endpoints(tmp_path: Path) -> None:
             ) as client:
                 r_index = await client.get("/")
                 assert r_index.status_code == 200
-                assert "editorial-banner-slot" in r_index.text
+                assert 'data-workspace-mode="screener"' in r_index.text
+                assert 'id="settings-gear-btn"' in r_index.text
                 for seed_sym in Settings().watchlist.hardcoded_tickers:
                     assert f'"{seed_sym}"' in r_index.text
 
@@ -367,13 +368,14 @@ def test_dashboard_html_static_assets_and_csv_download(
                 'id="md-type-badge"',
                 'id="greeks-source-badge"',
                 'id="theme-toggle"',
-                'id="editorial-banner-slot"',
+                'id="settings-gear-btn"',
+                'id="settings-drawer"',
                 'id="watchlist-toggle"',
                 'id="watchlist-panel"',
+                'id="watchlist-filter-input"',
                 'id="watchlist-rows"',
                 'id="watchlist-add-input"',
                 'id="watchlist-load-selected"',
-                'id="watchlist-load-bar"',
                 'id="watchlist-progress"',
                 '"watchlistMaxSize"',
                 '"watchlistAllowCustom"',
@@ -402,12 +404,10 @@ def test_dashboard_html_static_assets_and_csv_download(
                 'id="walls-split-dte"',
                 'id="walls-show-anomalies"',
                 'id="walls-copy-ai-btn"',
-                'id="panel-visibility-controls"',
-                'id="panel-visibility-reset"',
-                'data-panel-target="walls"',
-                'data-panel-target="iv_smile"',
-                'data-panel-target="anomalies"',
-                'data-panel-target="greeks"',
+                'data-setting-panel="walls"',
+                'data-setting-panel="iv_smile"',
+                'data-setting-panel="anomalies"',
+                'data-setting-panel="greeks"',
                 'class="panel-card panel-card--walls" data-panel-id="walls"',
                 'class="panel-card is-hidden" data-panel-id="iv_smile"',
                 'class="panel-card" data-panel-id="anomalies"',
@@ -454,7 +454,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert 'id="th-filter-source"' in html
 
             # Stylesheets: every <link> from base.html, in cascade order (tokens first).
-            sheets = re.findall(r'href="(/static/css/[a-z_]+\.css)\?v=20261124a"', html)
+            sheets = re.findall(r'href="(/static/css/[a-z_]+\.css)\?v=20261206a"', html)
             assert sheets[0] == "/static/css/tokens.css"
             assert sheets[-1] == "/static/css/responsive.css"
             css_texts: list[str] = []
@@ -469,7 +469,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert "panel-resize-handle" in r_css.text
             assert "nwse-resize" in r_css.text
             assert ".panel-card.is-hidden" in r_css.text
-            assert "panel-toggle-pill" in r_css.text
+            assert ".settings-drawer" in r_css.text
             assert ".badge--live" in r_css.text
             assert ".badge--amber" in r_css.text
             assert ".badge--amber .badge-dot" in r_css.text
@@ -486,7 +486,9 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert ".wl-marquee" in r_css.text
             assert ".wl-row.is-marquee" in r_css.text
             assert ".panel-card--backtest" in r_css.text
-            assert len(sheets) == 12
+            assert len(sheets) == 14
+            assert "/static/css/backtest_robustness.css" in sheets
+            assert "/static/css/settings.css" in sheets
             assert "/static/css/screener.css" in sheets
             assert ".screener-scroll" in r_css.text
 
@@ -535,7 +537,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert "var minStep = 5;" not in r_js.text
             assert "delBtn.disabled = state.strategyLegs.length <= 1" not in r_js.text
             assert "if (state.strategyLegs.length <= 1) return" not in r_js.text
-            assert '<script type="module" src="/static/js/dashboard/main.js?v=20261124a">' in html
+            assert '<script type="module" src="/static/js/dashboard/main.js?v=20261206a">' in html
             assert 'source === "CACHED_PREVIEW"' not in r_js.text
             assert 'source !== "CACHED_PREVIEW"' not in r_js.text
             assert "GATEWAY TIMEOUT \\u2022 SOCKET RESET" in r_js.text
@@ -647,11 +649,12 @@ def test_dashboard_html_static_assets_and_csv_download(
             ):
                 assert js_hook in r_js.text, f"Missing {js_hook} in dashboard modules"
 
-            assert 'data-panel-target="strategy"' in html
-            assert 'data-panel-target="corridor"' in html
-            assert 'data-panel-target="trade_ledger"' in html
-            assert 'data-panel-target="backtest"' in html
-            assert 'data-panel-target="best_option"' in html
+            assert 'data-setting-panel="strategy"' in html
+            assert 'data-setting-panel="corridor"' in html
+            assert 'data-workspace-tab="screener"' in html
+            assert 'data-workspace-tab="desk"' in html
+            assert 'data-workspace-tab="portfolio"' in html
+            assert 'data-workspace-tab="backtest"' in html
             assert 'data-panel-id="best_option"' in html
             assert 'id="best-option-card"' in html
             assert 'id="screener-body"' in html
@@ -659,7 +662,8 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert 'data-strategy-preset="BEAR_PUT_SPREAD"' in html
             assert "ibkr_screener_prefs_v1" in r_js.text
             assert "panel-toggle-btn" not in html
-            assert html.count('class="panel-toggle-pill') == 9
+            assert "panel-toggle-pill" not in html
+            assert html.count("data-setting-panel=") == 6
             assert 'data-panel-id="corridor"' in html
             assert 'data-panel-id="trade_ledger"' in html
             assert 'data-panel-id="backtest"' in html
@@ -838,6 +842,8 @@ def test_strategy_suggest_and_evaluate_endpoints(tmp_path: Path) -> None:
                 "IRON_CONDOR",
                 "BEAR_CALL_SPREAD",
                 "BEAR_PUT_SPREAD",
+                "SHORT_PUT",
+                "COVERED_CALL",
             ]
             condor = payload["evaluations"][3]
             assert len(condor["legs"]) == 4
@@ -899,6 +905,26 @@ def test_strategy_suggest_and_evaluate_endpoints(tmp_path: Path) -> None:
                 json={"ticker": "PLTR", "strategy_kind": "BULL_PUT_SPREAD"},
             )
             assert r_404.status_code == 404
+
+            r_shares = await client.post(
+                "/api/strategy/suggest",
+                json={
+                    "ticker": "AAPL",
+                    "strategy_kind": "BULL_PUT_SPREAD",
+                    "stock_shares": 200,
+                },
+            )
+            assert r_shares.status_code == 200
+            ev_shares = r_shares.json()["evaluations"][0]
+            assert ev_shares["stock_shares"] == 200
+            assert ev_shares["net_greeks"]["delta_shares"] > 100.0
+
+            r_cc_default = await client.post(
+                "/api/strategy/suggest",
+                json={"ticker": "AAPL", "strategy_kind": "COVERED_CALL"},
+            )
+            assert r_cc_default.status_code == 200
+            assert r_cc_default.json()["evaluations"][0]["stock_shares"] == 100
 
     run_virtual_loop(_exercise())
 

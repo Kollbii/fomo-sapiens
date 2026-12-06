@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from scripts import sync_agents
+
+GATED_OR_IMMUTABLE_FILES: frozenset[str] = frozenset(
+    {
+        "src/__init__.py",
+        "src/core/security.py",
+        "scripts/security_guard.py",
+        "tests/__init__.py",
+        "tests/unit/__init__.py",
+        "tests/integration/__init__.py",
+        "tests/unit/test_security.py",
+        "tests/unit/test_security_guard.py",
+    }
+)
+GATED_OR_IMMUTABLE_PREFIXES: tuple[str, ...] = ("tests/fixtures/",)
+GENERATED_ADAPTER_PREFIXES: tuple[str, ...] = (
+    ".claude/agents/",
+    ".gemini/agents/",
+)
+GENERATED_ADAPTER_FILES: frozenset[str] = frozenset({".gemini/settings.json"})
 
 
 def test_generated_agent_adapters_are_in_sync() -> None:
@@ -23,6 +43,7 @@ def test_every_agent_renders_for_both_platforms() -> None:
     assert {
         "doc-sync-auditor",
         "qa-git-runner",
+        "qa-usability-eng",
         "safety-reviewer",
         "ux-ui-reviewer",
         "refactoring-specialist",
@@ -35,6 +56,52 @@ def test_every_agent_renders_for_both_platforms() -> None:
             continue
         assert content.startswith("---\n"), path
         assert "[HANDOFF" in content, path
+
+
+def _matches_ownership_pattern(rel_path: str, pattern: str) -> bool:
+    clean = pattern.strip()
+    if not clean or " " in clean:
+        return False
+    if clean.endswith("/"):
+        return rel_path.startswith(clean)
+    return rel_path == clean
+
+
+def test_tracked_repo_files_have_unique_agent_ownership() -> None:
+    root = sync_agents.ROOT
+    proc = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    repo_files = sorted(line.strip() for line in proc.stdout.splitlines() if line.strip())
+    assert repo_files, "expected git ls-files output"
+
+    agents = sync_agents.load_agents()
+    by_name = {a.name: a for a in agents}
+    assert by_name["qa-usability-eng"].owns == ("tests/e2e/",)
+
+    unowned: list[str] = []
+    overlaps: list[str] = []
+    for rel_path in repo_files:
+        if rel_path in GENERATED_ADAPTER_FILES or rel_path.startswith(GENERATED_ADAPTER_PREFIXES):
+            continue
+        if rel_path in GATED_OR_IMMUTABLE_FILES or rel_path.startswith(GATED_OR_IMMUTABLE_PREFIXES):
+            continue
+        owners = [
+            agent.name
+            for agent in agents
+            if any(_matches_ownership_pattern(rel_path, pat) for pat in agent.owns)
+        ]
+        if not owners:
+            unowned.append(rel_path)
+        elif len(owners) > 1:
+            overlaps.append(f"{rel_path}: {owners}")
+
+    assert unowned == [], f"Unowned repo files: {unowned}"
+    assert overlaps == [], f"Overlapping agent ownership: {overlaps}"
 
 
 def test_read_only_agents_have_no_mutation_tools() -> None:

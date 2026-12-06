@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from typing import Any
-
 import polars as pl
 from pydantic import BaseModel, ConfigDict
 
@@ -59,12 +56,62 @@ class MultiDTEProfilesReport(BaseModel):
     expiries: list[DTEProfile]
 
 
-def _opt_float(val: Any) -> float | None:
-    return float(val) if val is not None else None
+_PROFILE_FLOAT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("mark_price", "mark"),
+    ("iv", "iv"),
+    ("delta", "delta"),
+    ("gamma", "gamma"),
+    ("theta", "theta"),
+    ("vega", "vega"),
+)
+_PROFILE_INT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("open_interest", "oi"),
+    ("volume", "volume"),
+)
 
 
-def _opt_int(val: Any) -> int | None:
-    return int(val) if val is not None else None
+def _finite_float_expr(col_name: str) -> pl.Expr:
+    col = pl.col(col_name).cast(pl.Float64)
+    return (
+        pl.when(col.is_not_null() & col.is_finite())
+        .then(col)
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias(col_name)
+    )
+
+
+def _side_table(deduped: pl.DataFrame, *, is_call: bool) -> pl.DataFrame:
+    prefix = "call" if is_call else "put"
+    side_df = (
+        deduped.filter(pl.col("right") == "C")
+        if is_call
+        else deduped.filter(pl.col("right") != "C")
+    )
+    return side_df.select(
+        pl.col("dte"),
+        pl.col("expiry"),
+        pl.col("strike"),
+        *(pl.col(src).alias(f"{prefix}_{dst}") for src, dst in _PROFILE_FLOAT_FIELDS),
+        *(pl.col(src).alias(f"{prefix}_{dst}") for src, dst in _PROFILE_INT_FIELDS),
+    )
+
+
+def _build_dte_profile(
+    expiry_str: str,
+    dte_int: int,
+    strike_points: list[StrikeProfilePoint],
+    spot: float,
+) -> DTEProfile:
+    atm_point = min(strike_points, key=lambda p: (abs(p.strike - spot), p.strike))
+    atm_ivs = [v for v in (atm_point.call_iv, atm_point.put_iv) if v is not None]
+    atm_iv: float | None = (sum(atm_ivs) / len(atm_ivs)) if atm_ivs else None
+    return DTEProfile(
+        expiry=expiry_str,
+        dte=dte_int,
+        atm_strike=atm_point.strike,
+        atm_iv=atm_iv,
+        strikes=strike_points,
+    )
 
 
 def build_multi_dte_profiles(
@@ -87,52 +134,68 @@ def build_multi_dte_profiles(
     snapshot_id = str(first["snapshot_id"])
     market_data_type = int(first["market_data_type"])
 
-    source_counts: dict[str, int] = dict(Counter(str(s) for s in df["greeks_source"].to_list()))
+    vc = df["greeks_source"].cast(pl.Utf8).value_counts()
+    source_counts: dict[str, int] = {str(src): int(cnt) for src, cnt in vc.iter_rows()}
 
-    sorted_df = df.sort(["dte", "expiry", "strike", "right"])
+    sorted_df = df.select(
+        pl.col("dte").cast(pl.Int64),
+        pl.col("expiry").cast(pl.Utf8),
+        pl.col("strike").cast(pl.Float64),
+        pl.col("right").cast(pl.Utf8),
+        pl.col("moneyness_pct").cast(pl.Float64),
+        *(_finite_float_expr(col) for col, _ in _PROFILE_FLOAT_FIELDS),
+        *(pl.col(col).cast(pl.Int64) for col, _ in _PROFILE_INT_FIELDS),
+    ).sort(["dte", "expiry", "strike", "right"], maintain_order=True)
+
+    # Preserve first-row `moneyness_pct` ("C" before "P") and last-row values on duplicate C/P rows.
+    moneyness_df = sorted_df.group_by(["dte", "expiry", "strike"], maintain_order=True).agg(
+        pl.col("moneyness_pct").first().alias("moneyness_pct")
+    )
+    deduped = sorted_df.unique(
+        subset=["expiry", "dte", "strike", "right"], keep="last", maintain_order=True
+    )
+    calls_df = _side_table(deduped, is_call=True)
+    puts_df = _side_table(deduped, is_call=False)
+
+    aligned = (
+        moneyness_df.join(calls_df, on=["dte", "expiry", "strike"], how="left")
+        .join(puts_df, on=["dte", "expiry", "strike"], how="left")
+        .sort(["dte", "expiry", "strike"])
+    )
+
     expiries: list[DTEProfile] = []
-
-    for key, group_df in sorted_df.group_by(["expiry", "dte"], maintain_order=True):
-        expiry_str = str(key[0])
-        dte_int = int(key[1])
-
-        by_strike: dict[float, dict[str, Any]] = {}
-        for row in group_df.iter_rows(named=True):
-            strike_val = float(row["strike"])
-            point_data = by_strike.get(strike_val)
-            if point_data is None:
-                moneyness = float(row["moneyness_pct"])
-                point_data = {
-                    "strike": strike_val,
-                    "moneyness_pct": moneyness,
-                }
-                by_strike[strike_val] = point_data
-
-            prefix = "call" if str(row["right"]) == "C" else "put"
-            point_data[f"{prefix}_mark"] = _opt_float(row["mark_price"])
-            point_data[f"{prefix}_iv"] = _opt_float(row["iv"])
-            point_data[f"{prefix}_delta"] = _opt_float(row["delta"])
-            point_data[f"{prefix}_gamma"] = _opt_float(row["gamma"])
-            point_data[f"{prefix}_theta"] = _opt_float(row["theta"])
-            point_data[f"{prefix}_vega"] = _opt_float(row["vega"])
-            point_data[f"{prefix}_oi"] = _opt_int(row["open_interest"])
-            point_data[f"{prefix}_volume"] = _opt_int(row["volume"])
-
-        strike_points = [StrikeProfilePoint.model_validate(by_strike[s]) for s in sorted(by_strike)]
-
-        atm_point = min(strike_points, key=lambda p: (abs(p.strike - spot), p.strike))
-        atm_ivs = [v for v in (atm_point.call_iv, atm_point.put_iv) if v is not None]
-        atm_iv: float | None = (sum(atm_ivs) / len(atm_ivs)) if atm_ivs else None
-
-        expiries.append(
-            DTEProfile(
-                expiry=expiry_str,
-                dte=dte_int,
-                atm_strike=atm_point.strike,
-                atm_iv=atm_iv,
-                strikes=strike_points,
+    cur_key: tuple[str, int] | None = None
+    cur_points: list[StrikeProfilePoint] = []
+    for row in aligned.iter_rows(named=True):
+        key = (str(row["expiry"]), int(row["dte"]))
+        if cur_key is not None and key != cur_key:
+            expiries.append(_build_dte_profile(cur_key[0], cur_key[1], cur_points, spot))
+            cur_points = []
+        cur_key = key
+        cur_points.append(
+            StrikeProfilePoint(
+                strike=float(row["strike"]),
+                moneyness_pct=float(row["moneyness_pct"]),
+                call_mark=row["call_mark"],
+                put_mark=row["put_mark"],
+                call_iv=row["call_iv"],
+                put_iv=row["put_iv"],
+                call_delta=row["call_delta"],
+                put_delta=row["put_delta"],
+                call_gamma=row["call_gamma"],
+                put_gamma=row["put_gamma"],
+                call_theta=row["call_theta"],
+                put_theta=row["put_theta"],
+                call_vega=row["call_vega"],
+                put_vega=row["put_vega"],
+                call_oi=row["call_oi"],
+                put_oi=row["put_oi"],
+                call_volume=row["call_volume"],
+                put_volume=row["put_volume"],
             )
         )
+    if cur_key is not None:
+        expiries.append(_build_dte_profile(cur_key[0], cur_key[1], cur_points, spot))
 
     return MultiDTEProfilesReport(
         underlying=underlying,

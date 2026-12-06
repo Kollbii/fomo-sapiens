@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
-from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-import anyio
-import anyio.to_thread
 import httpx
 import pytest
 
@@ -20,55 +15,17 @@ from src.broker.fetcher import PagedOptionChainFetcher
 from src.core.config import PaperTrackerSettings, Settings
 from src.main import create_app
 from src.storage.csv_repository import CSVRepository
-from src.storage.schema import OptionContractRow, SpotSource
-from src.web import api as web_api
-from src.web import backtest_api
+from src.storage.schema import SpotSource
 from tests.support.aio import noop_sleep, run_coro
-from tests.support.ib_fakes import FakeEvent
+from tests.support.factories import OfflineIB, make_backtest_chain_rows
+from tests.support.factories import patch_inline_threads as _patch_inline_threads
 
 _EXPIRY = "2026-12-18"
 _PAPER_ID_RE = re.compile(r"^[A-Z]{1,5}-\d{8}-[0-9a-f]{8}$")
 
 
-class _OfflineIB:
-    def __init__(self) -> None:
-        self.errorEvent = FakeEvent()
-        self.wrapper = SimpleNamespace(clientId=0)
-        self.client = SimpleNamespace(connectAsync=self._connect_async)
-
-    async def _connect_async(self, *_args: Any, **_kwargs: Any) -> None:
-        raise ConnectionRefusedError("Gateway offline in backtest API tests")
-
-    def isConnected(self) -> bool:  # noqa: N802
-        return False
-
-    def disconnect(self) -> None:
-        return None
-
-
-def _patch_inline_threads(monkeypatch: pytest.MonkeyPatch, app: Any) -> Any:
-    """Run AnyIO and backtest threadpool adapters inline inside `run_coro`."""
-
-    async def _run_sync_inline(func: Callable[..., Any], *args: Any, **_kwargs: Any) -> Any:
-        return func(*args)
-
-    async def _in_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return fn(*args, **kwargs)
-
-    monkeypatch.setattr(anyio.to_thread, "run_sync", _run_sync_inline)
-    monkeypatch.setattr(backtest_api, "_in_thread", _in_thread_inline)
-    monkeypatch.setattr(web_api, "_in_thread", _in_thread_inline)
-    monkeypatch.setattr(
-        anyio.CancelScope,
-        "__new__",
-        lambda _cls, **_kw: contextlib.nullcontext(),
-    )
-
-    async def _asgi_24(scope: Any, receive: Any, send: Any) -> None:
-        patched_scope = {**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}
-        await app(patched_scope, receive, send)
-
-    return _asgi_24
+def _offline_ib() -> OfflineIB:
+    return OfflineIB(ConnectionRefusedError("Gateway offline in backtest API tests"))
 
 
 def _chain_rows(
@@ -82,58 +39,17 @@ def _chain_rows(
     market_data_type: int = 3,
     include_quotes: bool = True,
 ) -> list[dict[str, Any]]:
-    contracts = [
-        (
-            9001,
-            130.0,
-            "P",
-            long_put_mid * 0.65,
-            long_put_mid * 0.65 - 0.10,
-            long_put_mid * 0.65 + 0.10,
-        ),
-        (9002, 135.0, "P", long_put_mid, long_put_mid - 0.10, long_put_mid + 0.10),
-        (9003, 140.0, "P", short_put_mid, short_put_mid - 0.10, short_put_mid + 0.10),
-        (9004, 145.0, "C", 5.20, 5.10, 5.30),
-        (9005, 150.0, "C", 3.10, 3.00, 3.20),
-    ]
-    dte = (date.fromisoformat(_EXPIRY) - date.fromisoformat(market_date)).days
-    rows: list[dict[str, Any]] = []
-    for conid, strike, right, mid_val, bid_raw, ask_raw in contracts:
-        bid = round(max(0.05, bid_raw), 2) if include_quotes else None
-        ask = round(max(0.10, ask_raw), 2) if include_quotes else None
-        mid = round(mid_val, 2) if include_quotes else None
-        rows.append(
-            OptionContractRow(
-                snapshot_id=snapshot_id,
-                snapshot_ts_utc=ts_utc,
-                market_date=market_date,
-                market_data_type=market_data_type,
-                underlying="NVDA",
-                underlying_conid=4815747,
-                underlying_price=spot,
-                option_conid=conid,
-                expiry=_EXPIRY,
-                dte=dte,
-                strike=strike,
-                moneyness_pct=(strike - spot) / spot,
-                right=right,  # type: ignore[arg-type]
-                bid=bid,
-                ask=ask,
-                mid=mid,
-                last=mid,
-                close=round(mid_val, 2) if include_quotes else None,
-                mark_price=mid,
-                volume=100,
-                open_interest=500,
-                iv=0.42,
-                delta=-0.22 if right == "P" else 0.25,
-                gamma=0.02,
-                theta=-0.04,
-                vega=0.11,
-                greeks_source="IBKR_MODEL",
-            ).model_dump()
-        )
-    return rows
+    return make_backtest_chain_rows(
+        snapshot_id=snapshot_id,
+        ts_utc=ts_utc,
+        market_date=market_date,
+        expiry=_EXPIRY,
+        spot=spot,
+        short_put_mid=short_put_mid,
+        long_put_mid=long_put_mid,
+        market_data_type=market_data_type,
+        include_quotes=include_quotes,
+    )
 
 
 def _build_app(
@@ -149,7 +65,7 @@ def _build_app(
         )
     )
     repo = CSVRepository(settings.storage, root=tmp_path)
-    broker = IBKRBrokerClient(settings, ib_factory=_OfflineIB)
+    broker = IBKRBrokerClient(settings, ib_factory=_offline_ib)
     fixed_now = datetime(2026, 11, 12, 19, 0, tzinfo=UTC)
     fetcher = PagedOptionChainFetcher(
         broker,
@@ -597,7 +513,7 @@ def test_backtest_entry_filters_skipped_kpis_and_ui_controls(
                 assert 'id="backtest-tables-splitter"' in html
                 assert 'aria-expanded="false"' in html
                 assert 'class="backtest-paper-drawer" hidden' in html
-                assert "?v=20261124a" in html
+                assert "?v=20261206a" in html
                 assert 'id="backtest-wheel-controls"' in html
                 assert 'value="COVERED_CALL"' in html
                 assert 'value="WHEEL"' in html
@@ -621,8 +537,12 @@ def test_backtest_entry_filters_skipped_kpis_and_ui_controls(
 
                 r_js_charts = await client.get("/static/js/dashboard/backtest_charts.js")
                 assert r_js_charts.status_code == 200
-                assert "if (!dom.backtestChartEl.data)" in r_js_charts.text
-                assert "window.Plotly.purge(dom.backtestChartEl)" in r_js_charts.text
+                assert "safePlotlyReact(dom.backtestChartEl" in r_js_charts.text
+                assert "renderChartIdlePlaceholder(dom.backtestChartEl" in r_js_charts.text
+                r_js_plotly = await client.get("/static/js/dashboard/plotly_helpers.js")
+                assert r_js_plotly.status_code == 200
+                assert "if (!canvasEl.data)" in r_js_plotly.text
+                assert "window.Plotly.purge(canvasEl)" in r_js_plotly.text
                 assert "&bull;" not in r_js_charts.text
                 assert "&mdash;" not in r_js_charts.text
 
@@ -655,9 +575,11 @@ def test_backtest_entry_filters_skipped_kpis_and_ui_controls(
                 r_js_ledger = await client.get("/static/js/dashboard/ledger.js")
                 assert r_js_ledger.status_code == 200
                 assert "triggerLedgerReplay" in r_js_ledger.text
-                assert "ledger-replay-btn" in r_js_ledger.text
                 assert "&bull;" not in r_js_ledger.text
                 assert "&mdash;" not in r_js_ledger.text
+                r_js_ledger_tables = await client.get("/static/js/dashboard/ledger_tables.js")
+                assert r_js_ledger_tables.status_code == 200
+                assert "ledger-replay-btn" in r_js_ledger_tables.text
 
                 # min_entry_credit_dollars=150 allows $190/$163 spreads and skips lower-credit bars.
                 r_credit_skip = await client.post(

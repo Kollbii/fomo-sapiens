@@ -50,10 +50,10 @@ def _meta(
         underlying_price=142.65,
         contract_count=10,
         expirations=["2026-12-18"],
-        spot_source=spot_source,  # type: ignore[arg-type]
+        spot_source=spot_source,
         quote_coverage=quote_coverage,
         partial=partial,
-        partial_reason=partial_reason,  # type: ignore[arg-type]
+        partial_reason=partial_reason,
     )
 
 

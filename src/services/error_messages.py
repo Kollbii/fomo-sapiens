@@ -14,25 +14,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-from src.broker.flex import MAX_SAFE_MESSAGE_CHARS as MAX_SAFE_MESSAGE_CHARS
-from src.broker.flex import sanitize_client_notice
 from src.core.config import IBKRSettings
 from src.core.exceptions import (
     AnalyzerError,
     BacktestValidationError,
     BatchNotFoundError,
     ConfigurationError,
+    CorridorBusyError,
     DuplicatePaperTradeError,
     FlexServiceError,
     GatewayConnectionError,
     GatewayTimeoutError,
     InvalidRequestError,
     InvalidTickerError,
+    LiveStreamNotFoundError,
     OptionChainFetchError,
     PacingViolationError,
     PaperTradeCapError,
     PaperTradeStateError,
     RefreshBusyError,
+    ScreenerLiveBusyError,
     SecurityViolationError,
     SnapshotNotFoundError,
     StorageSchemaError,
@@ -40,6 +41,8 @@ from src.core.exceptions import (
     UnderlyingPriceUnavailableError,
     WatchlistCapError,
 )
+from src.core.redaction import MAX_SAFE_MESSAGE_CHARS as MAX_SAFE_MESSAGE_CHARS
+from src.core.redaction import sanitize_client_notice
 
 GENERIC_ERROR_CODE: Final = "INTERNAL_ERROR"
 GATEWAY_TIMEOUT_CODE: Final = "GATEWAY_TIMEOUT"
@@ -54,12 +57,15 @@ _DOMAIN_CODES: Final[tuple[tuple[type[AnalyzerError], str], ...]] = (
     (PaperTradeStateError, "PAPER_TRADE_STATE"),
     (BacktestValidationError, "BACKTEST_VALIDATION_ERROR"),
     (WatchlistCapError, "WATCHLIST_FULL"),
+    (LiveStreamNotFoundError, "LIVE_STREAM_NOT_FOUND"),
     (InvalidRequestError, "INVALID_REQUEST"),
     (SnapshotNotFoundError, "SNAPSHOT_NOT_FOUND"),
     (BatchNotFoundError, "BATCH_NOT_FOUND"),
     (GatewayTimeoutError, GATEWAY_TIMEOUT_CODE),
     (GatewayConnectionError, "GATEWAY_OFFLINE"),
     (UnderlyingPriceUnavailableError, "UNDERLYING_PRICE_UNAVAILABLE"),
+    (CorridorBusyError, "REFRESH_BUSY"),
+    (ScreenerLiveBusyError, "REFRESH_BUSY"),
     (OptionChainFetchError, "OPTION_CHAIN_FETCH_ERROR"),
     (PacingViolationError, "PACING_VIOLATION"),
     (StorageSchemaError, "STORAGE_SCHEMA_ERROR"),

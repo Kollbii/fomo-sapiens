@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import jinja2
+
 ROOT = Path(__file__).resolve().parents[2]
 CSS_DIR = ROOT / "src" / "web" / "static" / "css"
 TEMPLATES_DIR = ROOT / "src" / "web" / "templates"
@@ -63,19 +65,49 @@ def test_no_hardcoded_colors_outside_tokens_css() -> None:
     assert violations == [], f"Hardcoded CSS colors outside tokens.css: {violations}"
 
 
+def _render_index_html() -> str:
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
+        autoescape=True,
+    )
+    return env.get_template("index.html").render(
+        app_name="IBKR Options Analyzer",
+        default_theme="print",
+        default_ticker="NVDA",
+        watchlist=["NVDA", "AVGO"],
+        watchlist_max_size=20,
+        watchlist_allow_custom=True,
+        default_range_pct=0.20,
+        allowed_range_pcts=[0.10, 0.15, 0.20, 0.30],
+        default_strike_step=None,
+        allowed_strike_steps=[1.0, 2.5, 5.0],
+        ibkr_host="127.0.0.1",
+        ibkr_port=4001,
+        market_data_mode="DELAYED",
+        default_market_data_type=3,
+        fallback_market_data_type=4,
+        feed_summary="Delayed Feed",
+        dte_min=30,
+        dte_max=120,
+        include_short_dte_for_backtest=True,
+    )
+
+
 def test_no_dead_panel_header_classes_in_templates() -> None:
     """Every panel card uses canonical .panel-header rather than dead .panel-head classes."""
-    html = (TEMPLATES_DIR / "index.html").read_text(encoding="utf-8")
     dead_tokens = {"panel-head", "panel-head-left", "panel-actions"}
     found_dead: list[str] = []
-    for match in CLASS_ATTR_RE.findall(html):
-        for tok in match.split():
-            if tok in dead_tokens:
-                found_dead.append(tok)
-    assert found_dead == [], f"Dead panel header classes in index.html: {found_dead}"
+    for tpl_path in sorted(TEMPLATES_DIR.rglob("*.html")):
+        raw_html = tpl_path.read_text(encoding="utf-8")
+        for match in CLASS_ATTR_RE.findall(raw_html):
+            for tok in match.split():
+                if tok in dead_tokens:
+                    found_dead.append(f"{tpl_path.name}:{tok}")
+    assert found_dead == [], f"Dead panel header classes in templates: {found_dead}"
 
+    rendered = _render_index_html()
     missing_header: list[str] = []
-    for match in ARTICLE_BLOCK_RE.finditer(html):
+    for match in ARTICLE_BLOCK_RE.finditer(rendered):
         block = match.group(0)
         first_line = block.splitlines()[0]
         if "panel-card" in first_line and "panel-header" not in block:
@@ -192,7 +224,7 @@ def test_two_voice_typography_reserves_font_sans_for_logo_monograms() -> None:
 
 def test_robustness_and_cadence_accessibility_markup() -> None:
     """Verdict cards are buttons, tabs omit aria-pressed, and info buttons sit outside <label>."""
-    html = (TEMPLATES_DIR / "index.html").read_text(encoding="utf-8")
+    html = _render_index_html()
 
     # 1. Cadence hint sits outside <label> and label uses explicit for="backtest-cadence-select"
     assert 'aria-describedby="backtest-cadence-legacy-hint"' in html
@@ -240,22 +272,39 @@ def test_robustness_and_cadence_accessibility_markup() -> None:
     ):
         assert f'id="{title_id}"' in bt_card_html
 
-    # 2. Robustness verdict cards use native <button type="button">
-    verdicts_match = re.search(
-        r'<div id="bt-rob-verdicts".*?</div>\s*<div id="bt-rob-tabs"', html, re.S
+    # 2. Robustness verdict-tabs merged into ONE role="tablist" of 4 native role="tab" cards
+    assert 'id="bt-rob-verdicts"' not in html
+    assert 'id="bt-rob-run-all-btn"' not in html
+    tabs_match = re.search(
+        r'<div id="bt-rob-tabs" class="bt-rob-verdicts bt-rob-tabs" '
+        r'role="tablist"[^>]*>.*?</div>\s*<div id="bt-rob-pane-cohorts"',
+        html,
+        re.S,
     )
-    assert verdicts_match is not None
-    verdicts_block = verdicts_match.group(0)
-    assert verdicts_block.count('<button type="button" class="bt-rob-verdict-card"') == 4
-    assert 'role="button"' not in verdicts_block
-
-    # 3. Robustness role="tab" buttons use aria-selected + aria-controls without aria-pressed
-    tabs_match = re.search(r'<div id="bt-rob-tabs".*?</div>', html, re.S)
     assert tabs_match is not None
     tabs_block = tabs_match.group(0)
     assert "aria-pressed" not in tabs_block
+    assert 'role="button"' not in tabs_block
+    assert tabs_block.count('class="bt-rob-verdict-card') == 4
     assert tabs_block.count('role="tab"') == 4
     assert tabs_block.count("aria-controls=") == 4
+
+    # 3. Phase 4 retired IDs stay absent & new Settings Gearbox / Screener defaults exist
+    for retired_id in (
+        "editorial-banner-slot",
+        "panel-visibility-controls",
+        "watchlist-load-bar",
+        "bt-rob-run-all-btn",
+        "bt-rob-verdicts",
+        "filter-dte",
+        "filter-right",
+    ):
+        assert f'id="{retired_id}"' not in html, f"Retired element id still in HTML: {retired_id}"
+    assert 'id="settings-gear-btn"' in html
+    assert 'id="settings-drawer"' in html
+    assert 'data-workspace-mode="screener"' in html
+    assert 'data-show-kpi-strip="false"' in html
+    assert "?v=20261206a" in html
 
     # 4. Robustness tabpanels link back via aria-labelledby
     for pane_id, tab_id in (
@@ -267,3 +316,34 @@ def test_robustness_and_cadence_accessibility_markup() -> None:
         assert (
             f'id="{pane_id}" class="bt-rob-pane" role="tabpanel" aria-labelledby="{tab_id}"' in html
         )
+
+
+def test_no_js_circular_imports() -> None:
+    """Dashboard ES modules must form a strict DAG with zero circular imports."""
+    import_re = re.compile(r'from\s+["\']\./([^"\']+\.js)["\']')
+    graph: dict[str, set[str]] = {
+        p.name: set(import_re.findall(p.read_text(encoding="utf-8")))
+        for p in sorted(JS_DIR.glob("*.js"))
+    }
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    cycles: list[list[str]] = []
+
+    def _dfs(node: str, stack: list[str]) -> None:
+        visiting.add(node)
+        stack.append(node)
+        for dep in sorted(graph.get(node, ())):
+            if dep in visiting:
+                idx = stack.index(dep)
+                cycles.append([*stack[idx:], dep])
+            elif dep not in visited and dep in graph:
+                _dfs(dep, stack)
+        stack.pop()
+        visiting.remove(node)
+        visited.add(node)
+
+    for module in sorted(graph):
+        if module not in visited:
+            _dfs(module, [])
+
+    assert cycles == [], f"Circular ES-module imports detected: {cycles}"

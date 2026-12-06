@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import heapq
+from collections.abc import Mapping
+from typing import Any
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict
@@ -56,57 +57,58 @@ class ChainWallsReport(BaseModel):
     by_dte: list[DTEWallSummary]
 
 
-def _add_strike_totals(
-    totals_by_strike: dict[float, tuple[int, int]],
-    strike: float,
-    oi: int,
-    vol: int,
-) -> None:
-    cur = totals_by_strike.get(strike)
-    totals_by_strike[strike] = (oi, vol) if cur is None else (cur[0] + oi, cur[1] + vol)
-
-
-def _rank_strike_totals(
-    totals_by_strike: dict[float, tuple[int, int]],
+def _rank_walls_df(
+    totals_df: pl.DataFrame,
     *,
-    right: OptionRight,
+    group_cols: list[str],
     spot: float,
     basis: WallBasis,
     top_n: int,
-) -> list[WallLevel]:
-    """Rank strikes for one option side (`C` or `P`) and return top `top_n` walls."""
-    if not totals_by_strike:
-        return []
+) -> pl.DataFrame:
+    """Rank strikes per `group_cols` by `(-metric, -tie, +strike)` and keep top `top_n`."""
+    if totals_df.height == 0:
+        return totals_df.head(0)
 
-    is_oi = basis == "OPEN_INTEREST"
-    total_side_metric = sum(oi if is_oi else vol for oi, vol in totals_by_strike.values())
-    denom = float(max(total_side_metric, 1))
+    metric_col = "oi" if basis == "OPEN_INTEREST" else "vol"
+    tie_col = "vol" if basis == "OPEN_INTEREST" else "oi"
+    dist_expr = (
+        ((pl.col("strike") - spot) / spot) * 100.0 if spot > 0.0 else pl.lit(0.0, dtype=pl.Float64)
+    )
+    sort_cols = [*group_cols, metric_col, tie_col, "strike"]
+    sort_desc = [*([False] * len(group_cols)), True, True, False]
 
-    candidates: list[tuple[int, int, float, int, int, int]] = []
-    for strike_val, (oi_val, vol_val) in totals_by_strike.items():
-        metric_val = oi_val if is_oi else vol_val
-        if metric_val <= 0:
-            continue
-        tie_val = vol_val if is_oi else oi_val
-        candidates.append((-metric_val, -tie_val, strike_val, oi_val, vol_val, metric_val))
-    if not candidates:
-        return []
-
-    levels: list[WallLevel] = []
-    for _, _, strike_val, oi_val, vol_val, metric_val in heapq.nsmallest(top_n, candidates):
-        dist_pct = ((strike_val - spot) / spot) * 100.0 if spot > 0.0 else 0.0
-        levels.append(
-            WallLevel(
-                strike=strike_val,
-                right=right,
-                open_interest=oi_val,
-                volume=vol_val,
-                metric_value=metric_val,
-                distance_from_spot_pct=dist_pct,
-                concentration_ratio=float(metric_val) / denom,
-            )
+    return (
+        totals_df.with_columns(
+            pl.col(metric_col)
+            .sum()
+            .over(group_cols)
+            .clip(lower_bound=1)
+            .cast(pl.Float64)
+            .alias("_denom")
         )
-    return levels
+        .filter(pl.col(metric_col) > 0)
+        .sort(sort_cols, descending=sort_desc)
+        .with_columns(pl.int_range(pl.len()).over(group_cols).alias("_rank"))
+        .filter(pl.col("_rank") < top_n)
+        .with_columns(
+            pl.col(metric_col).alias("metric_value"),
+            dist_expr.alias("distance_from_spot_pct"),
+            (pl.col(metric_col).cast(pl.Float64) / pl.col("_denom")).alias("concentration_ratio"),
+        )
+    )
+
+
+def _wall_from_row(row: Mapping[str, Any]) -> WallLevel:
+    right_val: OptionRight = "C" if str(row["right"]) == "C" else "P"
+    return WallLevel(
+        strike=float(row["strike"]),
+        right=right_val,
+        open_interest=int(row["oi"]),
+        volume=int(row["vol"]),
+        metric_value=int(row["metric_value"]),
+        distance_from_spot_pct=float(row["distance_from_spot_pct"]),
+        concentration_ratio=float(row["concentration_ratio"]),
+    )
 
 
 def compute_walls(df: pl.DataFrame, top_n: int = 3) -> ChainWallsReport:
@@ -142,55 +144,79 @@ def compute_walls(df: pl.DataFrame, top_n: int = 3) -> ChainWallsReport:
         pl.col("volume").fill_null(0).cast(pl.Int64),
     )
 
-    agg_calls: dict[float, tuple[int, int]] = {}
-    agg_puts: dict[float, tuple[int, int]] = {}
-    dte_groups: dict[
-        tuple[int, str],
-        tuple[dict[float, tuple[int, int]], dict[float, tuple[int, int]]],
-    ] = {}
+    dte_keys = [
+        (int(dte_raw), str(exp_raw))
+        for dte_raw, exp_raw in (
+            projected.select(["dte", "expiry"]).unique().sort(["dte", "expiry"]).iter_rows()
+        )
+    ]
+
+    per_dte_cp = (
+        projected.filter(pl.col("right").is_in(["C", "P"]))
+        .group_by(["dte", "expiry", "right", "strike"])
+        .agg(
+            pl.col("open_interest").sum().alias("oi"),
+            pl.col("volume").sum().alias("vol"),
+        )
+    )
+
     total_call_oi = 0
     total_put_oi = 0
     total_call_volume = 0
     total_put_volume = 0
-
-    for dte_raw, expiry_raw, right_raw, strike_raw, oi_raw, vol_raw in projected.iter_rows():
-        key = (int(dte_raw), str(expiry_raw))
-        group = dte_groups.get(key)
-        if group is None:
-            group = ({}, {})
-            dte_groups[key] = group
-        strike_val = float(strike_raw)
-        oi_val = int(oi_raw)
-        vol_val = int(vol_raw)
+    for right_raw, oi_raw, vol_raw in (
+        per_dte_cp.group_by("right")
+        .agg(pl.col("oi").sum().alias("oi"), pl.col("vol").sum().alias("vol"))
+        .iter_rows()
+    ):
         if right_raw == "C":
-            total_call_oi += oi_val
-            total_call_volume += vol_val
-            _add_strike_totals(agg_calls, strike_val, oi_val, vol_val)
-            _add_strike_totals(group[0], strike_val, oi_val, vol_val)
+            total_call_oi = int(oi_raw)
+            total_call_volume = int(vol_raw)
         elif right_raw == "P":
-            total_put_oi += oi_val
-            total_put_volume += vol_val
-            _add_strike_totals(agg_puts, strike_val, oi_val, vol_val)
-            _add_strike_totals(group[1], strike_val, oi_val, vol_val)
+            total_put_oi = int(oi_raw)
+            total_put_volume = int(vol_raw)
 
     primary_basis: WallBasis = "OPEN_INTEREST" if (total_call_oi + total_put_oi) > 0 else "VOLUME"
 
-    agg_call_walls = _rank_strike_totals(
-        agg_calls, right="C", spot=spot, basis=primary_basis, top_n=top_n
+    agg_totals = per_dte_cp.group_by(["right", "strike"]).agg(
+        pl.col("oi").sum().alias("oi"),
+        pl.col("vol").sum().alias("vol"),
     )
-    agg_put_walls = _rank_strike_totals(
-        agg_puts, right="P", spot=spot, basis=primary_basis, top_n=top_n
+    agg_ranked = _rank_walls_df(
+        agg_totals, group_cols=["right"], spot=spot, basis=primary_basis, top_n=top_n
     )
+    agg_call_walls: list[WallLevel] = []
+    agg_put_walls: list[WallLevel] = []
+    for row in agg_ranked.iter_rows(named=True):
+        wall = _wall_from_row(row)
+        if wall.right == "C":
+            agg_call_walls.append(wall)
+        else:
+            agg_put_walls.append(wall)
+
+    dte_ranked = _rank_walls_df(
+        per_dte_cp,
+        group_cols=["dte", "expiry", "right"],
+        spot=spot,
+        basis=primary_basis,
+        top_n=top_n,
+    )
+    dte_walls_map: dict[tuple[int, str], tuple[list[WallLevel], list[WallLevel]]] = {}
+    for row in dte_ranked.iter_rows(named=True):
+        key = (int(row["dte"]), str(row["expiry"]))
+        pair = dte_walls_map.get(key)
+        if pair is None:
+            pair = ([], [])
+            dte_walls_map[key] = pair
+        wall = _wall_from_row(row)
+        if wall.right == "C":
+            pair[0].append(wall)
+        else:
+            pair[1].append(wall)
 
     by_dte: list[DTEWallSummary] = []
-    for dte_int, expiry_str in sorted(dte_groups):
-        c_map, p_map = dte_groups[(dte_int, expiry_str)]
-        dte_call_walls = _rank_strike_totals(
-            c_map, right="C", spot=spot, basis=primary_basis, top_n=top_n
-        )
-        dte_put_walls = _rank_strike_totals(
-            p_map, right="P", spot=spot, basis=primary_basis, top_n=top_n
-        )
+    for dte_int, expiry_str in dte_keys:
+        dte_call_walls, dte_put_walls = dte_walls_map.get((dte_int, expiry_str), ([], []))
         by_dte.append(
             DTEWallSummary(
                 expiry=expiry_str,

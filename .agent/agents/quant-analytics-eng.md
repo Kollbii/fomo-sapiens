@@ -14,9 +14,16 @@ owns:
   - src/analytics/
   - tests/unit/test_bsm_and_analytics.py
   - tests/unit/test_strategies.py
+  - tests/unit/test_screener_search.py
+  - tests/unit/_ledger_test_helpers.py
   - tests/unit/test_ledger_analytics.py
+  - tests/unit/test_ledger_classifier_and_rolls.py
+  - tests/unit/test_ledger_assignments_and_stock.py
+  - tests/unit/test_ledger_open_positions.py
   - tests/unit/test_backtest_pricing.py
   - tests/unit/test_backtest_engine.py
+  - tests/unit/test_backtest_fast_cache.py
+  - tests/unit/test_backtest_robustness.py
 reads:
   - docs/DATA_SCHEMA.md (sections 2, 5, and 6 columns only)
   - docs/ARCHITECTURE.md (section 4 only)
@@ -29,7 +36,8 @@ reads:
   - src/storage/backtest_store.py
   - src/analytics/
 forbidden:
-  - src/broker/ (it imports bsm_greeks, solve_implied_volatility, compute_walls, ChainWallsReport, WallBasis — keep those signatures stable)
+  - src/services/ (it imports bsm_greeks, solve_implied_volatility, compute_walls, ChainWallsReport, WallBasis and injects fallback/anchors into src/broker/ — keep those signatures stable)
+  - src/broker/
   - src/core/security.py
   - src/web/ (it consumes the Pydantic report models — additive changes only, unless coordinated)
   - docs/UI_UX_GUIDELINES.md (do not read)
@@ -56,7 +64,7 @@ silent: the UI renders them confidently. Correctness first, then vectorization, 
 - `anomalies.py`: `volume > open_interest` (OI > 0) with `vol_oi_ratio`; `(expiry, right)` Volume Z-score `>= zscore_threshold` (default `2.0`). Guard `std == 0` / single row.
 - `term_greeks.py`: align Calls/Puts by strike across all weekly expirations in `[dte_min, dte_max]` (no fixed buckets); per-expiry `atm_strike`, `atm_iv`.
 
-## 4. Strategy Lab (`strategies/`: `models`, `chain`, `builders`, `engine`)
+## 4. Strategy Lab (`strategies/`: `models`, `chain`, `builders`, `engine`, `repick`)
 - Presets `BULL_PUT_SPREAD`, `BULL_CALL_SPREAD`, `DIAGONAL_SPREAD`, `IRON_CONDOR`, `BEAR_CALL_SPREAD`, `BEAR_PUT_SPREAD`, plus `CUSTOM`. Wall-anchored auto-builder must only pick strikes that exist in the frame. Risk metrics include EV/risk (`expected_return_on_risk_pct`) and `nearest_breakeven_distance_pct`; `strategies/repick.py` holds the pure metrics-only `repick_strategy_legs` helper (±1 strike per leg).
 - Pricing `Mid` / `Natural` / slippage / limit ladder; risk `max_profit`, `max_loss`, `max_loss_unbounded` (naked short calls => unbounded, never a finite number), RoR, breakevens, log-normal POP, `±1σ` move `S * IV_atm * sqrt(DTE/365)`; net Greeks x qty x 100.
 - Payoff curves `T+0`, midpoint, expiration, simulated `T+n` with `ΔIV`; diagonals price the far leg with remaining time at near expiry.
@@ -67,10 +75,12 @@ silent: the UI renders them confidently. Correctness first, then vectorization, 
 - `rolls.py`: FIFO option/stock lot matching (never creating phantom opening lots for pre-window orphan closes), assignment/expiration/exercise handling, simultaneous + sequential roll stitching within `roll_max_gap_hours` (`24.0h`), and assignment stock-realization linkage.
 - `engine.py`: keeps `realized` (ex-fee P&L, net option premium, sidecar `fees`, daily curve) strictly separate from `open_mtm` (`LIVE_GATEWAY` -> `FLEX_MARK` -> `NONE` unrealized MTM) and honors `include_stock_gain`.
 
-## 4b. Daily-Bar Backtest Engine (`backtest/`: `models`, `context`, `pricing`, `rules`, `metrics`, `engine`)
+## 4b. Daily-Bar Backtest & Robustness Suite (`backtest/`: `models`, `context`, `fast_cache`, `pricing`, `rules`, `metrics`, `engine`, `robustness_models`, `cohorts`, `sensitivity`, `walk_forward`, `monte_carlo`, `robustness`)
 - Pure, clock-free daily simulation over pre-loaded `DailyChainBar` sequences (`backtest_store.py`, `core/calendar.py`); zero file/network I/O.
+- `fast_cache.py` pre-indexes daily chain bars for rapid cohort, sensitivity, and walk-forward grid sweeps.
 - `pricing.py`: runs `BSMFallbackEngine` strictly on contract-filtered rows (`enrich_filtered_greeks`) and checks canonical chain bars before `bar.tracked_df` fallback quotes across `PriceBasis` and `ClosePriceMode`.
 - `rules.py` & `engine.py`: process bar `i` exits strictly before bar `i` entries in deterministic priority (`EXPIRY_SETTLED` past `expiry_settlement_cutoff_utc` with `$0` closing commission -> missing-price hold -> `EXIT_DTE` -> `PROFIT_TARGET` -> `STOP_LOSS` against `TpSlBasis`).
+- `robustness.py` orchestrates `cohorts.py` (rolling/weekday cohorts), `sensitivity.py` (2D grid + DSR), `walk_forward.py` (purged/fixed WFO), and `monte_carlo.py` (stationary block bootstrap + slippage stress).
 
 ## 5. Testing
 - Validate against closed-form references (e.g. S=K=100, T=1, r=0.05, σ=0.2 → call ≈ 10.4506, put ≈ 5.5735) and put-call parity; round-trip IV(price(σ)) ≈ σ within `1e-4`.

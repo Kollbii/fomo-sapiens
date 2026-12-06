@@ -8,6 +8,11 @@ profile: deep-reasoning
 color: orange
 tools: [read, bash, grep, glob]
 owns: []
+reads:
+  - src/
+  - tests/fixtures/
+  - docs/ARCHITECTURE.md
+  - docs/CODING_STANDARDS.md
 forbidden:
   - Editing, creating, or deleting application, test, or doc files (strictly read-only auditor)
   - Recommending optimizations without measured baseline timings, counts, or profiler evidence

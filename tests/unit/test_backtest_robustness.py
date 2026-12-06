@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -26,20 +27,19 @@ from src.analytics.backtest import (
     run_sensitivity_grid,
     run_walk_forward_analysis,
 )
-from src.analytics.bsm_fallback import DAYS_PER_YEAR, DEFAULT_RISK_FREE_RATE, bsm_greeks, bsm_price
+from src.analytics.backtest.cohorts import compute_return_risk_ratios
+from src.analytics.backtest.models import EquityCurvePoint
+from src.analytics.backtest.sensitivity import (
+    _nearest_index,
+    _param_update_dict,
+    apply_sensitivity_params,
+)
+from src.analytics.backtest.walk_forward import _append_stitched_returns
 from src.core.exceptions import BacktestValidationError
 from src.storage.backtest_store import DailyChainBar
-from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight, SnapshotMeta
-
-
-def _trading_days(start: date, count: int) -> list[date]:
-    days: list[date] = []
-    cur = start
-    while len(days) < count:
-        if cur.weekday() < 5:
-            days.append(cur)
-        cur += timedelta(days=1)
-    return days
+from src.storage.schema import SnapshotMeta
+from tests.support.factories import make_chain_df
+from tests.support.factories import trading_days as _trading_days
 
 
 def _make_chain_df(
@@ -54,68 +54,21 @@ def _make_chain_df(
     spread_half: float = 0.05,
     put_quote_bias: float = 0.0,
 ) -> pl.DataFrame:
-    rows: list[dict[str, Any]] = []
-    conid = 40_000
-    ts_str = ts_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    for expiry, dte in expiries:
-        t_years = max(float(dte), 0.5) / DAYS_PER_YEAR
-        for strike in strikes:
-            for right in ("C", "P"):
-                right_lit: OptionRight = "C" if right == "C" else "P"
-                conid += 1
-                s_arr = np.array([spot], dtype=np.float64)
-                k_arr = np.array([strike], dtype=np.float64)
-                t_arr = np.array([t_years], dtype=np.float64)
-                iv_arr = np.array([iv], dtype=np.float64)
-                c_arr = np.array([right_lit == "C"], dtype=np.bool_)
-                theo = float(
-                    bsm_price(s_arr, k_arr, t_arr, DEFAULT_RISK_FREE_RATE, iv_arr, c_arr)[0]
-                )
-                if right_lit == "P":
-                    theo = max(0.10, theo + put_quote_bias)
-                d_arr, g_arr, th_arr, v_arr = bsm_greeks(
-                    s_arr, k_arr, t_arr, DEFAULT_RISK_FREE_RATE, iv_arr, c_arr
-                )
-                bid = round(max(0.05, theo - spread_half), 2)
-                ask = round(max(0.10, theo + spread_half), 2)
-                mid = round((bid + ask) / 2.0, 2)
-                oi = 800
-                if (right_lit == "P" and abs(strike - 95.0) < 0.01) or (
-                    right_lit == "C" and abs(strike - 105.0) < 0.01
-                ):
-                    oi = 12_000
-                rows.append(
-                    {
-                        "snapshot_id": snapshot_id,
-                        "snapshot_ts_utc": ts_str,
-                        "market_date": market_date,
-                        "market_data_type": 3,
-                        "underlying": "NVDA",
-                        "underlying_conid": 4815,
-                        "underlying_price": spot,
-                        "option_conid": conid,
-                        "expiry": expiry,
-                        "dte": dte,
-                        "strike": strike,
-                        "moneyness_pct": round((strike - spot) / spot * 100.0, 4),
-                        "right": right_lit,
-                        "bid": bid,
-                        "ask": ask,
-                        "mid": mid,
-                        "last": mid,
-                        "close": round(max(0.05, mid - 0.03), 2),
-                        "mark_price": mid,
-                        "volume": 250,
-                        "open_interest": oi,
-                        "iv": iv,
-                        "delta": float(d_arr[0]),
-                        "gamma": float(g_arr[0]),
-                        "theta": float(th_arr[0]),
-                        "vega": float(v_arr[0]),
-                        "greeks_source": "IBKR_MODEL",
-                    }
-                )
-    return pl.DataFrame(rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
+    return make_chain_df(
+        snapshot_id=snapshot_id,
+        ts_utc=ts_utc,
+        market_date=market_date,
+        spot=spot,
+        strikes=strikes,
+        expiries=expiries,
+        iv=iv,
+        spread_half=spread_half,
+        put_quote_bias=put_quote_bias,
+        conid_base=40_000,
+        volume=250,
+        wall_oi_95_105=(12_000, 12_000),
+        close_offset=0.03,
+    )
 
 
 def _build_bars(
@@ -707,3 +660,62 @@ def test_stateful_cohorts_negative_equity_caps_returns_and_propagates_flag() -> 
     assert out.daily_returns[depleted_indices[0]] == pytest.approx(-0.9999)
     for idx in depleted_indices[1:]:
         assert out.daily_returns[idx] == pytest.approx(0.0)
+
+
+def test_sensitivity_validation_guards() -> None:
+    cfg = BacktestConfig(strategy_kind="BULL_PUT_SPREAD")
+    with pytest.raises(BacktestValidationError, match="Unknown sensitivity axis parameter"):
+        apply_sensitivity_params(cfg, {"not_a_param": 10.0})
+
+    with pytest.raises(BacktestValidationError, match="Unsupported sensitivity axis parameter"):
+        _param_update_dict("not_a_param", 10.0)  # type: ignore[arg-type]
+
+    with pytest.raises(BacktestValidationError, match="Numeric value required"):
+        _nearest_index("profit_target_pct", ["bad"], 50.0)
+    with pytest.raises(BacktestValidationError, match="Numeric value required"):
+        _nearest_index("profit_target_pct", [25.0, 50.0], "bad")
+
+
+def test_cohorts_annualized_metrics_clamps_extreme_gross_factor() -> None:
+    sharpe, sortino, calmar = compute_return_risk_ratios(
+        np.array([5.0], dtype=np.float64),
+        total_return_pct=5000.0,
+        max_drawdown_pct=10.0,
+    )
+    assert sharpe is None
+    assert sortino is None
+    assert calmar is not None
+    assert math.isfinite(calmar)
+
+
+def test_monte_carlo_clips_extreme_cumulative_log_returns() -> None:
+    daily_returns = np.array([5.0] * 10, dtype=np.float64)
+    closed_pnls = np.array([500.0] * 5, dtype=np.float64)
+    mc = run_monte_carlo_analysis(
+        daily_returns,
+        closed_pnls,
+        initial_capital=10_000.0,
+        mc_config=MonteCarloConfig(num_paths=200, horizon_bars=504, block_size=5, seed=42),
+    )
+    assert math.isfinite(mc.terminal_return_p50_pct)
+    assert math.isfinite(mc.terminal_return_p95_pct)
+    assert all(math.isfinite(v) for v in mc.fan_series.p95)
+
+
+def test_walk_forward_stitched_returns_sanitizes_non_finite_values() -> None:
+    bars = _build_bars(4)
+    cache = FastBarCache.from_bars(bars)
+    curve: list[EquityCurvePoint] = []
+    state = [10_000.0, 10_000.0, 0.0, 10_000.0]
+    _append_stitched_returns(
+        curve,
+        cache,
+        np.array([math.nan, math.inf, -math.inf, 0.05], dtype=np.float64),
+        state,
+    )
+    assert len(curve) == 4
+    assert curve[0].equity_dollars == pytest.approx(10_000.0)
+    assert curve[1].equity_dollars == pytest.approx(10_000.0)
+    assert curve[2].equity_dollars == pytest.approx(10_000.0)
+    assert curve[3].equity_dollars == pytest.approx(10_500.0)
+    assert all(math.isfinite(pt.equity_dollars) for pt in curve)

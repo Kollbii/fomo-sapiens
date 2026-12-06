@@ -38,24 +38,28 @@ import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final
 
 import polars as pl
 
 from src.analytics.strategies import (
+    DeskScoreBreakdown,
     EvaluatedLeg,
     PositionGreeks,
     PresetStrategyKind,
     RepickKeepReason,
+    ScreenerRankBy,
     StrategyCandidateFilters,
     StrategyLegInput,
     StrategyPricing,
     StrategyRepickResult,
     StrategyRiskMetrics,
+    compute_desk_score,
     repick_strategy_legs,
     repick_window_strikes,
 )
+from src.broker._stream_utils import quote_signature
 from src.broker.client import market_data_type_label
 from src.broker.corridor import CorridorContractSpec, CorridorQuoteRow, strategy_leg_spec_from_row
 from src.broker.live_legs import (
@@ -78,6 +82,7 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
     StorageSchemaError,
 )
+from src.core.time_utils import utc_now_iso as _utc_iso
 from src.services._concurrency import BlockingRunner
 from src.services.corridor import QuoteKey, chain_quote_key, overlay_live_quotes
 from src.services.schemas import (
@@ -100,6 +105,7 @@ from src.services.screener import (
     format_legs_label,
     leg_inputs,
     min_leg_open_interest,
+    min_leg_volume,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,11 +139,6 @@ def screener_stop_notice(lines: int, context: str) -> str:
         f"Stopped the live Best Option screener stream ({lines} line(s)) {context} to stay "
         "within IBKR's 100-line ceiling."
     )
-
-
-def _utc_iso(now: datetime) -> str:
-    aware = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
-    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ------------------------------------------------------------------ internal state
@@ -245,6 +246,9 @@ class _LiveStream:
     def active(self) -> bool:
         return not self.closed and self.stop_reason is None
 
+    def is_stopped(self) -> bool:
+        return self.stop_reason is not None
+
     def current_spec(self) -> LiveLegsSpec:
         """The leg stream's `spec_source`: the latest allocation (remembered as handed out)."""
         self.handed_version = self.desired.version
@@ -265,6 +269,8 @@ class _RepickJob:
     legs: tuple[StrategyLegInput, ...]
     windows: tuple[tuple[float, ...], ...]
     filters: StrategyCandidateFilters
+    rank_by: ScreenerRankBy
+    stock_shares: int
     signature: tuple[Any, ...]
 
 
@@ -276,21 +282,7 @@ class _TickerTick:
 
 
 def _quote_signature(q: CorridorQuoteRow) -> tuple[Any, ...]:
-    return (
-        q.bid,
-        q.ask,
-        q.mid,
-        q.last,
-        q.close,
-        q.volume,
-        q.open_interest,
-        q.iv,
-        q.delta,
-        q.gamma,
-        q.theta,
-        q.vega,
-        q.greeks_source,
-    )
+    return quote_signature(q, include_extended=True)
 
 
 def _run_repicks(
@@ -317,6 +309,8 @@ def _run_repicks(
                 filters=job.filters,
                 qty_multiplier=1,
                 risk_free_rate=risk_free_rate,
+                rank_by=job.rank_by,
+                stock_shares=job.stock_shares,
             )
         except Exception:
             logger.exception("live screener: re-pick failed for %s", job.row_id)
@@ -585,16 +579,16 @@ class ScreenerLiveService:
         try:
             if self._is_busy():
                 raise ScreenerLiveBusyError(SCREENER_LIVE_BUSY_MESSAGE)
-            if stream.stop_reason is None:
+            if not stream.is_stopped():
                 async for legs_frame in legs_stream:
                     frame = await self._live_frame(stream, legs_frame, sequence + 1)
-                    if stream.stop_reason is not None:
+                    if stream.is_stopped():
                         break  # stopped while re-picking: no live frame after the stop
                     sequence += 1
                     yield frame
                     if max_frames is not None and sequence >= max_frames:
                         return
-            if stream.stop_reason is not None:
+            if stream.is_stopped():
                 yield self._stopped_frame(stream, sequence + 1)
         finally:
             stream.closed = True
@@ -754,6 +748,8 @@ class ScreenerLiveService:
                     legs=state.legs,
                     windows=windows,
                     filters=candidate_filters_for(state.slot.kind, stream.params),
+                    rank_by=stream.params.rank_by,
+                    stock_shares=state.slot.row.stock_shares,
                     signature=signature,
                 )
             )
@@ -987,6 +983,16 @@ def _live_row(
     keep_reason: RepickKeepReason | None = None,
     passes_filters: bool | None = None,
 ) -> ScreenerLiveRow:
+    desk_score: DeskScoreBreakdown | None = None
+    if values.pricing is not None and values.risk is not None and values.net_greeks is not None:
+        desk_score = compute_desk_score(
+            values.pricing,
+            values.risk,
+            values.legs,
+            values.net_greeks,
+            primary_call_wall=slot.row.primary_call_wall,
+            primary_put_wall=slot.row.primary_put_wall,
+        )
     return ScreenerLiveRow(
         row_id=slot.row.row_id,
         ticker=slot.row.ticker,
@@ -1002,4 +1008,7 @@ def _live_row(
         risk=values.risk,
         net_greeks=values.net_greeks,
         min_leg_open_interest=min_leg_open_interest(values.legs),
+        min_leg_volume=min_leg_volume(values.legs),
+        desk_score=desk_score,
+        stock_shares=slot.row.stock_shares,
     )

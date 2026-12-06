@@ -12,80 +12,13 @@ import pytest
 from ib_async import CommissionReport, Contract, Execution, ExecutionFilter, Fill, Position
 
 from src.broker.client import IBKRBrokerClient
+from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.broker.ledger_sync import fetch_gateway_ledger, refresh_open_option_marks
 from src.core.config import IBKRSettings, LedgerSettings, Settings
-from src.core.exceptions import ConfigurationError, PacingViolationError
+from src.core.exceptions import ConfigurationError, GatewayConnectionError, PacingViolationError
 from src.storage.ledger_schema import LedgerPositionRow
 from tests.support.aio import noop_sleep, run_coro
-from tests.support.ib_fakes import FakeEvent
-
-
-class _FakeLedgerIB:
-    """Deterministic `ib_async.IB` mock for executions, positions, and mark-price ticks."""
-
-    def __init__(self) -> None:
-        self._connected = False
-        self.errorEvent = FakeEvent()
-        self.wrapper = SimpleNamespace(clientId=0)
-        self.market_data_types: list[int] = []
-        self.exec_filters: list[Any] = []
-        self.positions_calls = 0
-        self.fills_opt: list[Any] = []
-        self.fills_stk: list[Any] = []
-        self.fills_other: list[Any] = []
-        self.positions_result: list[Any] = []
-        self.subscribed: list[tuple[Any, str, bool, bool]] = []
-        self.cancelled: list[Any] = []
-        self.ticker_factory: Any = None
-
-        async def _connect_async(host: str, port: int, client_id: int, timeout_sec: float) -> None:
-            self._connected = True
-
-        self.client = SimpleNamespace(connectAsync=_connect_async)
-
-    def isConnected(self) -> bool:  # noqa: N802
-        return self._connected
-
-    def disconnect(self) -> None:
-        self._connected = False
-
-    def reqMarketDataType(self, data_type: int) -> None:  # noqa: N802
-        self.market_data_types.append(data_type)
-
-    async def reqExecutionsAsync(self, execFilter: Any = None) -> list[Any]:  # noqa: N802, N803
-        self.exec_filters.append(execFilter)
-        sec_type = getattr(execFilter, "secType", "") if execFilter is not None else ""
-        if sec_type == "OPT":
-            return [*self.fills_opt, *self.fills_other]
-        if sec_type == "STK":
-            return list(self.fills_stk)
-        return [*self.fills_opt, *self.fills_stk, *self.fills_other]
-
-    async def reqPositionsAsync(self) -> list[Any]:  # noqa: N802
-        self.positions_calls += 1
-        return list(self.positions_result)
-
-    def reqMktData(  # noqa: N802
-        self,
-        contract: Any,
-        genericTickList: str = "",  # noqa: N803
-        snapshot: bool = False,
-        regulatorySnapshot: bool = False,  # noqa: N803
-    ) -> Any:
-        self.subscribed.append((contract, genericTickList, snapshot, regulatorySnapshot))
-        if self.ticker_factory is not None:
-            return self.ticker_factory(contract, self.market_data_types)
-        return SimpleNamespace(
-            contract=contract,
-            bid=4.8,
-            ask=5.0,
-            last=4.9,
-            close=4.85,
-            marketDataType=self.market_data_types[-1] if self.market_data_types else 3,
-        )
-
-    def cancelMktData(self, contract: Any) -> None:  # noqa: N802
-        self.cancelled.append(contract)
+from tests.support.ib_fakes import FakeLedgerIB
 
 
 def _settings(*, enabled: bool = True, mode: str = "DELAYED") -> Settings:
@@ -105,7 +38,7 @@ def _settings(*, enabled: bool = True, mode: str = "DELAYED") -> Settings:
 
 
 def test_fetch_gateway_ledger_requires_opt_in() -> None:
-    fake_ib = _FakeLedgerIB()
+    fake_ib = FakeLedgerIB()
     broker = IBKRBrokerClient(_settings(enabled=False), ib_factory=lambda: fake_ib)
     with pytest.raises(ConfigurationError, match="ENABLE_GATEWAY_LEDGER_SYNC"):
         run_coro(fetch_gateway_ledger(broker))
@@ -115,7 +48,7 @@ def test_fetch_gateway_ledger_requires_opt_in() -> None:
 
 
 def test_fetch_gateway_ledger_filters_opt_stk_and_strips_account() -> None:
-    fake_ib = _FakeLedgerIB()
+    fake_ib = FakeLedgerIB()
     ts = datetime(2026, 11, 12, 15, 30, 0, tzinfo=UTC)
 
     opt_c = Contract(
@@ -234,7 +167,7 @@ def test_fetch_gateway_ledger_filters_opt_stk_and_strips_account() -> None:
 
 
 def test_fetch_gateway_ledger_recovers_cached_commission_on_repeat_sync() -> None:
-    fake_ib = _FakeLedgerIB()
+    fake_ib = FakeLedgerIB()
     ts = datetime(2026, 11, 12, 15, 30, 0, tzinfo=UTC)
 
     opt_c = Contract(
@@ -365,7 +298,7 @@ def _make_pos(conid: int | None, idx: int = 1) -> LedgerPositionRow:
 
 
 def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
-    fake_ib = _FakeLedgerIB()
+    fake_ib = FakeLedgerIB()
     broker = IBKRBrokerClient(_settings(enabled=True, mode="DELAYED"), ib_factory=lambda: fake_ib)
 
     # Hard cap > 60 raises PacingViolationError
@@ -388,10 +321,10 @@ def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
     assert len(fake_ib.subscribed) == 60
     assert len(fake_ib.cancelled) == 60
     assert all(args[1:] == ("", False, False) for args in fake_ib.subscribed)
-    assert sleeps.count(0.01) >= 2  # yielded every 20 subscriptions & cancellations
+    assert sleeps.count(PAGE_PACING_PAUSE_SEC) == 4  # 2 subscribe + 2 cancel bursts (every 20)
 
     # Type 3 -> 4 fallback when Type 3 quotes are empty
-    fake_ib2 = _FakeLedgerIB()
+    fake_ib2 = FakeLedgerIB()
 
     def fallback_factory(contract: Any, md_types: list[int]) -> Any:
         if md_types[-1] == 3:
@@ -407,7 +340,7 @@ def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
     assert len(fake_ib2.subscribed) == len(fake_ib2.cancelled) == 2
 
     # LIVE 10089 missing subscription cascades to Type 3 Delayed and still cancels 100%
-    fake_ib_live = _FakeLedgerIB()
+    fake_ib_live = FakeLedgerIB()
     broker_live = IBKRBrokerClient(
         _settings(enabled=True, mode="LIVE"), ib_factory=lambda: fake_ib_live
     )
@@ -427,7 +360,7 @@ def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
     assert len(fake_ib_live.subscribed) == len(fake_ib_live.cancelled) == 2
 
     # Exception mid-collection STILL cancels all already-subscribed contracts in finally
-    fake_ib3 = _FakeLedgerIB()
+    fake_ib3 = FakeLedgerIB()
     sub_count = 0
 
     def exploding_factory(contract: Any, md_types: list[int]) -> Any:
@@ -448,7 +381,7 @@ def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
     assert len(fake_ib3.cancelled) == 2
 
     # Exception during poll_until (after all 3 subscribed) STILL cancels 100% of subscriptions
-    fake_ib4 = _FakeLedgerIB()
+    fake_ib4 = FakeLedgerIB()
     fake_ib4.ticker_factory = lambda contract, _md: SimpleNamespace(
         contract=contract, bid=-1.0, ask=-1.0
     )
@@ -472,7 +405,7 @@ def test_refresh_open_option_marks_bounds_yields_fallback_and_cancels() -> None:
 def test_refresh_open_option_marks_cancels_all_on_cancelled_error_and_double_fallback() -> None:
     # 1. With 25 (>20) contracts, CancelledError during poll AND during finally sleep STILL
     #    cancels 100% of all 25 contracts and propagates CancelledError cleanly.
-    fake_ib_cancel = _FakeLedgerIB()
+    fake_ib_cancel = FakeLedgerIB()
     fake_ib_cancel.ticker_factory = lambda contract, _md: SimpleNamespace(
         contract=contract, bid=-1.0, ask=-1.0
     )
@@ -497,7 +430,7 @@ def test_refresh_open_option_marks_cancels_all_on_cancelled_error_and_double_fal
     assert len(fake_ib_cancel.cancelled) == 25
 
     # 2. LIVE 1 -> 3 downgrade with >80% empty delayed ticks cascades 3 -> 4 on the same refresh
-    fake_ib_chain = _FakeLedgerIB()
+    fake_ib_chain = FakeLedgerIB()
     broker_chain = IBKRBrokerClient(
         _settings(enabled=True, mode="LIVE"), ib_factory=lambda: fake_ib_chain
     )
@@ -521,7 +454,7 @@ def test_refresh_open_option_marks_cancels_all_on_cancelled_error_and_double_fal
 
 
 def test_fetch_gateway_ledger_tags_overnight_assignments_exercises_and_expirations() -> None:
-    fake_ib = _FakeLedgerIB()
+    fake_ib = FakeLedgerIB()
     ts_assign = datetime(2026, 11, 20, 3, 37, 48, tzinfo=UTC)
     ts_ex_opt = datetime(2026, 11, 20, 4, 10, 0, tzinfo=UTC)
     ts_ex_stk = datetime(2026, 11, 20, 4, 10, 2, tzinfo=UTC)
@@ -691,3 +624,49 @@ def test_fetch_gateway_ledger_tags_overnight_assignments_exercises_and_expiratio
     assert len(execs_no_stk) == 1
     assert execs_no_stk[0].event_code == "ASSIGNED"
     assert execs_no_stk[0].open_close == "C"
+
+
+def test_refresh_open_option_marks_aborts_burst_and_poll_on_upstream_link_loss() -> None:
+    # 1. Upstream 2110 emitted during burst pacing sleep stops further reqMktData & cancels all.
+    fake_ib = FakeLedgerIB()
+    fake_ib.ticker_factory = lambda contract, _md: SimpleNamespace(
+        contract=contract, bid=2.0, ask=2.2
+    )
+    broker = IBKRBrokerClient(_settings(enabled=True, mode="DELAYED"), ib_factory=lambda: fake_ib)
+    positions_25 = [_make_pos(720000 + i, i + 1) for i in range(25)]
+    sleeps: list[float] = []
+
+    async def _drop_on_burst_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        if len(sleeps) == 1:
+            fake_ib.errorEvent.emit(-1, 2110, "Connectivity between IB and TWS has been lost", None)
+
+    with pytest.raises(GatewayConnectionError, match=r"ledger mark refresh.*2110"):
+        run_coro(refresh_open_option_marks(broker, positions_25, sleep=_drop_on_burst_sleep))
+    assert sleeps == [PAGE_PACING_PAUSE_SEC]
+    assert len(fake_ib.subscribed) == 20
+    assert len(fake_ib.cancelled) == 20
+
+    # 2. Upstream 2110 emitted during poll_until aborts polling early and still cancels 100%.
+    fake_ib2 = FakeLedgerIB()
+    fake_ib2.ticker_factory = lambda contract, _md: SimpleNamespace(
+        contract=contract, bid=-1.0, ask=-1.0
+    )
+    broker2 = IBKRBrokerClient(_settings(enabled=True, mode="DELAYED"), ib_factory=lambda: fake_ib2)
+    poll_sleeps = 0
+
+    async def _drop_on_poll(_sec: float) -> None:
+        nonlocal poll_sleeps
+        poll_sleeps += 1
+        if poll_sleeps == 1:
+            fake_ib2.errorEvent.emit(-1, 2110, "Connectivity broken", None)
+
+    with pytest.raises(GatewayConnectionError, match=r"ledger mark refresh.*2110"):
+        run_coro(
+            refresh_open_option_marks(
+                broker2, [_make_pos(730001, 1), _make_pos(730002, 2)], sleep=_drop_on_poll
+            )
+        )
+    assert poll_sleeps == 1
+    assert len(fake_ib2.subscribed) == 2
+    assert len(fake_ib2.cancelled) == 2

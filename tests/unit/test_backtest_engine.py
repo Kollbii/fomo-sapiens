@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import numpy as np
 import polars as pl
 import pytest
 
@@ -21,89 +20,20 @@ from src.analytics.backtest import (
     FLAG_SYNTHETIC_STOCK_ENTRY,
     FLAG_TRACKED_LEG_USED,
     BacktestConfig,
+    BacktestStrategyKind,
     BrokerFillAnchor,
     resolve_broker_leg_prices,
     run_single_trade_replay,
     run_systematic_backtest,
 )
-from src.analytics.bsm_fallback import DAYS_PER_YEAR, DEFAULT_RISK_FREE_RATE, bsm_greeks, bsm_price
-from src.analytics.strategies.models import PresetStrategyKind, StrategyLegInput
+from src.analytics.backtest.context import BarContext
+from src.analytics.backtest.fast_cache import FastBarCache
+from src.analytics.backtest.rules import select_short_option_candidate
+from src.analytics.strategies.models import StrategyLegInput
 from src.core.exceptions import BacktestValidationError, InvalidTickerError
 from src.storage.backtest_store import NO_USABLE_DAILY_SNAPSHOT, DailyChainBar
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight, SnapshotMeta, SpotSource
-
-
-def _make_chain_df(
-    *,
-    snapshot_id: str,
-    ts_utc: datetime,
-    market_date: str,
-    spot: float = 100.0,
-    strikes: tuple[float, ...] = (85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0),
-    expiries: tuple[tuple[str, int], ...] = (("2026-12-18", 38), ("2027-01-15", 66)),
-    iv: float = 0.35,
-    overrides: dict[tuple[str, float, OptionRight], dict[str, Any]] | None = None,
-) -> pl.DataFrame:
-    rows: list[dict[str, Any]] = []
-    conid = 20_000
-    ts_str = ts_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    day_d = date.fromisoformat(market_date)
-    for expiry, explicit_dte in expiries:
-        dte = (
-            explicit_dte if explicit_dte >= 0 else max(0, (date.fromisoformat(expiry) - day_d).days)
-        )
-        t_years = max(float(dte), 0.5) / DAYS_PER_YEAR
-        for strike in strikes:
-            for right in ("C", "P"):
-                right_lit: OptionRight = "C" if right == "C" else "P"
-                conid += 1
-                s_arr = np.array([spot], dtype=np.float64)
-                k_arr = np.array([strike], dtype=np.float64)
-                t_arr = np.array([t_years], dtype=np.float64)
-                iv_arr = np.array([iv], dtype=np.float64)
-                c_arr = np.array([right_lit == "C"], dtype=np.bool_)
-                theo = float(
-                    bsm_price(s_arr, k_arr, t_arr, DEFAULT_RISK_FREE_RATE, iv_arr, c_arr)[0]
-                )
-                d_arr, g_arr, th_arr, v_arr = bsm_greeks(
-                    s_arr, k_arr, t_arr, DEFAULT_RISK_FREE_RATE, iv_arr, c_arr
-                )
-                bid = round(max(0.05, theo - 0.05), 2)
-                ask = round(max(0.10, theo + 0.05), 2)
-                mid = round((bid + ask) / 2.0, 2)
-                row: dict[str, Any] = {
-                    "snapshot_id": snapshot_id,
-                    "snapshot_ts_utc": ts_str,
-                    "market_date": market_date,
-                    "market_data_type": 3,
-                    "underlying": "NVDA",
-                    "underlying_conid": 4815,
-                    "underlying_price": spot,
-                    "option_conid": conid,
-                    "expiry": expiry,
-                    "dte": dte,
-                    "strike": strike,
-                    "moneyness_pct": round((strike - spot) / spot * 100.0, 4),
-                    "right": right_lit,
-                    "bid": bid,
-                    "ask": ask,
-                    "mid": mid,
-                    "last": mid,
-                    "close": round(max(0.05, mid - 0.05), 2),
-                    "mark_price": mid,
-                    "volume": 150,
-                    "open_interest": 800,
-                    "iv": iv,
-                    "delta": float(d_arr[0]),
-                    "gamma": float(g_arr[0]),
-                    "theta": float(th_arr[0]),
-                    "vega": float(v_arr[0]),
-                    "greeks_source": "IBKR_MODEL",
-                }
-                if overrides and (expiry, strike, right_lit) in overrides:
-                    row.update(overrides[(expiry, strike, right_lit)])
-                rows.append(row)
-    return pl.DataFrame(rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
+from tests.support.factories import make_chain_df as _make_chain_df
 
 
 def _bar(
@@ -149,7 +79,7 @@ def _bar(
     "preset",
     ["BULL_PUT_SPREAD", "BULL_CALL_SPREAD", "DIAGONAL_SPREAD", "IRON_CONDOR"],
 )
-def test_all_four_presets_simulate_end_to_end(preset: PresetStrategyKind) -> None:
+def test_all_four_presets_simulate_end_to_end(preset: BacktestStrategyKind) -> None:
     d0 = datetime(2026, 11, 6, 20, 0, tzinfo=UTC)  # Friday
     d1 = datetime(2026, 11, 13, 20, 0, tzinfo=UTC)  # Next Friday
     exp_front = "2026-12-18"  # ~42 DTE from Nov 6
@@ -2242,3 +2172,49 @@ def test_covered_call_negative_equity_caps_drawdown_pct_and_flags_capital_deplet
     assert res.summary.max_drawdown_pct == pytest.approx(100.0)
     assert res.summary.max_drawdown_dollars == pytest.approx(pt2.drawdown_dollars)
     assert any("CAPITAL_DEPLETED" in note for note in res.notes)
+
+
+def test_select_short_option_candidate_handles_invalid_chain_from_fast_cache() -> None:
+    d0 = datetime(2026, 11, 6, 20, 0, tzinfo=UTC)
+    exp_front = "2026-12-18"
+    bad_df = _make_chain_df(
+        snapshot_id="bad0",
+        ts_utc=d0,
+        market_date="2026-11-06",
+        spot=100.0,
+        expiries=((exp_front, 42),),
+    ).with_columns(pl.lit(0.0).alias("underlying_price"))
+    bar = _bar("bad0", d0, "2026-11-06", bad_df, spot=0.0)
+    cache = FastBarCache.from_bars([bar])
+    cfg = BacktestConfig(strategy_kind="COVERED_CALL", target_dte_min=30, target_dte_max=60)
+    ctx = BarContext(
+        spot=100.0,
+        spot_source="LAST",
+        market_data_type=3,
+        quote_coverage=1.0,
+        flags=(),
+        bar_reliable=True,
+    )
+
+    entry, notes, skip_reason = select_short_option_candidate(
+        bar,
+        ctx,
+        cfg,
+        right="C",
+        fast_cache=cache,
+        bar_idx=0,
+    )
+    assert entry is None
+    assert skip_reason == "INVALID_CHAIN"
+    assert notes and "Invalid underlying_price" in notes[0]
+
+    with pytest.raises(BacktestValidationError, match="Invalid underlying_price"):
+        select_short_option_candidate(
+            bar,
+            ctx,
+            cfg,
+            right="C",
+            raise_on_error=True,
+            fast_cache=cache,
+            bar_idx=0,
+        )

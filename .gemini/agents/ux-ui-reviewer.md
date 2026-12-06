@@ -32,7 +32,7 @@ exact `path:line` references so `ui-frontend-eng` can fix them cleanly.
 4. Audit every item in §2 below. Cite `path:line`, violated rule, and exact remediation.
 
 ## 2. Golden UI/UX Checklist
-- **Canonical Components & Zero Dead Classes:** Cards use `<header class="panel-header">` + `.panel-title-stack` + `.panel-controls` (never `.panel-head` / `.panel-head-left` / `.panel-actions`). Buttons use `.btn`, `.btn-primary`, `.btn-sm`, `.btn-xs` (or `.wl-btn-small` in watchlist footer); badges use defined `.badge--*` classes; panel visibility pills use `.panel-toggle-pill` exclusively. Every CSS class used in HTML or JS has a real CSS rule.
+- **Canonical Components & Zero Dead Classes:** Cards use `<header class="panel-header">` + `.panel-title-stack` + `.panel-controls` (never `.panel-head` / `.panel-head-left` / `.panel-actions`). Buttons use `.btn`, `.btn-primary`, `.btn-sm`, `.btn-xs`, `.btn--network` (or `.wl-btn-small` in watchlist footer); badges use defined `.badge--*` classes; workspace navigation uses `.workspace-tab`. Every CSS class used in HTML or JS has a real CSS rule. (Runtime browser journeys & viewport layout checks belong to `qa-usability-eng`; `ux-ui-reviewer` audits static diff conformance.)
 - **Design Tokens Only (Dual Theme Parity):** Zero hex, `rgb()`, `rgba()`, or `hsl()` literals in `src/web/static/css/*.css` outside `tokens.css`. Every `var(--x)` without fallback exists in BOTH `html[data-theme="print"]` and `html[data-theme="terminal"]`, and `helpers.js` `themeVars()` fallbacks stay synchronized. Terminal primary CTA uses `--accent-primary` Cyan (`#38BDF8`), keeping `--accent-warn` Amber (`#F59E0B`) strictly for warnings/delayed/open flags.
 - **WCAG 2.1 AA Contrast & Keyboard Focus:** Foreground/surface combinations clear `>= 4.5:1` in both themes; every interactive element (`button`, `input`, `select`, segmented toggle, close icon, expand button, splitter) has a visible `:focus-visible` indicator using `--accent-focus`. Sortable column headers expose `aria-sort` and preserve focus during live updates.
 - **Typography Discipline (Pure Two-Voice Editorial Terminal) & Legibility:** Headlines and panel titles use `--font-editorial` (`Newsreader`); all interactive chrome (buttons, labels, toggle pills, segmented tabs), prose notices/rationales (`12px`), and financial data (`font-variant-numeric: tabular-nums`) use `--font-mono` (`JetBrains Mono`). Never use `var(--font-sans)` outside `.wl-logo__fallback` avatar monograms. Zero sub-`10px` CSS `font-size` outside `.wl-logo__fallback`.
@@ -73,7 +73,7 @@ Model `gemini-4-hydrogen`, thinking `thinkingLevel=MEDIUM`. Plan briefly (which 
 ## Shared Sub-Agent Protocol (all agents)
 
 **Hard invariants — never violate, never "temporarily" relax:**
-1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`). Never weaken `src/core/security.py`.
+1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`) — the sole scoped exception is `reqExecutionsAsync`/`reqPositionsAsync` inside `src/broker/ledger_sync.py` when `ENABLE_GATEWAY_LEDGER_SYNC=true` (dropping account IDs immediately). Never weaken `src/core/security.py`.
 2. Every user ticker passes `TickerValidator.validate()` before touching file paths or IBKR contracts.
 3. Never request an unfiltered chain: weekly `[dte_min, dte_max]` DTE + `range_pct` + `strike_step` filters, pages `<= 80`, corridor `<= 90` (`88` options + `1` spot = `89 <= 90`, keeping a 10-line buffer below IBKR's 100-line ceiling), every `reqMktData` paired with `cancelMktData` in `finally:`.
 4. Never block the event loop (`time.sleep`, sync sockets). Use `asyncio.sleep` and `*Async` ib-async calls.
@@ -94,5 +94,5 @@ Model `gemini-4-hydrogen`, thinking `thinkingLevel=MEDIUM`. Plan briefly (which 
     contracts_touched: <public functions / API routes / CSV columns / config keys / CSS ids changed, or "none">
     tests: <command + result>
     docs_impact: <which docs/*.md need sync, or "none">
-    next: <suggested next agent: doc-sync-auditor | safety-reviewer | qa-git-runner | <domain agent>>
+    next: <suggested next agent: doc-sync-auditor | safety-reviewer | ux-ui-reviewer | qa-usability-eng | refactoring-specialist | performance-optimizer | qa-git-runner | <domain agent>>
     notes: <blockers, assumptions, risks — 1-3 lines>

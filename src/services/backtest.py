@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -18,11 +17,13 @@ from src.analytics.backtest import (
     BacktestConfig,
     BacktestSimulationResult,
     BrokerFillAnchor,
-    FastBarCache,
     resolve_broker_leg_prices,
     run_robustness_suite,
     run_single_trade_replay,
     run_systematic_backtest,
+)
+from src.analytics.backtest import (
+    FastBarCache as FastBarCache,
 )
 from src.analytics.ledger import LedgerOpenPositionView
 from src.analytics.strategies import EvaluatedLeg, StrategyLegInput
@@ -34,6 +35,8 @@ from src.core.exceptions import (
     SnapshotNotFoundError,
     StorageSchemaError,
 )
+from src.core.time_utils import ensure_utc, parse_utc_iso
+from src.core.time_utils import normalize_iso_expiry as _to_iso_expiry
 from src.services.analyzer import AnalyzerService
 from src.services.paper_trades import PAPER_TRADE_ID_RE
 from src.services.schemas import (
@@ -48,8 +51,10 @@ from src.services.schemas import (
 from src.storage._atomic import path_stat_sig
 from src.storage.backtest_store import (
     DailyChainBar,
-    load_daily_chain_bars,
     load_tracked_quotes_by_date,
+)
+from src.storage.backtest_store import (
+    load_daily_chain_bars as load_daily_chain_bars,
 )
 from src.storage.paper_trade_store import PaperTrade
 from src.storage.quality import evaluate_snapshot
@@ -151,7 +156,7 @@ def _build_daily_bar_cache_key(
 ) -> tuple[object, ...]:
     tracked_dir = svc.tracked_dir
     snapshot_sig = _dir_csv_sig(svc.repo.snapshots_dir / symbol)
-    tracked_sig = _dir_csv_sig(tracked_dir / symbol) if tracked_dir is not None else None
+    tracked_sig = _dir_csv_sig(tracked_dir / symbol)
     sig: tuple[object, ...] = (
         path_stat_sig(svc.repo.index_path),
         snapshot_sig,
@@ -162,7 +167,7 @@ def _build_daily_bar_cache_key(
         symbol,
         start_date.isoformat() if start_date is not None else None,
         end_date.isoformat() if end_date is not None else None,
-        str(tracked_dir) if tracked_dir is not None else None,
+        str(tracked_dir),
         sig,
     )
 
@@ -200,14 +205,10 @@ def _load_cached_daily_bars(
 
 def fmt_poland(ts: datetime) -> str:
     """Format a timestamp in Europe/Warsaw (`YYYY-MM-DD HH:MM CET`/`CEST`)."""
-    aware = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
-    return aware.astimezone(_POLAND_TZ).strftime("%Y-%m-%d %H:%M %Z")
+    return ensure_utc(ts).astimezone(_POLAND_TZ).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _parse_utc_ts(raw_ts: str) -> datetime:
-    normalized = f"{raw_ts[:-1]}+00:00" if raw_ts.endswith("Z") else raw_ts
-    parsed = datetime.fromisoformat(normalized)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+_parse_utc_ts = parse_utc_iso
 
 
 def _snapshot_in_window(
@@ -514,17 +515,6 @@ def run_backtest_robustness(
     )
 
 
-def _to_iso_expiry(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    cleaned = raw.strip()
-    if re.fullmatch(r"\d{8}", cleaned):
-        return f"{cleaned[:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
-        return cleaned
-    return None
-
-
 def _clean_positive(val: object) -> float | None:
     if val is None:
         return None
@@ -829,9 +819,7 @@ def _run_single_trade(
     )
 
     end_snapshot_id = payload.end_snapshot_id.strip() if payload.end_snapshot_id else None
-    if use_broker_anchor:
-        assert paper_trade is not None
-        assert eff_legs is not None
+    if use_broker_anchor and paper_trade is not None and eff_legs is not None:
         if payload.end_date is not None and payload.end_date < date.fromisoformat(
             paper_trade.market_date
         ):
@@ -925,7 +913,8 @@ def _run_single_trade(
         except ValueError as exc:
             raise BacktestValidationError(str(exc)) from exc
     else:
-        assert entry_snapshot_id is not None
+        if entry_snapshot_id is None:
+            raise BacktestValidationError("entry_snapshot_id is required for SINGLE_TRADE mode.")
         protected_ids = {entry_snapshot_id.strip()}
         if end_snapshot_id is not None:
             protected_ids.add(end_snapshot_id)

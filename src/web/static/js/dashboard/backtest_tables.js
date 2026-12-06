@@ -7,52 +7,23 @@ import {
 } from "./state.js";
 import {
   escapeHtml,
+  fmtPct,
+  fmtPlainMoney,
   formatStrategyShortLabel,
-  readJsonPref,
-  removePref,
+  formatStrikeCompact,
+  signedMoney,
   themeVars,
-  writeJsonPref,
 } from "./helpers.js";
+import { createSplitPaneController } from "./split_pane.js";
 import {
   renderBacktestChart,
 } from "./backtest_charts.js";
 
-export function signedMoney(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
-  var n = Number(val);
-  var absStr = Math.abs(n).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  return (n >= 0 ? "+$" : "-$") + absStr;
-}
-
-export function fmtPlainMoney(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
-  return (
-    "$" +
-    Number(val).toLocaleString("en-US", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })
-  );
-}
-
-export function fmtPct(val, signed) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
-  var n = Number(val);
-  return (signed && n > 0 ? "+" : "") + n.toFixed(2) + "%";
-}
+export { fmtPct, signedMoney };
 
 function pnlClass(val) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "";
   return Number(val) >= 0 ? "is-pos" : "is-neg";
-}
-
-function fmtStrike(strike) {
-  var n = Number(strike);
-  if (Number.isNaN(n)) return String(strike || "");
-  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
 }
 
 function formatCompactLegs(legs) {
@@ -70,7 +41,7 @@ function formatCompactLegs(legs) {
     var leg = legs[j];
     var sign = leg.side === "BUY" ? "+" : "-";
     var qtyPrefix = Number(leg.qty || 1) > 1 ? Number(leg.qty) + "x" : "";
-    var base = sign + qtyPrefix + fmtStrike(leg.strike) + (leg.right || "");
+    var base = sign + qtyPrefix + formatStrikeCompact(leg.strike, "") + (leg.right || "");
     parts.push(sameExpiry ? base : base + " (" + (leg.expiry || "") + ")");
   }
   return sameExpiry ? parts.join(" / ") + " @ " + firstExpiry : parts.join(" / ");
@@ -129,7 +100,7 @@ function buildTradeDrawerHtml(tr, sim) {
             escapeHtml(leg.right) +
             "</td>" +
             "<td>$" +
-            escapeHtml(fmtStrike(leg.strike)) +
+            escapeHtml(formatStrikeCompact(leg.strike, "")) +
             "</td>" +
             '<td class="text-left">' +
             escapeHtml(leg.expiry) +
@@ -294,7 +265,7 @@ export function toggleBacktestTradeExpand(tradeId) {
   }
 }
 
-export function renderBacktestKpis(sim) {
+function renderBacktestKpis(sim) {
   if (!dom.backtestKpis) return;
   var s = sim && sim.summary ? sim.summary : null;
   if (!s) {
@@ -441,12 +412,12 @@ function formatStepLegMarks(step) {
         leg.price_used !== null && leg.price_used !== undefined
           ? "$" + Number(leg.price_used).toFixed(2)
           : "\u2014";
-      return fmtStrike(leg.strike) + (leg.right || "") + ":" + px;
+      return formatStrikeCompact(leg.strike, "") + (leg.right || "") + ":" + px;
     })
     .join(" / ");
 }
 
-export function renderTradeSteps(trade) {
+function renderTradeSteps(trade) {
   if (!dom.backtestStepsBody) return;
   if (!trade || !Array.isArray(trade.steps) || !trade.steps.length) {
     if (dom.backtestStepsTitle) {
@@ -666,7 +637,7 @@ export function renderTradeLog(sim) {
         var parts = [];
         if (tr.wheel_phase) parts.push(tr.wheel_phase);
         if (Number(tr.stock_shares || 0) > 0 && tr.stock_cost_basis !== null && tr.stock_cost_basis !== undefined) {
-          parts.push(tr.stock_shares + " shs @ $" + fmtStrike(tr.stock_cost_basis));
+          parts.push(tr.stock_shares + " shs @ $" + formatStrikeCompact(tr.stock_cost_basis, ""));
         }
         phaseMeta = '<span class="backtest-submeta">' + escapeHtml(parts.join(" \u2022 ")) + "</span>";
       }
@@ -787,161 +758,42 @@ export function renderBacktestResult(body) {
 }
 
 export var DEFAULT_BACKTEST_SPLIT_PCT = 62;
-export var MIN_BACKTEST_SPLIT_PCT = 40;
-export var MAX_BACKTEST_SPLIT_PCT = 78;
+var MIN_BACKTEST_SPLIT_PCT = 40;
+var MAX_BACKTEST_SPLIT_PCT = 78;
+
+var backtestSplitCtrl = createSplitPaneController({
+  defaultPct: DEFAULT_BACKTEST_SPLIT_PCT,
+  minPct: MIN_BACKTEST_SPLIT_PCT,
+  maxPct: MAX_BACKTEST_SPLIT_PCT,
+  storageKey: BACKTEST_SPLIT_KEY,
+  cssVar: "--bt-trades-col",
+  wiredFlag: "btSplitterWired",
+  getGrid: function () {
+    return dom.backtestTablesGrid;
+  },
+  getSplitter: function () {
+    return dom.backtestTablesSplitter;
+  },
+  getStatePct: function () {
+    return state.backtestSplitPct;
+  },
+  setStatePct: function (val) {
+    state.backtestSplitPct = val;
+  },
+});
 
 export function clampBacktestSplitPct(pct) {
-  var num = Number(pct);
-  if (!Number.isFinite(num)) return DEFAULT_BACKTEST_SPLIT_PCT;
-  var clamped = Math.max(MIN_BACKTEST_SPLIT_PCT, Math.min(MAX_BACKTEST_SPLIT_PCT, num));
-  return Math.round(clamped * 10) / 10;
+  return backtestSplitCtrl.clamp(pct);
 }
 
 export function computeBacktestSplitPct(clientX, gridRect) {
-  if (!gridRect || !(gridRect.width > 0) || !Number.isFinite(Number(clientX))) {
-    return DEFAULT_BACKTEST_SPLIT_PCT;
-  }
-  var raw = ((Number(clientX) - Number(gridRect.left || 0)) / Number(gridRect.width)) * 100;
-  return clampBacktestSplitPct(raw);
-}
-
-export function readBacktestSplitPref() {
-  var parsed = readJsonPref(BACKTEST_SPLIT_KEY, null);
-  if (parsed && typeof parsed === "object" && parsed.leftPct !== undefined) {
-    return clampBacktestSplitPct(parsed.leftPct);
-  }
-  return DEFAULT_BACKTEST_SPLIT_PCT;
-}
-
-export function writeBacktestSplitPref(pct) {
-  var clamped = clampBacktestSplitPct(pct);
-  writeJsonPref(BACKTEST_SPLIT_KEY, { leftPct: clamped });
-  return clamped;
+  return backtestSplitCtrl.compute(clientX, gridRect);
 }
 
 export function clearBacktestSplitPref() {
-  removePref(BACKTEST_SPLIT_KEY);
-}
-
-export function applyBacktestSplitPct(pct) {
-  var clamped = clampBacktestSplitPct(pct);
-  state.backtestSplitPct = clamped;
-  if (dom.backtestTablesGrid && dom.backtestTablesGrid.style) {
-    if (typeof dom.backtestTablesGrid.style.setProperty === "function") {
-      dom.backtestTablesGrid.style.setProperty("--bt-trades-col", clamped + "%");
-    } else {
-      dom.backtestTablesGrid.style["--bt-trades-col"] = clamped + "%";
-    }
-  }
-  if (dom.backtestTablesSplitter) {
-    dom.backtestTablesSplitter.setAttribute("aria-valuenow", String(Math.round(clamped)));
-  }
-  return clamped;
+  backtestSplitCtrl.clearPref();
 }
 
 export function initBacktestTablesSplitter() {
-  var saved = readBacktestSplitPref();
-  applyBacktestSplitPct(saved);
-
-  var splitter = dom.backtestTablesSplitter;
-  var grid = dom.backtestTablesGrid;
-  if (!splitter || !grid) return;
-  if (splitter.dataset && splitter.dataset.btSplitterWired === "1") return;
-  if (splitter.dataset) splitter.dataset.btSplitterWired = "1";
-
-  var dragState = null;
-
-  splitter.addEventListener("pointerdown", function (ev) {
-    if (ev.button !== undefined && ev.button !== 0) return;
-    if (ev.preventDefault) ev.preventDefault();
-    var rect = grid.getBoundingClientRect ? grid.getBoundingClientRect() : null;
-    dragState = {
-      pointerId: ev.pointerId,
-      rect: rect,
-    };
-    splitter.classList.add("is-dragging");
-    grid.classList.add("is-dragging");
-    if (splitter.setPointerCapture && ev.pointerId !== undefined) {
-      try {
-        splitter.setPointerCapture(ev.pointerId);
-      } catch (_err) {
-        /* ignore synthetic events */
-      }
-    }
-  });
-
-  splitter.addEventListener("pointermove", function (ev) {
-    if (!dragState) return;
-    if (
-      ev.pointerId !== undefined &&
-      dragState.pointerId !== undefined &&
-      ev.pointerId !== dragState.pointerId
-    ) {
-      return;
-    }
-    var rect = grid.getBoundingClientRect ? grid.getBoundingClientRect() : dragState.rect;
-    var nextPct = computeBacktestSplitPct(ev.clientX, rect);
-    applyBacktestSplitPct(nextPct);
-  });
-
-  function finishDrag(ev) {
-    if (!dragState) return;
-    if (
-      ev &&
-      ev.pointerId !== undefined &&
-      dragState.pointerId !== undefined &&
-      ev.pointerId !== dragState.pointerId
-    ) {
-      return;
-    }
-    var pid = dragState.pointerId;
-    dragState = null;
-    splitter.classList.remove("is-dragging");
-    grid.classList.remove("is-dragging");
-    if (splitter.releasePointerCapture && pid !== undefined) {
-      try {
-        if (!splitter.hasPointerCapture || splitter.hasPointerCapture(pid)) {
-          splitter.releasePointerCapture(pid);
-        }
-      } catch (_err) {
-        /* ignore */
-      }
-    }
-    writeBacktestSplitPref(state.backtestSplitPct);
-  }
-
-  splitter.addEventListener("pointerup", finishDrag);
-  splitter.addEventListener("pointercancel", finishDrag);
-
-  splitter.addEventListener("dblclick", function () {
-    applyBacktestSplitPct(DEFAULT_BACKTEST_SPLIT_PCT);
-    clearBacktestSplitPref();
-  });
-
-  splitter.addEventListener("keydown", function (ev) {
-    var key = ev.key;
-    if (key === "ArrowLeft") {
-      if (ev.preventDefault) ev.preventDefault();
-      var nextLeft = applyBacktestSplitPct(
-        (state.backtestSplitPct || DEFAULT_BACKTEST_SPLIT_PCT) - 2
-      );
-      writeBacktestSplitPref(nextLeft);
-    } else if (key === "ArrowRight") {
-      if (ev.preventDefault) ev.preventDefault();
-      var nextRight = applyBacktestSplitPct(
-        (state.backtestSplitPct || DEFAULT_BACKTEST_SPLIT_PCT) + 2
-      );
-      writeBacktestSplitPref(nextRight);
-    } else if (key === "Home") {
-      if (ev.preventDefault) ev.preventDefault();
-      writeBacktestSplitPref(applyBacktestSplitPct(MIN_BACKTEST_SPLIT_PCT));
-    } else if (key === "End") {
-      if (ev.preventDefault) ev.preventDefault();
-      writeBacktestSplitPref(applyBacktestSplitPct(MAX_BACKTEST_SPLIT_PCT));
-    } else if (key === "Enter" || key === " ") {
-      if (ev.preventDefault) ev.preventDefault();
-      applyBacktestSplitPct(DEFAULT_BACKTEST_SPLIT_PCT);
-      clearBacktestSplitPref();
-    }
-  });
+  backtestSplitCtrl.init();
 }

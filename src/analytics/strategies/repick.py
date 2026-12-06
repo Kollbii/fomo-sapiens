@@ -40,10 +40,12 @@ from src.analytics.strategies.chain import (
 from src.analytics.strategies.engine import (
     LegState,
     PopGrid,
+    compute_desk_score,
     effective_leg_iv,
     evaluated_legs,
     lognormal_pop_grid,
     net_position_greeks,
+    rank_score_for_objective,
     resolve_row_greeks,
     solve_row_ivs,
     strategy_pricing,
@@ -51,9 +53,12 @@ from src.analytics.strategies.engine import (
 )
 from src.analytics.strategies.models import (
     PRESET_STRATEGIES,
+    EvaluatedLeg,
     LegSide,
+    PositionGreeks,
     PresetStrategyKind,
     RepickKeepReason,
+    ScreenerRankBy,
     StrategyCandidateFilters,
     StrategyLegInput,
     StrategyPricing,
@@ -76,6 +81,8 @@ _PRESET_LEG_ROLES: dict[PresetStrategyKind, tuple[tuple[LegSide, OptionRight], .
     "IRON_CONDOR": (("BUY", "P"), ("SELL", "P"), ("SELL", "C"), ("BUY", "C")),
     "BEAR_CALL_SPREAD": (("SELL", "C"), ("BUY", "C")),
     "BEAR_PUT_SPREAD": (("BUY", "P"), ("SELL", "P")),
+    "SHORT_PUT": (("SELL", "P"),),
+    "COVERED_CALL": (("SELL", "C"),),
 }
 
 
@@ -84,34 +91,127 @@ def _active_floor(value: float | None) -> float | None:
     return value if (value is not None and value > 0.0) else None
 
 
+def failed_filter_reasons(
+    pricing: StrategyPricing,
+    risk: StrategyRiskMetrics,
+    filters: StrategyCandidateFilters | None,
+    *,
+    legs: Sequence[EvaluatedLeg] | None = None,
+    qty_multiplier: int = 1,
+) -> list[str]:
+    """Return list of filter field names violated by the candidate (empty = passes all)."""
+    if qty_multiplier < 1:
+        raise ValueError(f"qty_multiplier must be >= 1 (got {qty_multiplier})")
+    if filters is None:
+        return []
+    failed: list[str] = []
+    min_credit = _active_floor(filters.min_net_credit_dollars)
+    per_unit_credit = pricing.mid_cash_total / qty_multiplier
+    if min_credit is not None and per_unit_credit < min_credit - _FILTER_EPS:
+        failed.append("min_net_credit_dollars")
+    min_ror = _active_floor(filters.min_ror_pct)
+    if min_ror is not None and (
+        risk.return_on_risk_pct is None or risk.return_on_risk_pct < min_ror - _FILTER_EPS
+    ):
+        failed.append("min_ror_pct")
+    min_pop = _active_floor(filters.min_pop_pct)
+    if min_pop is not None and (
+        risk.prob_of_profit_pct is None or risk.prob_of_profit_pct < min_pop - _FILTER_EPS
+    ):
+        failed.append("min_pop_pct")
+    max_width = _active_floor(filters.max_spread_width_dollars)
+    if (
+        max_width is not None
+        and risk.spread_width_dollars is not None
+        and risk.spread_width_dollars > max_width + _FILTER_EPS
+    ):
+        failed.append("max_spread_width_dollars")
+    max_risk = _active_floor(filters.max_risk_dollars)
+    per_unit_risk = risk.max_loss / qty_multiplier
+    if max_risk is not None and (risk.max_loss_unbounded or per_unit_risk > max_risk + _FILTER_EPS):
+        failed.append("max_risk_dollars")
+    min_cr_w = _active_floor(filters.min_credit_to_width_pct)
+    if (
+        min_cr_w is not None
+        and risk.spread_width_dollars is not None
+        and (risk.credit_to_width_pct is None or risk.credit_to_width_pct < min_cr_w - _FILTER_EPS)
+    ):
+        failed.append("min_credit_to_width_pct")
+    min_ann = _active_floor(filters.min_annualized_ror_pct)
+    if min_ann is not None and (
+        risk.annualized_ror_pct is None or risk.annualized_ror_pct < min_ann - _FILTER_EPS
+    ):
+        failed.append("min_annualized_ror_pct")
+    max_slip = _active_floor(filters.max_slippage_pct)
+    if max_slip is not None and (
+        pricing.slippage_pct is None or pricing.slippage_pct > max_slip + _FILTER_EPS
+    ):
+        failed.append("max_slippage_pct")
+    if filters.require_positive_natural:
+        nat_ok = (
+            pricing.natural_cash_total > _FILTER_EPS
+            if pricing.is_credit
+            else (risk.natural_ror_pct is not None and risk.natural_ror_pct > _FILTER_EPS)
+        )
+        if not nat_ok:
+            failed.append("require_positive_natural")
+    if filters.require_outside_1sigma and not risk.outside_1sigma:
+        failed.append("require_outside_1sigma")
+    if legs is not None:
+        short_legs = [leg for leg in legs if leg.side == "SELL"]
+        if (
+            filters.short_delta_min is not None
+            and filters.short_delta_min > 0.0
+            and (
+                not short_legs
+                or any(
+                    leg.delta is None or abs(leg.delta) < filters.short_delta_min - _FILTER_EPS
+                    for leg in short_legs
+                )
+            )
+        ):
+            failed.append("short_delta_min")
+        if (
+            filters.short_delta_max is not None
+            and filters.short_delta_max < 1.0
+            and (
+                not short_legs
+                or any(
+                    leg.delta is None or abs(leg.delta) > filters.short_delta_max + _FILTER_EPS
+                    for leg in short_legs
+                )
+            )
+        ):
+            failed.append("short_delta_max")
+        if (
+            filters.min_leg_open_interest is not None
+            and filters.min_leg_open_interest > 0
+            and any(
+                leg.open_interest is None or leg.open_interest < filters.min_leg_open_interest
+                for leg in legs
+            )
+        ):
+            failed.append("min_leg_open_interest")
+        if (
+            filters.min_leg_volume is not None
+            and filters.min_leg_volume > 0
+            and any(leg.volume is None or leg.volume < filters.min_leg_volume for leg in legs)
+        ):
+            failed.append("min_leg_volume")
+    return failed
+
+
 def candidate_passes_filters(
     pricing: StrategyPricing,
     risk: StrategyRiskMetrics,
     filters: StrategyCandidateFilters | None,
     *,
+    legs: Sequence[EvaluatedLeg] | None = None,
     qty_multiplier: int = 1,
 ) -> bool:
-    """`True` when an evaluated candidate meets every active floor of `filters`.
-
-    Floors compare the reported (rounded) metrics, so a row shown with RoR 20.0 passes
-    `min_ror_pct=20`. Semantics per floor are documented on `StrategyCandidateFilters`.
-    """
-    if qty_multiplier < 1:
-        raise ValueError(f"qty_multiplier must be >= 1 (got {qty_multiplier})")
-    if filters is None:
-        return True
-    min_credit = _active_floor(filters.min_net_credit_dollars)
-    per_unit_credit = pricing.mid_cash_total / qty_multiplier
-    if min_credit is not None and per_unit_credit < min_credit - _FILTER_EPS:
-        return False
-    min_ror = _active_floor(filters.min_ror_pct)
-    if min_ror is not None and (
-        risk.return_on_risk_pct is None or risk.return_on_risk_pct < min_ror - _FILTER_EPS
-    ):
-        return False
-    min_pop = _active_floor(filters.min_pop_pct)
-    return min_pop is None or (
-        risk.prob_of_profit_pct is not None and risk.prob_of_profit_pct >= min_pop - _FILTER_EPS
+    """`True` when an evaluated candidate meets every active rule of `filters`."""
+    return not failed_filter_reasons(
+        pricing, risk, filters, legs=legs, qty_multiplier=qty_multiplier
     )
 
 
@@ -160,6 +260,8 @@ def _strikes_valid(
     kind: PresetStrategyKind, legs: Sequence[StrategyLegInput], strikes: Sequence[float]
 ) -> bool:
     """Preset geometry check on candidate strikes (roles are unique per preset)."""
+    if kind in ("SHORT_PUT", "COVERED_CALL"):
+        return len(strikes) == 1
     k = {(leg.side, leg.right): strike for leg, strike in zip(legs, strikes, strict=True)}
     if kind == "BULL_PUT_SPREAD":
         return k[("SELL", "P")] > k[("BUY", "P")] + _ORDER_EPS
@@ -201,8 +303,10 @@ class _Horizon:
 class _Evaluation:
     rows: tuple[PreparedRow, ...]
     states: list[LegState]
+    eval_legs: list[EvaluatedLeg]
     pricing: StrategyPricing
     risk: StrategyRiskMetrics
+    net_greeks: PositionGreeks
 
 
 class _WindowEvaluator:
@@ -217,6 +321,7 @@ class _WindowEvaluator:
         spot: float,
         risk_free_rate: float,
         qty_multiplier: int,
+        stock_shares: int,
         full_rows: Callable[[], list[PreparedRow]],
     ) -> None:
         self._legs = list(legs)
@@ -224,6 +329,7 @@ class _WindowEvaluator:
         self._spot = spot
         self._r = risk_free_rate
         self._qty = qty_multiplier
+        self._stock_shares = stock_shares
         self._full_rows = full_rows
         unique = list({_row_key(row): row for row in window_rows}.values())
         self._solved = dict(
@@ -270,6 +376,8 @@ class _WindowEvaluator:
         horizon = self._horizon(short_row.expiry, short_row.dte)
         states = [self._state(i, row, horizon.ref_iv) for i, row in enumerate(rows)]
         pricing, mid_cash_total = strategy_pricing(states, self._qty)
+        eval_legs = evaluated_legs(states, self._qty)
+        greeks = net_position_greeks(states, self._qty, stock_shares=self._stock_shares)
         risk = strategy_risk_metrics(
             states,
             spot=self._spot,
@@ -279,8 +387,11 @@ class _WindowEvaluator:
             qty_multiplier=self._qty,
             risk_free_rate=self._r,
             pop_grid=horizon.pop_grid,
+            natural_cash_total=pricing.natural_cash_total,
+            theta_daily_dollars=greeks.theta_daily_dollars,
+            stock_shares=self._stock_shares,
         )
-        return _Evaluation(tuple(rows), states, pricing, risk)
+        return _Evaluation(tuple(rows), states, eval_legs, pricing, risk, greeks)
 
 
 # ------------------------------------------------------------------ Re-pick
@@ -294,22 +405,10 @@ def repick_strategy_legs(
     qty_multiplier: int = 1,
     risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
     spot: float | None = None,
+    rank_by: ScreenerRankBy = "ror",
+    stock_shares: int | None = None,
 ) -> StrategyRepickResult:
-    """Keep `current_legs` or switch to the higher-RoR neighbour combination inside the window.
-
-    `quotes_df` uses `OPTION_CHAIN_POLARS_SCHEMA` (the enriched rows `evaluate_strategy`
-    consumes), typically the snapshot with live quotes overlaid on the window contracts; only
-    rows on the legs' expiries are prepared. `spot` (live underlying price) overrides the frame's
-    `underlying_price` when given. `window_strikes[i]` lists the strikes leg `i` may take
-    (default: `repick_window_strikes`). Metrics for any returned legs equal
-    `evaluate_strategy(quotes_df, strategy_kind=..., legs=result.legs, ...)` with the same spot,
-    `qty_multiplier` and `risk_free_rate` (`days_forward` / `iv_shift` only shape the payoff
-    curves, which this path never builds).
-
-    Raises `ValueError` for a non-preset kind, legs that do not form the preset's shape, invalid
-    `qty_multiplier` / `risk_free_rate` / `spot`, a `window_strikes` length mismatch, or a current
-    leg missing from the frame.
-    """
+    """Keep `current_legs` or switch to a higher-ranked neighbour combination inside the window."""
     if strategy_kind not in PRESET_STRATEGIES:
         raise ValueError(f"Live re-pick supports preset strategies only (got {strategy_kind!r})")
     legs = list(current_legs)
@@ -322,6 +421,12 @@ def repick_strategy_legs(
         raise ValueError(f"spot must be a finite positive price (got {spot!r})")
     if window_strikes is not None and len(window_strikes) != len(legs):
         raise ValueError(f"window_strikes has {len(window_strikes)} entries for {len(legs)} legs")
+
+    eff_stock_shares = (
+        100 * qty_multiplier
+        if (stock_shares is None and strategy_kind == "COVERED_CALL")
+        else max(0, int(stock_shares or 0))
+    )
 
     def _with_spot(frame: pl.DataFrame) -> pl.DataFrame:
         if spot is None:
@@ -368,12 +473,26 @@ def repick_strategy_legs(
         spot=eff_spot,
         risk_free_rate=risk_free_rate,
         qty_multiplier=qty_multiplier,
+        stock_shares=eff_stock_shares,
         full_rows=_full_rows,
     )
     current = evaluator.evaluate(current_rows)
-    current_ror = current.risk.return_on_risk_pct
+
+    def _objective(ev: _Evaluation) -> float | None:
+        desk_bd = (
+            compute_desk_score(ev.pricing, ev.risk, ev.eval_legs, ev.net_greeks)
+            if rank_by == "desk_score"
+            else None
+        )
+        return rank_score_for_objective(rank_by, ev.pricing, ev.risk, ev.net_greeks, desk_bd)
+
+    current_obj = _objective(current)
     current_ok = candidate_passes_filters(
-        current.pricing, current.risk, filters, qty_multiplier=qty_multiplier
+        current.pricing,
+        current.risk,
+        filters,
+        legs=current.eval_legs,
+        qty_multiplier=qty_multiplier,
     )
 
     current_keys = tuple(_row_key(row) for row in current_rows)
@@ -390,27 +509,31 @@ def repick_strategy_legs(
         if any(row.mid <= 0.0 for row in combo):
             continue  # an unquoted neighbour would fake a better credit / debit
         evaluated += 1
-        if current_ror is None:
-            continue  # nothing can rank against an undefined current RoR; just count the window
+        if current_obj is None:
+            continue  # nothing can rank against an undefined current metric; just count window
         cand = evaluator.evaluate(combo)
-        ror = cand.risk.return_on_risk_pct
-        if ror is None or not ror > current_ror:
+        obj = _objective(cand)
+        if obj is None or not obj > current_obj:
             continue
         if not candidate_passes_filters(
-            cand.pricing, cand.risk, filters, qty_multiplier=qty_multiplier
+            cand.pricing,
+            cand.risk,
+            filters,
+            legs=cand.eval_legs,
+            qty_multiplier=qty_multiplier,
         ):
             better_but_filtered = True
             continue
         moved = sum(1 for a, b in zip(keys, current_keys, strict=True) if a != b)
         pop = cand.risk.prob_of_profit_pct
-        rank = (ror, -moved, pop if pop is not None else -math.inf)
+        rank = (obj, -moved, pop if pop is not None else -math.inf)
         if best_rank is None or rank > best_rank:
             best, best_rank = cand, rank
 
     keep_reason: RepickKeepReason | None
     if evaluated == 0:
         keep_reason = "NO_ALTERNATIVE_IN_WINDOW"
-    elif current_ror is None:
+    elif current_obj is None:
         keep_reason = "CURRENT_ROR_UNAVAILABLE"
     elif best is not None:
         keep_reason = None
@@ -438,8 +561,8 @@ def repick_strategy_legs(
         current_passes_filters=current_ok,
         candidates_evaluated=evaluated,
         legs=out_legs,
-        evaluated_legs=evaluated_legs(chosen.states, qty_multiplier),
+        evaluated_legs=chosen.eval_legs,
         pricing=chosen.pricing,
         risk=chosen.risk,
-        net_greeks=net_position_greeks(chosen.states, qty_multiplier),
+        net_greeks=chosen.net_greeks,
     )

@@ -1,0 +1,272 @@
+<!-- Top-Right Settings Gearbox Drawer (Local Browser Preferences + System Info) -->
+<div id="settings-backdrop" class="settings-backdrop" hidden></div>
+<aside
+  id="settings-drawer"
+  class="settings-drawer"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="settings-drawer-title"
+  hidden
+  inert
+>
+  <header class="settings-drawer__header">
+    <div class="settings-drawer__title-stack">
+      <h2 id="settings-drawer-title" class="settings-drawer__title">Dashboard Settings</h2>
+      <span class="settings-drawer__subtitle">SAVED IN BROWSER (0 IBKR CALLS)</span>
+    </div>
+    <button
+      type="button"
+      id="settings-close-btn"
+      class="btn btn-xs"
+      aria-label="Close Settings"
+      title="Close Settings (Esc)"
+    >
+      &times; CLOSE
+    </button>
+  </header>
+
+  <div class="settings-drawer__body">
+    <!-- 1. Visibility & Layout -->
+    <section class="settings-section" aria-labelledby="settings-sec-visibility">
+      <h3 id="settings-sec-visibility" class="settings-section__heading">1. Visibility &amp; Layout</h3>
+      <div class="settings-list">
+        <label class="settings-row settings-row--check" for="setting-show-kpi-strip">
+          <span class="settings-row__text">
+            <span class="settings-row__label">Show KPI Summary Strip</span>
+            <span class="settings-row__hint">Compact Spot / Wall / Anomaly bar above Ticker Desk charts</span>
+          </span>
+          <input id="setting-show-kpi-strip" type="checkbox" />
+        </label>
+
+        <label class="settings-row settings-row--check" for="setting-show-all-tab">
+          <span class="settings-row__text">
+            <span class="settings-row__label">Show &ldquo;All Panels&rdquo; Workspace Tab</span>
+            <span class="settings-row__hint">Expose power-user view stacking every module on one page</span>
+          </span>
+          <input id="setting-show-all-tab" type="checkbox" />
+        </label>
+
+        <div class="settings-subsection">
+          <span class="settings-subsection__label">Ticker Desk Visible Panels</span>
+          <div class="settings-panel-grid">
+            <label class="settings-check-chip">
+              <input type="checkbox" data-setting-panel="walls" checked />
+              <span>Put &amp; Call Walls</span>
+            </label>
+            <label class="settings-check-chip">
+              <input type="checkbox" data-setting-panel="iv_smile" />
+              <span>IV Smile</span>
+            </label>
+            <label class="settings-check-chip">
+              <input type="checkbox" data-setting-panel="anomalies" checked />
+              <span>Unusual Activity</span>
+            </label>
+            <label class="settings-check-chip">
+              <input type="checkbox" data-setting-panel="greeks" />
+              <span>Greeks Structure</span>
+            </label>
+            <label class="settings-check-chip">
+              <input type="checkbox" data-setting-panel="corridor" checked />
+              <span>Wall Corridor</span>
+            </label>
+            <label class="settings-check-chip">
+              <input type="checkbox" data-setting-panel="strategy" checked />
+              <span>Strategy Lab</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-actions-row">
+          <button type="button" id="setting-reset-layout" class="btn btn-xs">
+            Reset Panel Sizes &amp; Splitters
+          </button>
+          <button type="button" id="setting-reset-all" class="btn btn-xs">
+            Reset All Defaults
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Appearance -->
+    <section class="settings-section" aria-labelledby="settings-sec-appearance">
+      <h3 id="settings-sec-appearance" class="settings-section__heading">2. Appearance</h3>
+      <div class="settings-row">
+        <span class="settings-row__text">
+          <span class="settings-row__label">Edition Theme</span>
+          <span class="settings-row__hint">Synced with the masthead theme switch</span>
+        </span>
+        <div class="settings-seg-group" role="group" aria-label="Color Theme">
+          <button type="button" id="setting-theme-print" class="settings-seg-btn" data-setting-theme="print" aria-pressed="true">
+            NYT Print
+          </button>
+          <button type="button" id="setting-theme-terminal" class="settings-seg-btn" data-setting-theme="terminal" aria-pressed="false">
+            Terminal Dark
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. IBKR Pull & View Defaults -->
+    <section class="settings-section" aria-labelledby="settings-sec-pull">
+      <h3 id="settings-sec-pull" class="settings-section__heading">3. IBKR Pull &amp; View Defaults</h3>
+      <div class="settings-grid-2">
+        <label class="settings-field" for="setting-range-pct">
+          <span class="settings-row__label">Range %</span>
+          <select id="setting-range-pct" class="select-control">
+            {% for rp in allowed_range_pcts %}
+            <option value="{{ rp }}"{% if rp == default_range_pct %} selected{% endif %}>
+              &plusmn;{{ (rp * 100) | int }}%
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+
+        <label class="settings-field" for="setting-strike-step">
+          <span class="settings-row__label">Strike Step</span>
+          <select id="setting-strike-step" class="select-control">
+            <option value="auto"{% if default_strike_step is none %} selected{% endif %}>Auto</option>
+            {% for step in allowed_strike_steps %}
+            <option value="{{ step }}"{% if default_strike_step is not none and step == default_strike_step %} selected{% endif %}>
+              ${{ step | int if step == (step | int) else step }}
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+
+        <label class="settings-field" for="setting-default-dte">
+          <span class="settings-row__label">Default DTE Window</span>
+          <select id="setting-default-dte" class="select-control">
+            <option value="60">30&ndash;60d</option>
+            <option value="90">30&ndash;90d</option>
+            <option value="120" selected>30&ndash;120d</option>
+            <option value="0:29">0&ndash;29d (Short)</option>
+            <option value="0:120">0&ndash;120d (All)</option>
+          </select>
+        </label>
+
+        <label class="settings-check-chip settings-check-chip--boxed" for="setting-include-short-dte">
+          <input id="setting-include-short-dte" type="checkbox"{% if include_short_dte_for_backtest | default(true) %} checked{% endif %} />
+          <span>Pull 0&ndash;29d Pass 2 (Backtest)</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- 4. Panel Behavior & Automation -->
+    <section class="settings-section" aria-labelledby="settings-sec-behavior">
+      <h3 id="settings-sec-behavior" class="settings-section__heading">4. Panel Behavior &amp; Defaults</h3>
+      <div class="settings-list">
+        <div class="settings-grid-2">
+          <label class="settings-check-chip settings-check-chip--boxed" for="setting-strategy-auto-populate">
+            <input id="setting-strategy-auto-populate" type="checkbox" checked />
+            <span>Strategy Auto-Build on Load</span>
+          </label>
+          <label class="settings-check-chip settings-check-chip--boxed" for="setting-corridor-auto-reprice">
+            <input id="setting-corridor-auto-reprice" type="checkbox" />
+            <span>Corridor Auto Re-Price</span>
+          </label>
+        </div>
+
+        <div class="settings-grid-2">
+          <label class="settings-field" for="setting-corridor-window">
+            <span class="settings-row__label">Corridor Window</span>
+            <select id="setting-corridor-window" class="select-control">
+              <option value="5">&plusmn;5 Strikes</option>
+              <option value="7">&plusmn;7 Strikes</option>
+              <option value="10" selected>&plusmn;10 Strikes</option>
+            </select>
+          </label>
+
+          <label class="settings-field" for="setting-walls-view">
+            <span class="settings-row__label">Walls Default View</span>
+            <select id="setting-walls-view" class="select-control">
+              <option value="ladder" selected>Horizontal Ladder</option>
+              <option value="grouped">Grouped Bars</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="settings-grid-2">
+          <label class="settings-check-chip settings-check-chip--boxed" for="setting-walls-show-anomalies">
+            <input id="setting-walls-show-anomalies" type="checkbox" checked />
+            <span>Show Anomaly Callouts on Walls</span>
+          </label>
+          <label class="settings-check-chip settings-check-chip--boxed" for="setting-ledger-stock-gain">
+            <input id="setting-ledger-stock-gain" type="checkbox" />
+            <span>Ledger: Include Stock Gain</span>
+          </label>
+        </div>
+
+        <label class="settings-field" for="setting-ledger-sync-mode">
+          <span class="settings-row__label">Ledger Sync Mode</span>
+          <select id="setting-ledger-sync-mode" class="select-control">
+            <option value="auto" selected>Auto (Monthly / Full)</option>
+            <option value="monthly">Monthly Quick Sync</option>
+            <option value="full">Full 365d Sync</option>
+          </select>
+        </label>
+
+        <div class="settings-subsection">
+          <span class="settings-subsection__label">Backtest Execution Defaults</span>
+          <div class="settings-grid-2">
+            <label class="settings-field" for="setting-bt-capital">
+              <span class="settings-row__label">Initial Capital ($)</span>
+              <input id="setting-bt-capital" class="input-control" type="number" min="500" step="500" value="10000" inputmode="decimal" />
+            </label>
+            <label class="settings-field" for="setting-bt-commission">
+              <span class="settings-row__label">Commission ($/contract)</span>
+              <input id="setting-bt-commission" class="input-control" type="number" min="0" max="25" step="0.05" value="0.65" inputmode="decimal" />
+            </label>
+            <label class="settings-field" for="setting-bt-price-basis">
+              <span class="settings-row__label">Entry Price Basis</span>
+              <select id="setting-bt-price-basis" class="select-control">
+                <option value="AUTO_MID_LAST_CLOSE" selected>Auto Mid</option>
+                <option value="NATURAL_BID_ASK">Natural Bid/Ask</option>
+                <option value="CLOSE">Close</option>
+              </select>
+            </label>
+            <label class="settings-field" for="setting-bt-close-mode">
+              <span class="settings-row__label">Close Fill Model</span>
+              <select id="setting-bt-close-mode" class="select-control">
+                <option value="MID" selected>Mid</option>
+                <option value="NATURAL">Natural</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. AI Prompt & System Info -->
+    <section class="settings-section" aria-labelledby="settings-sec-ai">
+      <h3 id="settings-sec-ai" class="settings-section__heading">5. AI Prompt &amp; System Info</h3>
+      <div class="settings-list">
+        <label class="settings-field" for="setting-ai-prompt-lang">
+          <span class="settings-row__label">AI Analysis Prompt Language</span>
+          <select id="setting-ai-prompt-lang" class="select-control">
+            <option value="en" selected>English (Default)</option>
+            <option value="pl">Polski (Polish)</option>
+          </select>
+        </label>
+
+        <dl class="settings-sys-info" aria-label="Configured Server Parameters">
+          <div class="settings-sys-row">
+            <dt>IBKR Gateway</dt>
+            <dd>{{ ibkr_host }}:{{ ibkr_port }} (Read-Only)</dd>
+          </div>
+          <div class="settings-sys-row">
+            <dt>Market Data Feed</dt>
+            <dd>{{ feed_summary }}</dd>
+          </div>
+          <div class="settings-sys-row">
+            <dt>BSM Risk-Free Rate</dt>
+            <dd>{{ "%.2f" | format((risk_free_rate | default(0.0425)) * 100) }}%</dd>
+          </div>
+          <div class="settings-sys-row">
+            <dt>Watchlist Capacity</dt>
+            <dd>{{ watchlist | length }} / {{ watchlist_max_size }} tickers</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+  </div>
+</aside>

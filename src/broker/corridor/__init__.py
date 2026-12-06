@@ -30,8 +30,10 @@ from src.broker.corridor.selection import select_wall_corridor, strategy_leg_spe
 from src.broker.corridor.service import CorridorQuoteService
 
 __all__ = [
-    "BoolArray",
     "CORRIDOR_MAX_CONTRACTS",
+    "DEFAULT_CORRIDOR_MAX_CONTRACTS",
+    "DEFAULT_WINDOW_STRIKES",
+    "BoolArray",
     "CorridorContractSpec",
     "CorridorLegRef",
     "CorridorQuoteFrame",
@@ -39,8 +41,6 @@ __all__ = [
     "CorridorQuoteService",
     "CorridorSelection",
     "CorridorZone",
-    "DEFAULT_CORRIDOR_MAX_CONTRACTS",
-    "DEFAULT_WINDOW_STRIKES",
     "FloatArray",
     "GreeksFallback",
     "WallAnchors",

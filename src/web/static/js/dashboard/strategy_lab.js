@@ -27,16 +27,18 @@ import {
 import {
   applyPanelVisibility,
   isPanelVisible,
+  registerPanelLifecycle,
 } from "./panels.js";
 import {
+  registerCorridorStrategyHooks,
   syncCorridorWithStrategy,
 } from "./corridor.js";
 import {
   apiJson,
-} from "./network.js";
+} from "./api_client.js";
 
 // ------------------------------------------------------------------ Strategy Lab & T+n Payoff
-export function strategySortedExpiries(data) {
+function strategySortedExpiries(data) {
   return sortedChainExpiries(data);
 }
 
@@ -92,6 +94,16 @@ function nearestStrikeFromList(strikes, targetStrike) {
 
 export function setActiveStrategyPresetUI(kind) {
   state.strategyKind = kind;
+  if (kind === "COVERED_CALL") {
+    var qty = dom.strategyQtyInput
+      ? Math.max(1, Math.min(100, parseInt(dom.strategyQtyInput.value, 10) || 1))
+      : 1;
+    if (!state.strategyStockShares || state.strategyStockShares <= 0) {
+      state.strategyStockShares = 100 * qty;
+    }
+  } else if (kind !== "CUSTOM") {
+    state.strategyStockShares = 0;
+  }
   if (!dom.strategyPresetPills) return;
   var btns = dom.strategyPresetPills.querySelectorAll("[data-strategy-preset]");
   for (var i = 0; i < btns.length; i++) {
@@ -326,6 +338,9 @@ export function resetStrategyEvaluationUI(keepChainLegs, options) {
   state.strategyEvaluation = null;
   state.strategyEvaluationDirty = false;
   state.strategyPendingEvaluate = null;
+  if (!keepChainLegs) {
+    state.strategyStockShares = state.strategyKind === "COVERED_CALL" ? 100 : 0;
+  }
   if (dom.strategyDaysSlider) dom.strategyDaysSlider.value = "0";
   if (dom.strategyIvSlider) dom.strategyIvSlider.value = "0";
   renderStrategySlidersMax(120);
@@ -417,7 +432,7 @@ export function renderStrategyLegsTable() {
   if (!tbody) return;
   tbody.innerHTML = "";
   syncStrategyActionButtons();
-  if (!state.strategyLegs.length) {
+  if (!state.strategyLegs.length && !(state.strategyStockShares > 0)) {
     var emptyTr = document.createElement("tr");
     var emptyTd = document.createElement("td");
     emptyTd.colSpan = 9;
@@ -427,6 +442,44 @@ export function renderStrategyLegsTable() {
     emptyTr.appendChild(emptyTd);
     tbody.appendChild(emptyTr);
     return;
+  }
+
+  if (state.strategyStockShares > 0) {
+    var stockTr = document.createElement("tr");
+    stockTr.className = "strategy-stock-row";
+    var spotVal =
+      state.chainData && state.chainData.meta ? Number(state.chainData.meta.underlying_price || 0) : 0;
+    var stockCells = [
+      ["is-pos", "BUY"],
+      ["", "STK"],
+      ["", "Underlying"],
+      ["num", spotVal > 0 ? "$" + fmtNum(spotVal, 2) : "@ Spot"],
+      ["num", "+" + state.strategyStockShares + " shs"],
+      ["num", "—"],
+      ["num", spotVal > 0 ? fmtMoney(spotVal) : "—"],
+      ["num", "Δ +" + state.strategyStockShares + " • Equity"],
+    ];
+    for (var sIdx = 0; sIdx < stockCells.length; sIdx++) {
+      var std = document.createElement("td");
+      if (stockCells[sIdx][0]) std.className = stockCells[sIdx][0];
+      std.textContent = stockCells[sIdx][1];
+      stockTr.appendChild(std);
+    }
+    var tdRm = document.createElement("td");
+    var rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn strategy-leg-del-btn";
+    rmBtn.textContent = "\u00D7";
+    rmBtn.title = "Remove underlying stock shares";
+    rmBtn.addEventListener("click", function () {
+      state.strategyStockShares = 0;
+      setActiveStrategyPresetUI("CUSTOM");
+      markStrategyEvaluationDirty();
+      renderStrategyLegsTable();
+    });
+    tdRm.appendChild(rmBtn);
+    stockTr.appendChild(tdRm);
+    tbody.appendChild(stockTr);
   }
 
   var exps = strategySortedExpiries(state.chainData);
@@ -664,6 +717,7 @@ function renderStrategyEvaluation(ev) {
   if (!ev) return;
   state.strategyEvaluation = ev;
   state.strategyEvaluationDirty = false;
+  state.strategyStockShares = Number(ev.stock_shares || 0);
   setActiveStrategyPresetUI(ev.strategy_kind);
   state.strategyLegs = ev.legs.map(function (l) {
     var perLegQty = ev.qty_multiplier > 0 ? Math.max(1, Math.round(l.qty / ev.qty_multiplier)) : l.qty;
@@ -972,6 +1026,8 @@ export async function autoBuildStrategy(presetKind, callOptions) {
     return;
   }
   var kind = presetKind && presetKind !== "CUSTOM" ? presetKind : "BULL_PUT_SPREAD";
+  var reqTicker = state.ticker;
+  var reqSnap = state.snapshotId || "";
   setActiveStrategyPresetUI(kind);
   var opts = strategyControlParams();
   var dteWin = parseDashboardDteWindow(dom.dteMaxSelect ? dom.dteMaxSelect.value : "120");
@@ -981,8 +1037,8 @@ export async function autoBuildStrategy(presetKind, callOptions) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        ticker: state.ticker,
-        snapshot_id: state.snapshotId || null,
+        ticker: reqTicker,
+        snapshot_id: reqSnap || null,
         strategy_kind: kind,
         target_expiry: opts.targetExpiry,
         dte_min: dteWin.min,
@@ -992,6 +1048,9 @@ export async function autoBuildStrategy(presetKind, callOptions) {
         qty_multiplier: opts.qty,
       }),
     });
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (res.ok && res.body && res.body.evaluations && res.body.evaluations.length) {
       renderStrategyEvaluation(res.body.evaluations[0]);
     } else if (!silent) {
@@ -999,7 +1058,7 @@ export async function autoBuildStrategy(presetKind, callOptions) {
         "warn",
         extractApiErrorMessage(res.body, res.textSnippet || "Unable to auto-build strategy."),
         {
-          ticker: state.ticker,
+          ticker: reqTicker,
           phase: "STRATEGY_BUILD",
           status: res.status,
           elapsedMs: res.elapsedMs,
@@ -1008,9 +1067,12 @@ export async function autoBuildStrategy(presetKind, callOptions) {
       );
     }
   } catch (err) {
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (!silent) {
       showBanner("error", "Strategy auto-build request failed.", {
-        ticker: state.ticker,
+        ticker: reqTicker,
         phase: "STRATEGY_BUILD",
         elapsedMs: err && err.elapsedMs,
         detail: err && err.message ? err.message : String(err || ""),
@@ -1062,9 +1124,11 @@ export async function evaluateStrategyRequest(options) {
 
   var opts = strategyControlParams();
   var dteWin = parseDashboardDteWindow(dom.dteMaxSelect ? dom.dteMaxSelect.value : "120");
+  var reqTicker = state.ticker;
+  var reqSnap = state.snapshotId || "";
   var evalBody = {
-    ticker: state.ticker,
-    snapshot_id: state.snapshotId || null,
+    ticker: reqTicker,
+    snapshot_id: reqSnap || null,
     strategy_kind: state.strategyKind || "CUSTOM",
     target_expiry: opts.targetExpiry,
     legs: state.strategyLegs.map(function (l) {
@@ -1079,6 +1143,10 @@ export async function evaluateStrategyRequest(options) {
     days_forward: opts.daysForward,
     iv_shift: opts.ivShift,
     qty_multiplier: opts.qty,
+    stock_shares:
+      state.strategyKind === "COVERED_CALL"
+        ? 100 * opts.qty
+        : Math.max(0, Number(state.strategyStockShares || 0)),
   };
   if (state.strategyKind && state.strategyKind !== "CUSTOM") {
     evalBody.dte_min = dteWin.min;
@@ -1091,6 +1159,9 @@ export async function evaluateStrategyRequest(options) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(evalBody),
     });
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (res.ok && res.body) {
       state.corridorLastRepriceAt = Date.now();
       renderStrategyEvaluation(res.body);
@@ -1099,7 +1170,7 @@ export async function evaluateStrategyRequest(options) {
         "warn",
         extractApiErrorMessage(res.body, res.textSnippet || "Strategy evaluation failed."),
         {
-          ticker: state.ticker,
+          ticker: reqTicker,
           phase: "STRATEGY_EVAL",
           status: res.status,
           elapsedMs: res.elapsedMs,
@@ -1108,9 +1179,12 @@ export async function evaluateStrategyRequest(options) {
       );
     }
   } catch (err) {
+    if (state.ticker !== reqTicker || (state.snapshotId || "") !== reqSnap) {
+      return;
+    }
     if (!silent) {
       showBanner("error", "Strategy evaluation request failed.", {
-        ticker: state.ticker,
+        ticker: reqTicker,
         phase: "STRATEGY_EVAL",
         elapsedMs: err && err.elapsedMs,
         detail: err && err.message ? err.message : String(err || ""),
@@ -1210,3 +1284,23 @@ export function maybeAutoPopulateStrategy(data) {
     : "BULL_PUT_SPREAD";
   autoBuildStrategy(preset, { silent: true, autoTriggered: true });
 }
+
+registerCorridorStrategyHooks({
+  refreshLegs: refreshStrategyLegsQuotesOnly,
+  evaluateStrategy: evaluateStrategyRequest,
+});
+
+registerPanelLifecycle("strategy", {
+  onShow: function (theme, data) {
+    if (state.strategyEvaluation) {
+      renderStrategyPayoffChart(state.strategyEvaluation, theme);
+    } else if (isStrategyAutoPopulateEnabled() && data) {
+      maybeAutoPopulateStrategy(data);
+    }
+  },
+  onRender: function (theme) {
+    if (state.strategyEvaluation) {
+      renderStrategyPayoffChart(state.strategyEvaluation, theme);
+    }
+  },
+});

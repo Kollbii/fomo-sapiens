@@ -79,7 +79,7 @@ def test_custom_valid(raw: str, expected: str) -> None:
         "NV DA",
         "NVDA\nX",
         "ß",
-        "ＮＶＤＡ",
+        "\uff2e\uff36\uff24\uff21",
     ],
 )
 def test_invalid_rejected(bad: str) -> None:

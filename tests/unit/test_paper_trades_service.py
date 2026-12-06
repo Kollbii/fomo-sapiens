@@ -134,7 +134,7 @@ def _chain_rows(ticker: str, snap_id: str) -> list[dict[str, Any]]:
             dte=9 if expiry == "2026-11-20" else 37,
             strike=strike,
             moneyness_pct=(strike - spot) / spot,
-            right=right,  # type: ignore[arg-type]
+            right=right,
             bid=bid,
             ask=ask,
             mid=(bid + ask) / 2.0,
@@ -983,3 +983,60 @@ def test_analyzer_refresh_collects_spot_envelope_and_unexpired_ledger_specs(
     assert [(s.expiry, s.strike, s.right, s.option_conid) for s in rec_fetcher.exact_calls[0]] == [
         ("2026-12-18", 205.0, "P", 9955)
     ]
+
+
+def test_quote_active_trades_for_refresh_offloads_blocking_work(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 11, 11, 19, 30, 0, tzinfo=UTC))
+    settings = Settings(
+        tracker=PaperTrackerSettings(max_active_trades=5, tracked_dir="data/tracked")
+    )
+    repo = CSVRepository(settings.storage, root=tmp_path)
+    repo.save_snapshot("NVDA", _chain_rows("NVDA", _SNAP_NVDA), spot_source="MID")
+
+    runner_calls = 0
+
+    async def _spy_runner(fn: Any) -> Any:
+        nonlocal runner_calls
+        runner_calls += 1
+        return fn()
+
+    svc = PaperTradeService(
+        settings,
+        repo,
+        _FakeFetcher(clock),  # type: ignore[arg-type]
+        clock=clock,
+        runner=_spy_runner,
+    )
+    svc.ensure_layout()
+    trade = svc.register_trade(
+        "NVDA",
+        _SNAP_NVDA,
+        "BULL_PUT_SPREAD",
+        [
+            StrategyLegInput(side="SELL", right="P", expiry="2026-12-18", strike=140.0),
+            StrategyLegInput(side="BUY", right="P", expiry="2026-12-18", strike=135.0),
+        ],
+    )
+    assert runner_calls == 0  # sync register_trade never awaits
+
+    clock.current = datetime(2026, 11, 12, 16, 0, 0, tzinfo=UTC)
+    rec, _notices = run_coro(svc.quote_active_trades_for_refresh("NVDA", underlying_conid=4815747))
+    assert rec is not None and rec.status == "QUOTED"
+    # Offloaded: _load_synced_trades, BSM+save_quotes, append_quote_record, last_quote_utc update.
+    assert runner_calls == 4
+    reloaded = svc.store.load_trades()
+    assert reloaded[0].id == trade.id
+    assert reloaded[0].last_quote_utc == rec.quoted_at_utc
+
+    # Error path also offloads _load_synced_trades and error quote append_quote_record
+    failing_svc = PaperTradeService(
+        settings,
+        repo,
+        _FakeFetcher(clock, fail_with=OptionChainFetchError("boom")),  # type: ignore[arg-type]
+        clock=clock,
+        runner=_spy_runner,
+    )
+    before_err = runner_calls
+    err_rec, _ = run_coro(failing_svc.quote_active_trades_for_refresh("NVDA"))
+    assert err_rec is not None and err_rec.status == "ERROR"
+    assert runner_calls == before_err + 2

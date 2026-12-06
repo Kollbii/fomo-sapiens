@@ -263,14 +263,16 @@ def _api_get_once(
 ) -> dict[str, Any]:
     if debug:
         _log(f"    [DEBUG {key_label}] GET {url}", err=True)
-    req = Request(
+    if not url.startswith("https://"):
+        raise ValueError(f"Expected https:// URL, got {url!r}")
+    req = Request(  # noqa: S310 - scheme validated above
         url,
         headers={
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "FOMO-Sapiens/1.0",
         },
     )
-    with urlopen(req, timeout=30) as resp:
+    with urlopen(req, timeout=30) as resp:  # noqa: S310 - scheme validated above
         payload: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
         if debug:
             res = payload.get("results")

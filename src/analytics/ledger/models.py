@@ -129,6 +129,8 @@ class LedgerOpenPositionView(BaseModel):
     campaign_id: str | None = None
     conid: int | None = None
     opened_at: str | None = None
+    dte: int | None = None
+    profit_captured_pct: float | None = None
 
 
 class LedgerExecutionView(BaseModel):
@@ -168,7 +170,11 @@ class LedgerChartPoint(BaseModel):
     cumulative_realized_ex_fee: float
     cumulative_premium_ex_fee: float
     period_pnl_ex_fee: float
+    period_premium_ex_fee: float = 0.0
     fees: float
+    cumulative_fees: float = 0.0
+    cumulative_after_fee: float = 0.0
+    drawdown_ex_fee: float = 0.0
 
 
 class LedgerKPIs(BaseModel):
@@ -186,6 +192,19 @@ class LedgerKPIs(BaseModel):
     open_count: int
     roll_count: int
     unrealized_mtm_ex_fee: float | None
+    profit_factor: float | None = None
+    avg_win_ex_fee: float | None = None
+    avg_loss_ex_fee: float | None = None
+    expectancy_ex_fee: float | None = None
+    max_drawdown_ex_fee: float = 0.0
+    best_campaign_pnl: float | None = None
+    worst_campaign_pnl: float | None = None
+    fee_drag_pct: float | None = None
+    expiring_soon_count: int = 0
+    next_expiry: str | None = None
+    next_expiry_dte: int | None = None
+    avg_credit_captured_pct: float | None = None
+    tp50_ready_count: int = 0
 
 
 class LedgerAnalyticsReport(BaseModel):

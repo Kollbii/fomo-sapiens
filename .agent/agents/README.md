@@ -38,30 +38,32 @@ Gemini reasoning effort is applied through `.gemini/settings.json` → `agents.o
 
 | Agent | Profile | Tools | Use when the change touches… |
 | :--- | :--- | :--- | :--- |
-| `broker-storage-eng` | deep-reasoning | rw + bash | `src/core/` (except `security.py`), `src/storage/`, `src/broker/`, `src/services/` (orchestration, corridor lifecycle, watchlist & batch refresh, best-option screener & live leg stream), `config/settings.yaml`, `.env.example` |
-| `quant-analytics-eng` | deep-reasoning | rw + bash | `src/analytics/` (BSM, walls, anomalies, term structure, Strategy Lab incl. Bear presets, EV/risk & re-pick, roadmap GEX/diff/skew/max-pain) |
-| `ui-frontend-eng` | balanced-coding | rw + bash | `src/main.py`, `src/web/` (thin routes, `errors.py`, SSE, templates, `css/*.css`, `js/dashboard/*.js`) |
-| `doc-sync-auditor` | precise-writer | edit + bash | after any code change: `AGENTS.md`, `docs/*.md`, `CHANGELOG.md`, `README.md`, `.agent/agents/*.md` |
-| `safety-reviewer` | deep-reasoning | **read-only** + bash | review gate for diffs in `src/core/`, `src/services/`, `src/broker/`, `src/storage/`, `src/web/{api,backtest_api,errors}.py`, `scripts/security_guard.py` |
-| `ux-ui-reviewer` | balanced-coding | **read-only** + bash | review gate for diffs in `src/web/templates/`, `src/web/static/css/`, `src/web/static/js/` (canonical components, tokens, WCAG AA contrast & focus, Pure Two-Voice typography, usability) |
+| `broker-storage-eng` | deep-reasoning | rw + bash | `src/core/` (except `security.py`), `src/storage/`, `src/broker/`, `src/services/`, `config/settings.yaml`, `.env.example`, root build/container infra, `tests/support/`, `tests/conftest.py`, and core/storage/broker/service tests |
+| `quant-analytics-eng` | deep-reasoning | rw + bash | `src/analytics/` (BSM, walls, anomalies, term structure, Strategy Lab, Ledger, Backtest & Robustness) and analytics unit tests |
+| `ui-frontend-eng` | balanced-coding | rw + bash | `src/main.py`, `src/web/` (thin routes, `errors.py`, SSE, templates/partials, `css/*.css`, `js/dashboard/*.js`), `scripts/js_check.py`, web/UI tests |
+| `qa-usability-eng` | balanced-coding | rw + bash | `tests/e2e/` (end-user usability & scenario QA against isolated offline-fixture FastAPI + headless Chromium/DOM) |
+| `doc-sync-auditor` | precise-writer | rw + bash | after any code change: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `docs/*.md`, `CHANGELOG.md`, `README.md`, `.agent/**`, `scripts/sync_agents.py`, `tests/unit/test_{docs_consistency,agent_specs}.py` |
+| `safety-reviewer` | deep-reasoning | **read-only** + bash | review gate for diffs in `src/core/`, `src/services/`, `src/broker/`, `src/storage/`, `src/main.py`, `src/web/{api,backtest_api,errors}.py`, `scripts/security_guard.py` |
+| `ux-ui-reviewer` | balanced-coding | **read-only** + bash | static review gate for diffs in `src/web/templates/`, `src/web/static/css/`, `src/web/static/js/` (canonical components, tokens, WCAG AA contrast & focus, Pure Two-Voice typography, design hygiene) |
 | `refactoring-specialist` | balanced-coding | **read-only** + bash | code-usability audit across `src/`, `src/web/static/`, `tests/` (DRY extraction, cross-component reuse, oversized module seams, dead code) |
 | `performance-optimizer` | deep-reasoning | **read-only** + bash | measurement-first performance audit across FastAPI routes, Polars/NumPy BSM math, IBKR pacing/cache, and Plotly/DOM rendering |
 | `qa-git-runner` | fast-executor | read + bash | `make check`, commit, tag, push (on request) |
 
 Cross-layer features (e.g. GEX: analytics + service + API + chart) are split by layer: `quant-analytics-eng` first (defines the Pydantic report), `broker-storage-eng` wires it into `src/services/`, then `ui-frontend-eng` (route + chart), each with its own HANDOFF.
 
-`src/core/security.py` has no owner: changes require an explicit user request, `broker-storage-eng` to implement, and `safety-reviewer` APPROVE.
+`src/core/security.py` and `scripts/security_guard.py` (plus `tests/unit/test_security*.py` and golden `tests/fixtures/**`) are gated/immutable: changes require an explicit user request, `broker-storage-eng` to implement, and `safety-reviewer` APPROVE.
 
 ---
 
 ## 4. Standard Workflow
 
-    1. Build   -> domain agent (one per layer, in dependency order: core/storage/broker -> analytics -> web)
-    2. Docs    -> doc-sync-auditor        (uses HANDOFF.docs_impact + git diff)
-    3. Review  -> safety-reviewer         (mandatory if core/broker/storage/services/web/{api,backtest_api,errors}.py changed)
-               -> ux-ui-reviewer          (mandatory if src/web/{templates,static/css,static/js}/ changed)
-    4. Audit   -> refactoring-specialist / performance-optimizer (read-only code-usability & performance audits on demand)
-    5. Verify  -> qa-git-runner           (make check, commit; push only on explicit request)
+    1. Build       -> domain agent (one per layer, in dependency order: core/storage/broker -> analytics -> web)
+    2. Docs        -> doc-sync-auditor        (uses HANDOFF.docs_impact + git diff)
+    3. Static Gate -> safety-reviewer         (mandatory if core/broker/storage/services/main/web/{api,backtest_api,errors}.py changed)
+                   -> ux-ui-reviewer          (mandatory if src/web/{templates,static/css,static/js}/ changed)
+    4. Runtime QA  -> qa-usability-eng        (isolated offline-fixture E2E user scenarios & rendered viewport checks)
+    5. Deep Audit  -> refactoring-specialist / performance-optimizer (read-only code-usability & performance audits on demand)
+    6. CI & Git    -> qa-git-runner           (make check, commit; push only on explicit request)
 
 Every agent ends with the `[HANDOFF …]` block from `_shared/protocol.md`; the orchestrator passes only that block (not the full transcript) to the next agent.
 

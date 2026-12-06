@@ -1,7 +1,6 @@
 /* IBKR Options Analyzer dashboard — Network requests: status, chain loading, refresh and snapshot fetches. */
 
 import {
-  bootstrap,
   dom,
   state,
 } from "./state.js";
@@ -9,9 +8,6 @@ import {
   applyTickerPullPrefsToControls,
   buildActivePullScopeText,
   buildRefreshDtePayload,
-  configuredDefaultMdType,
-  configuredFallbackMdType,
-  configuredMarketDataMode,
   extractApiErrorMessage,
   gatewayAddressLabel,
   parseDashboardDteWindow,
@@ -26,7 +22,6 @@ import {
 import {
   renderChainBadges,
   renderKpis,
-  renderStatusBadges,
 } from "./badges.js";
 import {
   populateWallsDteFilter,
@@ -49,7 +44,6 @@ import {
 } from "./strategy_lab.js";
 import {
   stopCorridorStream,
-  syncCorridorDefaultsFromStatus,
   syncCorridorFromChain,
 } from "./corridor.js";
 import {
@@ -58,102 +52,18 @@ import {
 import {
   loadPaperTrades,
 } from "./backtest_paper.js";
+import {
+  apiJson,
+  fetchStatus,
+} from "./api_client.js";
 
-// ------------------------------------------------------------------ Network Requests
-export async function apiJson(url, options) {
-  var opts = options ? Object.assign({}, options) : {};
-  var timeoutMs = Number(opts.timeoutMs || 0);
-  delete opts.timeoutMs;
+export { fetchStatus };
 
-  var timerId = null;
-  var timedOut = false;
-  var controller = null;
-  if (timeoutMs > 0 && typeof AbortController !== "undefined" && !opts.signal) {
-    controller = new AbortController();
-    opts.signal = controller.signal;
-    timerId = window.setTimeout(function () {
-      timedOut = true;
-      try {
-        controller.abort();
-      } catch (_abortErr) {
-        /* ignore */
-      }
-    }, timeoutMs);
-  }
-
-  var startedAt = Date.now();
-  try {
-    var resp = await window.fetch(url, opts);
-    var elapsedMs = Date.now() - startedAt;
-    var rawText = "";
-    var body = null;
-    if (typeof resp.text === "function") {
-      try {
-        rawText = await resp.text();
-        if (rawText && rawText.trim()) {
-          body = JSON.parse(rawText);
-        }
-      } catch (_parseErr) {
-        body = null;
-      }
-    } else if (typeof resp.json === "function") {
-      try {
-        body = await resp.json();
-      } catch (_jsonErr) {
-        body = null;
-      }
-    }
-    var snippet = rawText && body === null ? rawText.trim().slice(0, 280) : "";
-    return {
-      ok: resp.ok,
-      status: resp.status,
-      body: body,
-      textSnippet: snippet,
-      elapsedMs: elapsedMs,
-      timedOut: timedOut,
-    };
-  } catch (err) {
-    if (err && typeof err === "object") {
-      err.elapsedMs = Date.now() - startedAt;
-      err.timedOut = timedOut || err.name === "AbortError";
-    }
-    throw err;
-  } finally {
-    if (timerId !== null) {
-      window.clearTimeout(timerId);
-    }
-  }
-}
-
-export async function fetchStatus(tickerOverride) {
-  var targetTicker = tickerOverride || state.ticker;
-  var url = "/api/status";
-  if (targetTicker) {
-    url += "?ticker=" + encodeURIComponent(targetTicker);
-  }
-  try {
-    var res = await apiJson(url);
-    if (res.ok && res.body) {
-      renderStatusBadges(res.body);
-      syncCorridorDefaultsFromStatus();
-    }
-  } catch (_err) {
-    renderStatusBadges({
-      connected: false,
-      connection_state: "offline",
-      connection_notice: null,
-      host: bootstrap.ibkrHost || "127.0.0.1",
-      port: bootstrap.ibkrPort || 4001,
-      market_data_mode: configuredMarketDataMode(),
-      default_market_data_type: configuredDefaultMdType(),
-      fallback_market_data_type: configuredFallbackMdType(),
-      active_market_data_type: configuredDefaultMdType(),
-    });
-  }
-}
+var chainLoadSeq = 0;
 
 async function fetchSnapshots(ticker) {
   var res = await apiJson("/api/snapshots/" + encodeURIComponent(ticker));
+  if (ticker !== state.ticker) return;
   if (res.ok && res.body) {
     renderSnapshotSelect(res.body);
     backtestOnSnapshotsLoaded(ticker);
@@ -164,6 +74,7 @@ async function fetchSnapshots(ticker) {
 }
 
 export async function loadChain(ticker, snapshotId) {
+  var seq = ++chainLoadSeq;
   if (state.corridorStreaming || state.corridorStreamSource) {
     stopCorridorStream({ silent: true });
   }
@@ -176,6 +87,7 @@ export async function loadChain(ticker, snapshotId) {
   }
 
   await fetchSnapshots(ticker);
+  if (seq !== chainLoadSeq) return;
   var dteWin = parseDashboardDteWindow(dom.dteMaxSelect ? dom.dteMaxSelect.value : "120");
   var chainParams = new URLSearchParams();
   if (snapshotId) {
@@ -189,6 +101,7 @@ export async function loadChain(ticker, snapshotId) {
   try {
     res = await apiJson(url);
   } catch (err) {
+    if (seq !== chainLoadSeq) return;
     showBanner("error", "Unable to load option chain for " + ticker + ".", {
       ticker: ticker,
       phase: "CHAIN_LOAD",
@@ -197,6 +110,7 @@ export async function loadChain(ticker, snapshotId) {
     });
     return;
   }
+  if (seq !== chainLoadSeq) return;
 
   if (res.ok && res.body) {
     try {
@@ -257,6 +171,7 @@ export async function loadChain(ticker, snapshotId) {
     resetControlCapabilities();
     applyTickerPullPrefsToControls(ticker);
     await fetchStatus(ticker);
+    if (seq !== chainLoadSeq) return;
     purgeCharts();
     renderChainBadges(null);
     renderKpis(null);
@@ -312,6 +227,7 @@ export async function refreshFromIBKR() {
   if (state.corridorStreaming || state.corridorStreamSource) {
     stopCorridorStream({ silent: true });
   }
+  var reqTicker = state.ticker;
   state.loading = true;
   if (dom.refreshBtn) {
     dom.refreshBtn.disabled = true;
@@ -327,7 +243,7 @@ export async function refreshFromIBKR() {
   var stepVal = stepRaw === "auto" ? null : Number(stepRaw);
   var dtePayload = buildRefreshDtePayload();
   var pullScope = buildActivePullScopeText();
-  writeTickerPullPrefs(state.ticker);
+  writeTickerPullPrefs(reqTicker);
 
   try {
     // Stage 1: HTTP / IBKR Gateway Pull
@@ -338,7 +254,7 @@ export async function refreshFromIBKR() {
         headers: { "Content-Type": "application/json" },
         timeoutMs: 150000,
         body: JSON.stringify({
-          ticker: state.ticker,
+          ticker: reqTicker,
           range_pct: rangeVal,
           strike_step: stepVal,
           dte_min: dtePayload.dte_min,
@@ -359,7 +275,7 @@ export async function refreshFromIBKR() {
           rawErrMsg +
           "). Preserving cached snapshot view.";
       showBanner("warn", bannerTitle, {
-        ticker: state.ticker,
+        ticker: reqTicker,
         pullScope: pullScope,
         phase: isTimeout ? "TIMEOUT" : "REFRESH_HTTP",
         elapsedMs: httpErr && httpErr.elapsedMs,
@@ -383,7 +299,7 @@ export async function refreshFromIBKR() {
           : "Refresh failed (HTTP " + res.status + "). Preserving cached snapshot view.";
       var apiMsg = extractApiErrorMessage(res.body, res.textSnippet || fallbackMsg);
       showBanner(res.status === 503 ? "warn" : "error", apiMsg, {
-        ticker: state.ticker,
+        ticker: reqTicker,
         pullScope: pullScope,
         phase: res.status === 503 ? "GATEWAY" : "REFRESH_HTTP",
         status: res.status,
@@ -406,11 +322,46 @@ export async function refreshFromIBKR() {
 
     // Stage 2: Post-Refresh DOM / Plotly Render
     try {
+      if (state.ticker !== reqTicker) {
+        await fetchStatus();
+        showBanner(
+          "info",
+          "Archived IBKR snapshot " +
+            res.body.meta.snapshot_id +
+            " for " +
+            reqTicker +
+            " in the background.",
+          {
+            ticker: reqTicker,
+            pullScope: pullScope,
+            phase: "REFRESH_OK",
+            elapsedMs: res.elapsedMs,
+          }
+        );
+        return;
+      }
+      await fetchSnapshots(reqTicker);
+      await fetchStatus();
+      if (state.ticker !== reqTicker) {
+        showBanner(
+          "info",
+          "Archived IBKR snapshot " +
+            res.body.meta.snapshot_id +
+            " for " +
+            reqTicker +
+            " in the background.",
+          {
+            ticker: reqTicker,
+            pullScope: pullScope,
+            phase: "REFRESH_OK",
+            elapsedMs: res.elapsedMs,
+          }
+        );
+        return;
+      }
       state.chainData = res.body;
       state.snapshotId = res.body.meta.snapshot_id;
       updateExportLink();
-      await fetchSnapshots(state.ticker);
-      await fetchStatus();
       loadPaperTrades();
       syncControlsFromMeta(res.body.meta, { fromRefresh: true });
       renderChainBadges(res.body.meta);
@@ -435,7 +386,7 @@ export async function refreshFromIBKR() {
               " exchange-validated strikes)."
             : "Archived new IBKR snapshot " + res.body.meta.snapshot_id + ".";
       showBanner("info", msg, {
-        ticker: state.ticker,
+        ticker: reqTicker,
         pullScope: pullScope,
         phase: "REFRESH_OK",
         elapsedMs: res.elapsedMs,
@@ -447,7 +398,7 @@ export async function refreshFromIBKR() {
       var renderErrMsg =
         renderErr && renderErr.message ? renderErr.message : String(renderErr || "Render error");
       showBanner("warn", "Snapshot saved, UI render warning: " + renderErrMsg, {
-        ticker: state.ticker,
+        ticker: reqTicker,
         pullScope: pullScope,
         phase: "UI_RENDER",
         elapsedMs: res.elapsedMs,

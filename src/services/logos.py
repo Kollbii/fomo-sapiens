@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import logging
 import urllib.error
 import urllib.request
@@ -77,7 +78,7 @@ def fetch_elbstream_logo(
     for fmt in ("svg", "png"):
         ext_hint: LogoExt = "svg" if fmt == "svg" else "png"
         url = ELBSTREAM_LOGO_URL.format(ticker=symbol, fmt=fmt)
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310 - HTTPS URL constant
             url,
             headers={
                 "User-Agent": "ibkr-options-analyzer/1.0",
@@ -100,7 +101,13 @@ def fetch_elbstream_logo(
                 continue
             logger.debug("upstream logo HTTP %s for %s", exc.code, symbol)
             return UpstreamFetchResult(status="error")
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+        ) as exc:
             logger.debug("upstream logo fetch error for %s (%s): %s", symbol, fmt, exc)
             return UpstreamFetchResult(status="error")
     return UpstreamFetchResult(status="not_found" if saw_not_found else "error")

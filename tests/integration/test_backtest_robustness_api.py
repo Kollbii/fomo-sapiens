@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-import anyio
-import anyio.to_thread
 import httpx
 import pytest
 
@@ -19,52 +14,13 @@ from src.broker.fetcher import PagedOptionChainFetcher
 from src.core.config import PaperTrackerSettings, Settings
 from src.main import create_app
 from src.storage.csv_repository import CSVRepository
-from src.storage.schema import OptionContractRow
-from src.web import api as web_api
-from src.web import backtest_api
 from tests.support.aio import noop_sleep, run_coro
-from tests.support.ib_fakes import FakeEvent
+from tests.support.factories import OfflineIB, make_backtest_chain_rows
+from tests.support.factories import patch_inline_threads as _patch_inline_threads
 
 
-class _ForbidIBKR:
-    """Offline IB stub that fails immediately if any IBKR network call is attempted."""
-
-    def __init__(self) -> None:
-        self.errorEvent = FakeEvent()
-        self.wrapper = SimpleNamespace(clientId=0)
-        self.client = SimpleNamespace(connectAsync=self._connect_async)
-
-    async def _connect_async(self, *_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("IBKR must never be called by /api/backtest/robustness")
-
-    def isConnected(self) -> bool:  # noqa: N802
-        return False
-
-    def disconnect(self) -> None:
-        return None
-
-
-def _patch_inline_threads(monkeypatch: pytest.MonkeyPatch, app: Any) -> Any:
-    async def _run_sync_inline(func: Callable[..., Any], *args: Any, **_kwargs: Any) -> Any:
-        return func(*args)
-
-    async def _in_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return fn(*args, **kwargs)
-
-    monkeypatch.setattr(anyio.to_thread, "run_sync", _run_sync_inline)
-    monkeypatch.setattr(backtest_api, "_in_thread", _in_thread_inline)
-    monkeypatch.setattr(web_api, "_in_thread", _in_thread_inline)
-    monkeypatch.setattr(
-        anyio.CancelScope,
-        "__new__",
-        lambda _cls, **_kw: contextlib.nullcontext(),
-    )
-
-    async def _asgi_24(scope: Any, receive: Any, send: Any) -> None:
-        patched_scope = {**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}
-        await app(patched_scope, receive, send)
-
-    return _asgi_24
+def _forbid_ibkr() -> OfflineIB:
+    return OfflineIB(fail_message="IBKR must never be called by /api/backtest/robustness")
 
 
 def _build_chain_rows(
@@ -77,50 +33,20 @@ def _build_chain_rows(
     short_put_mid: float,
     long_put_mid: float,
 ) -> list[dict[str, Any]]:
-    dte = (date.fromisoformat(expiry) - date.fromisoformat(market_date)).days
-    specs = [
-        (9001, 130.0, "P", round(long_put_mid * 0.65, 2)),
-        (9002, 135.0, "P", round(long_put_mid, 2)),
-        (9003, 140.0, "P", round(short_put_mid, 2)),
-        (9004, 150.0, "C", 2.80),
-        (9005, 155.0, "C", 1.50),
-    ]
-    rows: list[dict[str, Any]] = []
-    for conid, strike, right, mid_val in specs:
-        bid = round(max(0.05, mid_val - 0.10), 2)
-        ask = round(mid_val + 0.10, 2)
-        rows.append(
-            OptionContractRow(
-                snapshot_id=snapshot_id,
-                snapshot_ts_utc=ts_utc,
-                market_date=market_date,
-                market_data_type=3,
-                underlying="NVDA",
-                underlying_conid=4815747,
-                underlying_price=spot,
-                option_conid=conid,
-                expiry=expiry,
-                dte=dte,
-                strike=strike,
-                moneyness_pct=(strike - spot) / spot,
-                right=right,  # type: ignore[arg-type]
-                bid=bid,
-                ask=ask,
-                mid=mid_val,
-                last=mid_val,
-                close=mid_val,
-                mark_price=mid_val,
-                volume=120,
-                open_interest=500,
-                iv=0.40,
-                delta=-0.25 if right == "P" else 0.25,
-                gamma=0.02,
-                theta=-0.04,
-                vega=0.11,
-                greeks_source="IBKR_MODEL",
-            ).model_dump()
-        )
-    return rows
+    return make_backtest_chain_rows(
+        snapshot_id=snapshot_id,
+        ts_utc=ts_utc,
+        market_date=market_date,
+        expiry=expiry,
+        spot=spot,
+        short_put_mid=short_put_mid,
+        long_put_mid=long_put_mid,
+        call_strikes=((150.0, 2.80), (155.0, 1.50)),
+        volume=120,
+        iv=0.40,
+        put_delta=-0.25,
+        round_bid_ask_from_mid=True,
+    )
 
 
 def _build_app(tmp_path: Path, *, num_days: int = 12) -> Any:
@@ -132,7 +58,7 @@ def _build_app(tmp_path: Path, *, num_days: int = 12) -> Any:
     )
     repo = CSVRepository(settings.storage, root=tmp_path)
     repo.ensure_layout()
-    broker = IBKRBrokerClient(settings, ib_factory=_ForbidIBKR)
+    broker = IBKRBrokerClient(settings, ib_factory=_forbid_ibkr)
     fixed_now = datetime(2026, 11, 20, 19, 0, tzinfo=UTC)
     fetcher = PagedOptionChainFetcher(
         broker,
@@ -335,10 +261,10 @@ def test_backtest_robustness_ui_markup_and_assets_served(
                 assert 'id="backtest-cadence-legacy-hint"' in html
                 assert 'id="backtest-robustness-panel"' in html
                 for elem_id in (
+                    "backtest-ticker-badge",
+                    "backtest-config-toggle",
                     "bt-rob-depth-badge",
                     "bt-rob-timing",
-                    "bt-rob-run-all-btn",
-                    "bt-rob-verdicts",
                     "bt-rob-tabs",
                     "bt-rob-pane-cohorts",
                     "bt-rob-pane-sensitivity",
@@ -359,7 +285,7 @@ def test_backtest_robustness_ui_markup_and_assets_served(
                 assert "&bull;" not in r_rob_js.text
                 assert "&mdash;" not in r_rob_js.text
 
-                r_css = await client.get("/static/css/backtest.css")
+                r_css = await client.get("/static/css/backtest_robustness.css")
                 assert r_css.status_code == 200
                 assert ".bt-rob-verdict--pass" in r_css.text
                 assert ".bt-rob-mc-charts" in r_css.text

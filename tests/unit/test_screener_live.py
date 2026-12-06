@@ -11,6 +11,7 @@ are linear in the strike by default, which makes every combination of a window t
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -63,6 +64,7 @@ from src.storage.csv_repository import CSVRepository, make_snapshot_id
 from src.storage.ledger_schema import LedgerPositionRow
 from src.storage.schema import OptionContractRow
 from tests.support.aio import noop_sleep, run_coro, run_virtual_loop
+from tests.support.factories import inline_to_thread as _inline
 from tests.support.ib_fakes import FakeChainIB
 
 _T = TypeVar("_T")
@@ -134,10 +136,6 @@ _ROWS: dict[str, RowDef] = {
 _BULL_PUT = "AAA:BULL_PUT_SPREAD"
 
 LineKey = tuple[Any, ...]
-
-
-async def _inline(func: Callable[[], _T]) -> _T:
-    return func()
 
 
 def _chain(ticker: str, ts: datetime, *, half_width: int = 5) -> list[dict[str, Any]]:
@@ -431,7 +429,7 @@ class _Env:
                 snapshot_id=self.snaps[ticker],
                 strategy_kind=kind,
                 legs=[
-                    StrategyLegInput(side=side, right=right, strike=strike, expiry=expiry)  # type: ignore[arg-type]
+                    StrategyLegInput(side=side, right=right, strike=strike, expiry=expiry)
                     for side, right, strike, expiry in legs
                 ],
             )
@@ -562,7 +560,7 @@ def test_single_ticker_allocation_stops_at_the_88_option_line_cap(
     defs = dict([*tiles, one_more, four_more, no_new])
     order = list(defs)
     env = _Env(tmp_path, monkeypatch, tickers=["DDD"], half_width=12, rows=order, defs=defs)
-    stream = env.open(order)
+    stream = env.open(order, rank_by="ror")
     frame = run_coro(anext(stream))
 
     status = {r.row_id: r.live_status for r in frame.rows}
@@ -670,7 +668,7 @@ def test_repick_switches_to_a_strictly_higher_ror_neighbour_and_keeps_legs_on_ti
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _Env(tmp_path, monkeypatch, rows=[_BULL_PUT])
-    stream = env.open([_BULL_PUT])
+    stream = env.open([_BULL_PUT], rank_by="ror")
 
     first = run_coro(anext(stream))  # linear mids: every window combination ties at 25% RoR
     row = first.rows[0]
@@ -689,7 +687,7 @@ def test_repick_switches_to_a_strictly_higher_ror_neighbour_and_keeps_legs_on_ti
     row = second.rows[0]
     assert (row.live_status, row.adjusted, row.keep_reason) == ("live", True, None)
     assert _strikes(second, _BULL_PUT) == (105.0, 100.0)
-    assert row.legs_label == "−P105 / +P100"
+    assert row.legs_label == "\u2212P105 / +P100"
     assert row.risk is not None and row.risk.return_on_risk_pct == 42.9
     assert row.passes_filters is True
 
@@ -741,7 +739,7 @@ def test_reallocate_applies_only_the_line_diff_on_the_next_tick(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _Env(tmp_path, monkeypatch)
-    stream = env.open(["AAA:BULL_PUT_SPREAD", "BBB:BULL_PUT_SPREAD"])
+    stream = env.open(["AAA:BULL_PUT_SPREAD", "BBB:BULL_PUT_SPREAD"], rank_by="ror")
     first = run_coro(anext(stream))
     assert first.lines_used == 10 and first.version == 0
 
@@ -815,7 +813,7 @@ def test_reallocation_recentres_windows_on_adjusted_legs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _Env(tmp_path, monkeypatch, rows=[_BULL_PUT])
-    stream = env.open([_BULL_PUT])
+    stream = env.open([_BULL_PUT], rank_by="ror")
     run_coro(anext(stream))
     env.ib.set_mid("AAA", _E1, 105.0, "P", 5.5)
     assert _strikes(run_coro(anext(stream)), _BULL_PUT) == (105.0, 100.0)
@@ -1257,7 +1255,7 @@ def test_frames_arrive_about_every_second_on_the_virtual_clock(
         return stamps
 
     stamps = run_virtual_loop(_scenario())
-    assert [round(b - a, 6) for a, b in zip(stamps, stamps[1:], strict=False)] == [1.0, 1.0, 1.0]
+    assert [round(b - a, 6) for a, b in itertools.pairwise(stamps)] == [1.0, 1.0, 1.0]
     _assert_released(env)
 
 

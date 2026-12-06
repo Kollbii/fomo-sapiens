@@ -140,25 +140,36 @@ def solve_implied_volatility(
     if n == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.bool_)
 
-    intrinsic: FloatArray = np.where(
-        is_call,
-        np.maximum(0.0, spot - strike),
-        np.maximum(0.0, strike - spot),
-    )
-    low: FloatArray = np.full(n, IV_LOWER_BOUND, dtype=np.float64)
-    high: FloatArray = np.full(n, IV_UPPER_BOUND, dtype=np.float64)
-
-    p_low = bsm_price(spot, strike, t_years, risk_free_rate, low, is_call)
-    p_high = bsm_price(spot, strike, t_years, risk_free_rate, high, is_call)
-
-    solvable: BoolArray = (
-        np.isfinite(mark_price)
-        & np.isfinite(spot)
+    valid_domain: BoolArray = (
+        np.isfinite(spot)
         & np.isfinite(strike)
         & np.isfinite(t_years)
         & (spot > 0.0)
         & (strike > 0.0)
         & (t_years > 0.0)
+    )
+    intrinsic: FloatArray = np.zeros(n, dtype=np.float64)
+    p_low: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    p_high: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    if bool(np.any(valid_domain)):
+        s_val = spot[valid_domain]
+        k_val = strike[valid_domain]
+        t_val = t_years[valid_domain]
+        c_val = is_call[valid_domain]
+        intrinsic[valid_domain] = np.where(
+            c_val,
+            np.maximum(0.0, s_val - k_val),
+            np.maximum(0.0, k_val - s_val),
+        )
+        m_val = s_val.shape[0]
+        low: FloatArray = np.full(m_val, IV_LOWER_BOUND, dtype=np.float64)
+        high: FloatArray = np.full(m_val, IV_UPPER_BOUND, dtype=np.float64)
+        p_low[valid_domain] = bsm_price(s_val, k_val, t_val, risk_free_rate, low, c_val)
+        p_high[valid_domain] = bsm_price(s_val, k_val, t_val, risk_free_rate, high, c_val)
+
+    solvable: BoolArray = (
+        valid_domain
+        & np.isfinite(mark_price)
         & (mark_price > intrinsic + INTRINSIC_TOLERANCE)
         & (mark_price >= p_low - PRICE_CONVERGENCE_TOL)
         & (mark_price <= p_high + PRICE_CONVERGENCE_TOL)
@@ -241,13 +252,38 @@ def greeks_for_quotes(
         risk_free_rate=risk_free_rate,
         is_call=is_call,
     )
+    valid_domain: BoolArray = (
+        np.isfinite(spot)
+        & np.isfinite(strike)
+        & np.isfinite(t_years)
+        & (spot > 0.0)
+        & (strike > 0.0)
+        & (t_years > 0.0)
+    )
     in_range: BoolArray = (fallback_iv >= FALLBACK_IV_MIN) & (fallback_iv <= FALLBACK_IV_MAX)
     fallback_ok: BoolArray = np.isfinite(fallback_iv) & in_range
-    usable: BoolArray = solved | fallback_ok
+    usable: BoolArray = (solved | fallback_ok) & valid_domain
     eff_iv: FloatArray = np.where(
         solved, solved_iv, np.where(fallback_ok, fallback_iv, _PLACEHOLDER_IV)
     )
-    delta, gamma, theta, vega = bsm_greeks(spot, strike, t_years, risk_free_rate, eff_iv, is_call)
+    n = spot.shape[0]
+    delta: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    gamma: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    theta: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    vega: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    if bool(np.any(valid_domain)):
+        d_val, g_val, th_val, v_val = bsm_greeks(
+            spot[valid_domain],
+            strike[valid_domain],
+            t_years[valid_domain],
+            risk_free_rate,
+            eff_iv[valid_domain],
+            is_call[valid_domain],
+        )
+        delta[valid_domain] = d_val
+        gamma[valid_domain] = g_val
+        theta[valid_domain] = th_val
+        vega[valid_domain] = v_val
     return QuoteGreeks(iv=eff_iv, delta=delta, gamma=gamma, theta=theta, vega=vega, usable=usable)
 
 
@@ -260,31 +296,30 @@ def enrich_missing_greeks(
         return df.select(COLUMNS).cast(OPTION_CHAIN_POLARS_SCHEMA)
 
     n = df.height
-    source_list = df["greeks_source"].to_list()
-    iv_list = df["iv"].to_list()
-    delta_list = df["delta"].to_list()
-    gamma_list = df["gamma"].to_list()
-    theta_list = df["theta"].to_list()
-    vega_list = df["vega"].to_list()
-
-    preserve_ibkr = np.array(
-        [
-            src == "IBKR_MODEL" and iv_val is not None and not np.isnan(float(iv_val))
-            for src, iv_val in zip(source_list, iv_list, strict=True)
-        ],
-        dtype=np.bool_,
+    preserve_expr = (
+        (pl.col("greeks_source") == "IBKR_MODEL")
+        & pl.col("iv").is_not_null()
+        & pl.col("iv").cast(pl.Float64).is_finite()
+    ).fill_null(False)
+    preserve_ibkr: BoolArray = (
+        df.select(preserve_expr.alias("_preserve"))["_preserve"].to_numpy().astype(np.bool_)
     )
     candidate_mask: BoolArray = ~preserve_ibkr
 
     if not bool(np.any(candidate_mask)):
         return df.select(COLUMNS).cast(OPTION_CHAIN_POLARS_SCHEMA)
 
-    mark_arr: FloatArray = df["mark_price"].fill_null(np.nan).to_numpy().astype(np.float64)
-    spot_arr: FloatArray = df["underlying_price"].fill_null(np.nan).to_numpy().astype(np.float64)
-    strike_arr: FloatArray = df["strike"].fill_null(np.nan).to_numpy().astype(np.float64)
-    dte_arr: FloatArray = df["dte"].fill_null(0).to_numpy().astype(np.float64)
-    right_list = df["right"].to_list()
-    is_call_arr: BoolArray = np.array([r == "C" for r in right_list], dtype=np.bool_)
+    mark_arr: FloatArray = (
+        df["mark_price"].cast(pl.Float64).fill_null(np.nan).to_numpy().astype(np.float64)
+    )
+    spot_arr: FloatArray = (
+        df["underlying_price"].cast(pl.Float64).fill_null(np.nan).to_numpy().astype(np.float64)
+    )
+    strike_arr: FloatArray = (
+        df["strike"].cast(pl.Float64).fill_null(np.nan).to_numpy().astype(np.float64)
+    )
+    dte_arr: FloatArray = df["dte"].fill_null(0).cast(pl.Float64).to_numpy().astype(np.float64)
+    is_call_arr: BoolArray = (df["right"] == "C").fill_null(False).to_numpy().astype(np.bool_)
 
     cand_indices = np.flatnonzero(candidate_mask)
     t_years_cand: FloatArray = (
@@ -300,14 +335,12 @@ def enrich_missing_greeks(
         is_call=is_call_arr[cand_indices],
     )
 
-    # Clear unsolvable candidate rows so stale/partial values never linger
-    for idx in cand_indices.tolist():
-        iv_list[idx] = None
-        delta_list[idx] = None
-        gamma_list[idx] = None
-        theta_list[idx] = None
-        vega_list[idx] = None
-        source_list[idx] = "NONE"
+    new_iv: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    new_delta: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    new_gamma: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    new_theta: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    new_vega: FloatArray = np.full(n, np.nan, dtype=np.float64)
+    solved_global_mask: BoolArray = np.zeros(n, dtype=np.bool_)
 
     if bool(np.any(solved_submask)):
         solved_global_indices = cand_indices[solved_submask]
@@ -321,22 +354,34 @@ def enrich_missing_greeks(
             s_good, k_good, t_good, risk_free_rate, iv_good, c_good
         )
 
-        for pos, row_idx in enumerate(solved_global_indices.tolist()):
-            iv_list[row_idx] = float(iv_good[pos])
-            delta_list[row_idx] = float(d_good[pos])
-            gamma_list[row_idx] = float(g_good[pos])
-            theta_list[row_idx] = float(th_good[pos])
-            vega_list[row_idx] = float(v_good[pos])
-            source_list[row_idx] = "BSM_FALLBACK"
+        new_iv[solved_global_indices] = iv_good
+        new_delta[solved_global_indices] = d_good
+        new_gamma[solved_global_indices] = g_good
+        new_theta[solved_global_indices] = th_good
+        new_vega[solved_global_indices] = v_good
+        solved_global_mask[solved_global_indices] = True
 
-    assert len(source_list) == n
+    solved_series = pl.Series("_solved", solved_global_mask, dtype=pl.Boolean)
     enriched = df.with_columns(
-        pl.Series("iv", iv_list, dtype=pl.Float64),
-        pl.Series("delta", delta_list, dtype=pl.Float64),
-        pl.Series("gamma", gamma_list, dtype=pl.Float64),
-        pl.Series("theta", theta_list, dtype=pl.Float64),
-        pl.Series("vega", vega_list, dtype=pl.Float64),
-        pl.Series("greeks_source", source_list, dtype=pl.Utf8),
+        *(
+            pl.when(preserve_expr)
+            .then(pl.col(col_name).cast(pl.Float64))
+            .otherwise(pl.Series(col_name, arr, dtype=pl.Float64).fill_nan(None))
+            .alias(col_name)
+            for col_name, arr in (
+                ("iv", new_iv),
+                ("delta", new_delta),
+                ("gamma", new_gamma),
+                ("theta", new_theta),
+                ("vega", new_vega),
+            )
+        ),
+        pl.when(preserve_expr)
+        .then(pl.col("greeks_source").cast(pl.Utf8))
+        .when(solved_series)
+        .then(pl.lit("BSM_FALLBACK"))
+        .otherwise(pl.lit("NONE"))
+        .alias("greeks_source"),
     )
     return enriched.select(COLUMNS).cast(OPTION_CHAIN_POLARS_SCHEMA)
 

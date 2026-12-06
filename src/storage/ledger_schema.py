@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.core.exceptions import InvalidTickerError
 from src.core.security import TickerValidator
+from src.core.time_utils import opt_str
 from src.storage.schema import INT_SENTINEL, PRICE_SENTINEL_MAX
 
 LedgerAssetClass = Literal["OPT", "STK"]
@@ -197,8 +198,8 @@ def normalize_utc_timestamp(raw: Any) -> str:
         "%Y-%m-%d",
     ):
         try:
-            dt = datetime.strptime(cleaned, fmt)
-            return dt.replace(tzinfo=tz_info).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=tz_info)
+            return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         except ValueError:
             continue
     raise ValueError(f"unrecognized timestamp format: {raw!r}")
@@ -304,10 +305,7 @@ class LedgerExecutionRow(BaseModel):
     @field_validator("ib_order_id", mode="before")
     @classmethod
     def _opt_str(cls, value: Any) -> str | None:
-        if value is None:
-            return None
-        text = str(value).strip()
-        return text or None
+        return opt_str(value)
 
     @field_validator("conid", "underlying_conid", mode="before")
     @classmethod

@@ -13,18 +13,19 @@ import {
   refreshFromIBKR,
 } from "./network.js";
 
-export function setPullScopeOpen(open) {
+function setPullScopeOpen(open) {
   if (!dom.pullScopePanel || !dom.pullScopeToggle) return;
   var show = Boolean(open);
   dom.pullScopePanel.hidden = !show;
   dom.pullScopeToggle.setAttribute("aria-expanded", show ? "true" : "false");
 }
 
-export function setStickyBarVisible(visible) {
+function setStickyBarVisible(visible) {
   if (!dom.stickyContextBar) return;
   var show = Boolean(visible);
   dom.stickyContextBar.classList.toggle("is-visible", show);
   dom.stickyContextBar.setAttribute("aria-hidden", show ? "false" : "true");
+  dom.stickyContextBar.inert = !show;
 }
 
 function wireWorkspaceTabGroup(groupEl) {
@@ -90,6 +91,22 @@ export function wireWorkspaceControls() {
 
   if (dom.stickyRefreshBtn) {
     dom.stickyRefreshBtn.addEventListener("click", refreshFromIBKR);
+  }
+
+  if (dom.stickyTicker) {
+    dom.stickyTicker.addEventListener("click", function () {
+      if (typeof window.scrollTo === "function") {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      if (dom.watchlistToggle && typeof dom.watchlistToggle.click === "function") {
+        if (dom.watchlistPanel && dom.watchlistPanel.hidden) {
+          dom.watchlistToggle.click();
+        }
+        if (dom.watchlistFilterInput && typeof dom.watchlistFilterInput.focus === "function") {
+          dom.watchlistFilterInput.focus();
+        }
+      }
+    });
   }
 
   if (dom.stickyTopBtn) {

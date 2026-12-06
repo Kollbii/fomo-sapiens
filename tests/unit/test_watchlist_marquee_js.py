@@ -2,300 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
-import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD_DIR = REPO_ROOT / "src" / "web" / "static" / "js" / "dashboard"
+from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-import { pathToFileURL } from "node:url";
-import assert from "node:assert/strict";
-
-const ROOT = process.env.DASHBOARD_ROOT;
-const modUrl = (name) => pathToFileURL(`${ROOT}/${name}`).href;
-
-const store = {};
-const fetchCalls = [];
 let rafSeq = 0;
 let rafQueue = new Map();
 let selectionClearedCount = 0;
 let lastBatchPollFn = null;
-
-let nextFetchImpl = async (url, init) => {
-  fetchCalls.push({ url: String(url), init: init || {} });
-  return {
-    ok: true,
-    status: 200,
-    text: async () => JSON.stringify({}),
-  };
-};
-
-class FakeClassList {
-  constructor(owner) {
-    this.owner = owner;
-    this._set = new Set();
-  }
-  _syncFromString(str) {
-    this._set = new Set(String(str || "").split(/\\s+/).filter(Boolean));
-  }
-  _syncToOwner() {
-    this.owner._className = Array.from(this._set).join(" ");
-  }
-  add(...names) {
-    for (const n of names) {
-      if (n) this._set.add(String(n));
-    }
-    this._syncToOwner();
-  }
-  remove(...names) {
-    for (const n of names) this._set.delete(String(n));
-    this._syncToOwner();
-  }
-  toggle(name, force) {
-    if (force === true) this._set.add(name);
-    else if (force === false) this._set.delete(name);
-    else if (this._set.has(name)) this._set.delete(name);
-    else this._set.add(name);
-    this._syncToOwner();
-    return this._set.has(name);
-  }
-  contains(name) {
-    return this._set.has(name);
-  }
-}
-
-function matchesSingleSelector(el, selector) {
-  if (!el || !selector) return false;
-  if (selector.startsWith(".")) {
-    return el.classList && el.classList.contains(selector.slice(1));
-  }
-  if (selector.startsWith("#")) {
-    return el.id === selector.slice(1);
-  }
-  const attrMatch = selector.match(/^\\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\\]]*)["']?)?\\]$/);
-  if (attrMatch) {
-    const val = el.getAttribute ? el.getAttribute(attrMatch[1]) : null;
-    if (val === null) return false;
-    return attrMatch[2] === undefined ? true : val === attrMatch[2];
-  }
-  return el.tagName === selector.toUpperCase();
-}
-
-class FakeNode {
-  constructor(tagName = "div", id = "") {
-    this.tagName = String(tagName).toUpperCase();
-    this.id = id;
-    this._className = "";
-    this.classList = new FakeClassList(this);
-    this.attributes = {};
-    this.style = {};
-    this.dataset = {};
-    this.children = [];
-    this.listeners = { capture: {}, bubble: {} };
-    this.value = "";
-    this.textContent = "";
-    this._innerHTML = "";
-    this.checked = false;
-    this.disabled = false;
-    this.hidden = false;
-    this.title = "";
-    this.type = "";
-    this.parentNode = null;
-    this.clientWidth = 0;
-    this.clientHeight = 0;
-    this.scrollTop = 0;
-    this.scrollLeft = 0;
-    this.scrollHeight = 0;
-    this._rectFn = null;
-  }
-  get className() {
-    return this._className;
-  }
-  set className(val) {
-    this._className = String(val || "");
-    this.classList._syncFromString(this._className);
-  }
-  get innerHTML() {
-    return this._innerHTML;
-  }
-  set innerHTML(val) {
-    this._innerHTML = String(val || "");
-    if (this._innerHTML === "") {
-      for (const ch of this.children) ch.parentNode = null;
-      this.children = [];
-    }
-  }
-  get nextElementSibling() {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.children.indexOf(this);
-    return idx >= 0 && idx + 1 < this.parentNode.children.length
-      ? this.parentNode.children[idx + 1]
-      : null;
-  }
-  get previousElementSibling() {
-    if (!this.parentNode) return null;
-    const idx = this.parentNode.children.indexOf(this);
-    return idx > 0 ? this.parentNode.children[idx - 1] : null;
-  }
-  setAttribute(name, val) {
-    this.attributes[name] = String(val);
-  }
-  getAttribute(name) {
-    return Object.prototype.hasOwnProperty.call(this.attributes, name)
-      ? this.attributes[name]
-      : null;
-  }
-  appendChild(child) {
-    if (!child) return child;
-    if (child.parentNode && child.parentNode !== this) {
-      child.parentNode.removeChild(child);
-    }
-    child.parentNode = this;
-    if (!this.children.includes(child)) {
-      this.children.push(child);
-    }
-    return child;
-  }
-  removeChild(child) {
-    const idx = this.children.indexOf(child);
-    if (idx !== -1) {
-      this.children.splice(idx, 1);
-      child.parentNode = null;
-    }
-    return child;
-  }
-  remove() {
-    if (this.parentNode) {
-      this.parentNode.removeChild(this);
-    }
-  }
-  contains(node) {
-    let cur = node;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-  focus() {
-    globalThis.document.activeElement = this;
-  }
-  getBoundingClientRect() {
-    if (typeof this._rectFn === "function") return this._rectFn();
-    return {
-      left: 0,
-      top: 0,
-      right: this.clientWidth,
-      bottom: this.clientHeight,
-      width: this.clientWidth,
-      height: this.clientHeight,
-    };
-  }
-  addEventListener(type, fn, useCapture = false) {
-    const bucket = useCapture ? this.listeners.capture : this.listeners.bubble;
-    if (!bucket[type]) bucket[type] = [];
-    bucket[type].push(fn);
-  }
-  removeEventListener(type, fn, useCapture = false) {
-    const bucket = useCapture ? this.listeners.capture : this.listeners.bubble;
-    const list = bucket[type];
-    if (!list) return;
-    bucket[type] = list.filter((f) => f !== fn);
-  }
-  dispatchEvent(ev) {
-    const eventObj = ev || { type: "" };
-    if (!eventObj.target) eventObj.target = this;
-    eventObj.defaultPrevented = Boolean(eventObj.defaultPrevented);
-    let stopped = false;
-    eventObj.preventDefault = () => {
-      eventObj.defaultPrevented = true;
-    };
-    eventObj.stopPropagation = () => {
-      stopped = true;
-    };
-
-    const chain = [];
-    let cur = this;
-    while (cur) {
-      chain.push(cur);
-      cur = cur.parentNode;
-    }
-    // Capture phase (outermost -> target)
-    for (let i = chain.length - 1; i >= 0; i--) {
-      if (stopped) break;
-      const node = chain[i];
-      const handlers = (node.listeners.capture[eventObj.type] || []).slice();
-      for (const fn of handlers) {
-        eventObj.currentTarget = node;
-        fn.call(node, eventObj);
-      }
-    }
-    // Bubble phase (target -> outermost)
-    for (let i = 0; i < chain.length; i++) {
-      if (stopped) break;
-      const node = chain[i];
-      const handlers = (node.listeners.bubble[eventObj.type] || []).slice();
-      for (const fn of handlers) {
-        eventObj.currentTarget = node;
-        fn.call(node, eventObj);
-      }
-    }
-    return !eventObj.defaultPrevented;
-  }
-  closest(selector) {
-    let cur = this;
-    while (cur) {
-      if (matchesSingleSelector(cur, selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelector(selector) {
-    for (const ch of this.children) {
-      if (matchesSingleSelector(ch, selector)) return ch;
-      const deep = ch.querySelector(selector);
-      if (deep) return deep;
-    }
-    return null;
-  }
-  querySelectorAll(selector) {
-    const out = [];
-    for (const ch of this.children) {
-      if (matchesSingleSelector(ch, selector)) out.push(ch);
-      out.push(...ch.querySelectorAll(selector));
-    }
-    return out;
-  }
-}
-
-globalThis.Node = FakeNode;
-globalThis.Element = FakeNode;
-globalThis.Event = class FakeEvent {
-  constructor(type) {
-    this.type = type;
-  }
-};
-
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.getAttribute = () => "print";
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const elementsById = {};
-function makeEl(tag, id) {
-  const el = new FakeNode(tag, id);
-  elementsById[id] = el;
-  return el;
-}
 
 const wlPicker = makeEl("div", "watchlist-picker");
 const wlToggle = makeEl("button", "watchlist-toggle");
@@ -316,8 +31,7 @@ const wlSelectNone = makeEl("button", "watchlist-select-none");
 const wlSelectStale = makeEl("button", "watchlist-select-stale");
 const wlLoadSelected = makeEl("button", "watchlist-load-selected");
 const wlSelectedCount = makeEl("span", "watchlist-selected-count");
-const wlLoadBar = makeEl("button", "watchlist-load-bar");
-const wlLoadBarCount = makeEl("span", "watchlist-load-bar-count");
+const wlFilterInput = makeEl("input", "watchlist-filter-input");
 const wlAddForm = makeEl("form", "watchlist-add-form");
 const wlAddInput = makeEl("input", "watchlist-add-input");
 const wlAddSubmit = makeEl("button", "watchlist-add-submit");
@@ -325,7 +39,7 @@ const outsideEl = makeEl("div", "outside-area");
 const refreshBtn = makeEl("button", "refresh-btn");
 
 wlLoadSelected.appendChild(wlSelectedCount);
-wlLoadBar.appendChild(wlLoadBarCount);
+wlPanel.appendChild(wlFilterInput);
 wlFooter.appendChild(wlSelectAll);
 wlFooter.appendChild(wlSelectNone);
 wlFooter.appendChild(wlSelectStale);
@@ -340,59 +54,17 @@ wlPicker.appendChild(wlToggle);
 wlPicker.appendChild(wlPanel);
 bodyEl.appendChild(wlPicker);
 bodyEl.appendChild(wlAddForm);
-bodyEl.appendChild(wlLoadBar);
 bodyEl.appendChild(outsideEl);
 bodyEl.appendChild(refreshBtn);
 
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  activeElement: bodyEl,
-  getElementById(id) {
-    return elementsById[id] || null;
-  },
-  querySelector(sel) {
-    return docNode.querySelector(sel);
-  },
-  querySelectorAll(sel) {
-    return docNode.querySelectorAll(sel);
-  },
-  createElement(tag) {
-    return new FakeNode(tag);
-  },
-  addEventListener(type, fn, cap) {
-    docNode.addEventListener(type, fn, cap);
-  },
-  removeEventListener(type, fn, cap) {
-    docNode.removeEventListener(type, fn, cap);
-  },
-  dispatchEvent(ev) {
-    return docNode.dispatchEvent(ev);
-  },
-};
-
-globalThis.window = {
-  location: { reload() {} },
-  localStorage: {
-    getItem(k) {
-      return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
-    },
-    setItem(k, v) {
-      store[k] = String(v);
-    },
-  },
-  getComputedStyle() {
-    return { getPropertyValue: () => "#111111" };
-  },
+globalThis.document.activeElement = bodyEl;
+Object.assign(globalThis.window, {
   getSelection() {
     return {
       removeAllRanges() {
         selectionClearedCount += 1;
       },
     };
-  },
-  fetch(url, init) {
-    return nextFetchImpl(url, init);
   },
   addEventListener(type, fn, cap) {
     docNode.addEventListener(`win:${type}`, fn, cap);
@@ -415,8 +87,7 @@ globalThis.window = {
     if (ms === 1500) lastBatchPollFn = fn;
     return setTimeout(fn, ms);
   },
-  clearTimeout,
-};
+});
 
 function flushRaf(maxFrames = 10) {
   let ran = 0;
@@ -580,27 +251,7 @@ function removeFor(sym) {
 
 
 def _run_node_scenario(script_body: str) -> dict[str, Any]:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("Node.js binary not found on PATH for JS unit tests")
-    full_script = NODE_HARNESS_PREAMBLE + "\n" + script_body
-    env = os.environ.copy()
-    env["DASHBOARD_ROOT"] = str(DASHBOARD_DIR).replace("\\", "/")
-    proc = subprocess.run(
-        [node_bin, "--input-type=module", "-e", full_script],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.fail(
-            f"Node ES-module test failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
-    return json.loads(lines[-1]) if lines else {}
+    return run_node_scenario(NODE_HARNESS_PREAMBLE, script_body)
 
 
 def test_pure_marquee_and_range_helpers() -> None:
@@ -787,7 +438,6 @@ def test_default_toggle_drag_enter_leave_clamping_and_mid_drag_update_rows() -> 
         assert.equal(checkFor("CRDO").checked, false);
         assert.equal(checkFor("MRVL").checked, false);
         assert.equal(wlSelectedCount.textContent, "2");
-        assert.equal(wlLoadBarCount.textContent, "2");
         // state.watchlistUnchecked must NOT be committed until mouseup!
         assert.equal(Boolean(state.watchlistUnchecked.AVGO), true);
 
@@ -836,7 +486,6 @@ def test_default_toggle_drag_enter_leave_clamping_and_mid_drag_update_rows() -> 
         assert.equal(checkFor("AVGO").checked, true);
         assert.equal(checkFor("CRDO").checked, false);
         assert.equal(wlSelectedCount.textContent, "2");
-        assert.equal(wlLoadBarCount.textContent, "2");
         window.clearTimeout(state.watchlistPollTimer);
         state.watchlistPollTimer = null;
         state.watchlistBatch.state = "done";
@@ -847,7 +496,6 @@ def test_default_toggle_drag_enter_leave_clamping_and_mid_drag_update_rows() -> 
         assert.equal(checkFor("AVGO").checked, true);
         assert.equal(checkFor("CRDO").checked, false);
         assert.equal(wlSelectedCount.textContent, "2");
-        assert.equal(wlLoadBarCount.textContent, "2");
 
         // Also verify refreshWatchlist (renderRows) mid-drag preserves overlay and live preview!
         await watchlistMod.refreshWatchlist();
@@ -1265,6 +913,53 @@ def test_watchlist_logos_render_fallback_and_preserve_click_and_active_highlight
         assert.equal(wlActiveLogo.getAttribute("data-logo-ticker"), "AVGO");
         assert.equal(rowFor("AVGO").classList.contains("is-active"), true);
         assert.equal(rowFor("NVDA").classList.contains("is-active"), false);
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_fresh_watchlist_defaults_unchecked_and_local_filter() -> None:
+    result = _run_node_scenario(
+        """
+        const { state, WATCHLIST_SELECTION_KEY } = await import(modUrl("state.js"));
+        const watchlistMod = await import(modUrl("watchlist.js"));
+        delete store[WATCHLIST_SELECTION_KEY];
+        state.watchlist = ["NVDA", "AVGO", "MSFT"];
+        state.ticker = "NVDA";
+        nextFetchImpl = async (url) => {
+          if (String(url) === "/api/watchlist") {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  tickers: ["NVDA", "AVGO", "MSFT"],
+                  entries: [],
+                  max_size: 20,
+                  allow_custom: true,
+                  writable: true,
+                  notice: "",
+                }),
+            };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ batch: null }) };
+        };
+        watchlistMod.wireWatchlist();
+        await watchlistMod.initWatchlist();
+
+        assert.equal(wlSelectedCount.textContent, "0");
+        assert.equal(checkFor("NVDA").checked, false);
+        assert.equal(checkFor("AVGO").checked, false);
+        assert.equal(checkFor("MSFT").checked, false);
+
+        // Quick local filter hides non-matching rows without mutating watchlist
+        wlFilterInput.value = "nv";
+        wlFilterInput.dispatchEvent({ type: "input" });
+        assert.equal(rowFor("NVDA").hidden, false);
+        assert.equal(rowFor("AVGO").hidden, true);
+        assert.equal(rowFor("MSFT").hidden, true);
 
         console.log(JSON.stringify({ ok: true }));
         """

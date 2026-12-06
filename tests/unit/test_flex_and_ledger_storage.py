@@ -1251,3 +1251,212 @@ def test_ledger_repository_preserves_one_to_one_flex_gateway_dedup_cardinality(
     df3 = repo_fx_then_gw.load_executions()
     assert df3.height == 2
     assert set(df3["exec_id"].to_list()) == {fx1.exec_id, gw2.exec_id}
+
+
+def test_ledger_repository_secondary_match_float_boundary_tolerance(tmp_path: Path) -> None:
+    """Prices straddling a 1e-3 rounding boundary (1.00049 vs 1.00051) still match."""
+    repo = LedgerRepository(tmp_path / "float_boundary")
+    gw_row = LedgerExecutionRow(
+        exec_id="gw-bnd-1",
+        conid=700111,
+        symbol="NVDA  261218C00140000",
+        underlying="NVDA",
+        asset_class="OPT",
+        expiry="20261218",
+        strike=140.0000004,
+        right="C",
+        multiplier=100,
+        side="BOT",
+        quantity=1.0000004,
+        price=1.00049,
+        proceeds=-100.05,
+        executed_at="2026-11-12T15:30:10Z",
+        source="GATEWAY_LIVE",
+    )
+    fx_row = LedgerExecutionRow(
+        exec_id="fx-bnd-1",
+        symbol="NVDA  261218C00140000",
+        underlying="NVDA",
+        asset_class="OPT",
+        expiry="20261218",
+        strike=140.0000006,
+        right="C",
+        multiplier=100,
+        side="BOT",
+        quantity=1.0000006,
+        price=1.00051,
+        proceeds=-100.05,
+        commission=0.65,
+        open_close="O",
+        executed_at="2026-11-12T15:30:00Z",
+        source="FLEX_IMPORT",
+    )
+    assert repo.upsert_executions([gw_row]) == (1, 0)
+    assert repo.upsert_executions([fx_row]) == (0, 1)
+    df = repo.load_executions()
+    assert df.height == 1
+    row = df.row(0, named=True)
+    assert row["exec_id"] == "fx-bnd-1"
+    assert row["conid"] == 700111
+
+    # Reverse order: Flex first, then Gateway straddling boundary -> skipped without double-count
+    repo_rev = LedgerRepository(tmp_path / "float_boundary_rev")
+    assert repo_rev.upsert_executions([fx_row]) == (1, 0)
+    assert repo_rev.upsert_executions([gw_row]) == (0, 0)
+    assert repo_rev.load_executions().height == 1
+
+
+def test_ledger_repository_secondary_match_insertion_order_tie_breaking(tmp_path: Path) -> None:
+    """Candidates in a bucket match strictly in insertion order (FIFO, not lexicographic)."""
+    base = LedgerExecutionRow(
+        exec_id="placeholder",
+        symbol="NVDA  261218C00140000",
+        underlying="NVDA",
+        asset_class="OPT",
+        expiry="20261218",
+        strike=140.0,
+        right="C",
+        side="SLD",
+        quantity=1.0,
+        price=5.0,
+        proceeds=500.0,
+        executed_at="2026-11-12T15:30:00Z",
+        source="FLEX_IMPORT",
+    )
+
+    # 1. secondary_fx_idx insertion order: fx_b inserted before lexicographically earlier fx_a.
+    # gw1 (same minute) must consume fx_b first so gw2 (suffix match on fx_a at +5m) still pairs.
+    repo_fx = LedgerRepository(tmp_path / "tie_break_fx")
+    fx_b = base.model_copy(update={"exec_id": "00001111.b.01"})
+    fx_a = base.model_copy(update={"exec_id": "00001111.a.01"})
+    gw1 = base.model_copy(
+        update={
+            "exec_id": "gw-same-minute",
+            "source": "GATEWAY_LIVE",
+            "executed_at": "2026-11-12T15:30:12Z",
+        }
+    )
+    gw2 = base.model_copy(
+        update={
+            "exec_id": "99990000.00001111.a.01",
+            "source": "GATEWAY_LIVE",
+            "executed_at": "2026-11-12T15:35:00Z",
+        }
+    )
+    assert repo_fx.upsert_executions([fx_b, fx_a, gw1, gw2]) == (2, 0)
+    assert set(repo_fx.load_executions()["exec_id"].to_list()) == {fx_b.exec_id, fx_a.exec_id}
+
+    # 2. secondary_gw_idx insertion order: gw_b (conid=111) inserted before gw_a (conid=222).
+    # Incoming Flex row without conid must pair with gw_b (first inserted), inheriting conid=111.
+    repo_gw = LedgerRepository(tmp_path / "tie_break_gw")
+    gw_b = gw1.model_copy(update={"exec_id": "gw-b-first", "conid": 111})
+    gw_a = gw1.model_copy(update={"exec_id": "gw-a-second", "conid": 222})
+    fx_incoming = base.model_copy(update={"exec_id": "fx-tie-win", "conid": None})
+    assert repo_gw.upsert_executions([gw_b, gw_a, fx_incoming]) == (2, 0)
+    df_gw = repo_gw.load_executions()
+    assert df_gw.height == 2
+    fx_saved = df_gw.filter(pl.col("exec_id") == "fx-tie-win").row(0, named=True)
+    assert fx_saved["conid"] == 111
+    assert set(df_gw["exec_id"].to_list()) == {"fx-tie-win", "gw-a-second"}
+
+
+def test_ledger_repository_bulk_upsert_indexed_settlement(tmp_path: Path) -> None:
+    """Multi-hundred-row bulk upsert settles secondary & lifecycle links cleanly."""
+    repo = LedgerRepository(tmp_path / "bulk_indexed")
+    n_trades = 160
+    n_lifecycle = 60
+
+    gw_rows = [
+        LedgerExecutionRow(
+            exec_id=f"gw-bulk-{i:04d}",
+            conid=800000 + i,
+            symbol="NVDA  261218C00140000",
+            underlying="NVDA",
+            asset_class="OPT",
+            expiry="20261218",
+            strike=140.0 + (i % 8) * 5.0,
+            right="C" if i % 2 == 0 else "P",
+            side="SLD",
+            quantity=1.0,
+            price=2.0 + (i % 10) * 0.25,
+            proceeds=200.0 + (i % 10) * 25.0,
+            executed_at=f"2026-11-12T14:{i // 60:02d}:{i % 60:02d}Z",
+            source="GATEWAY_LIVE",
+        )
+        for i in range(n_trades)
+    ]
+    syn_lifecycle = [
+        LedgerExecutionRow(
+            exec_id=f"sha256:bulk{i:060d}",
+            symbol="AVGO  261106P00170000",
+            underlying="AVGO",
+            asset_class="OPT",
+            expiry="20261106",
+            strike=170.0 + i,
+            right="P",
+            side="BOT",
+            quantity=1.0,
+            price=0.0,
+            proceeds=0.0,
+            realized_pnl_ib=100.0 + i,
+            open_close="C",
+            event_code="EXPIRED",
+            executed_at="2026-11-06T00:00:00Z",
+            source="FLEX_IMPORT",
+        )
+        for i in range(n_lifecycle)
+    ]
+    assert repo.upsert_executions([*gw_rows, *syn_lifecycle]) == (n_trades + n_lifecycle, 0)
+
+    fx_rows = [
+        LedgerExecutionRow(
+            exec_id=f"fx-bulk-{i:04d}",
+            symbol="NVDA  261218C00140000",
+            underlying="NVDA",
+            asset_class="OPT",
+            expiry="20261218",
+            strike=140.0 + (i % 8) * 5.0,
+            right="C" if i % 2 == 0 else "P",
+            side="SLD",
+            quantity=1.0,
+            price=2.0 + (i % 10) * 0.25,
+            proceeds=200.0 + (i % 10) * 25.0,
+            commission=0.85,
+            open_close="O",
+            executed_at=f"2026-11-12T14:{i // 60:02d}:00Z",
+            source="FLEX_ACTIVITY_365",
+        )
+        for i in range(n_trades)
+    ]
+    real_lifecycle = [
+        LedgerExecutionRow(
+            exec_id=f"real-lc-{i:04d}",
+            symbol="AVGO  261106P00170000",
+            underlying="AVGO",
+            asset_class="OPT",
+            expiry="20261106",
+            strike=170.0 + i,
+            right="P",
+            side="BOT",
+            quantity=1.0,
+            price=0.0,
+            proceeds=0.0,
+            commission=0.15,
+            open_close="C",
+            event_code="EXPIRED",
+            executed_at="2026-11-06T16:20:00Z",
+            source="FLEX_ACTIVITY_365",
+        )
+        for i in range(n_lifecycle)
+    ]
+    ins, upd = repo.upsert_executions([*fx_rows, *real_lifecycle])
+    assert (ins, upd) == (0, n_trades + n_lifecycle)
+
+    df = repo.load_executions()
+    assert df.height == n_trades + n_lifecycle
+    assert all(eid.startswith(("fx-bulk-", "real-lc-")) for eid in df["exec_id"].to_list())
+    assert df.filter(pl.col("exec_id").str.starts_with("fx-bulk-"))["conid"].null_count() == 0
+    assert (
+        df.filter(pl.col("exec_id").str.starts_with("real-lc-"))["realized_pnl_ib"].null_count()
+        == 0
+    )

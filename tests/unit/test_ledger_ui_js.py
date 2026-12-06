@@ -2,346 +2,98 @@
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
-import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD_DIR = REPO_ROOT / "src" / "web" / "static" / "js" / "dashboard"
+from tests.unit._js_dom_harness import run_node_scenario
 
 NODE_HARNESS_PREAMBLE = """
-import { pathToFileURL } from "node:url";
-import assert from "node:assert/strict";
-
-const ROOT = process.env.DASHBOARD_ROOT;
-const modUrl = (name) => pathToFileURL(`${ROOT}/${name}`).href;
-
-const store = {};
-const plotlyResizes = [];
-
-class FakeClassList {
-  constructor(owner) {
-    this.owner = owner;
-    this._set = new Set();
-  }
-  _syncFromString(str) {
-    this._set = new Set(String(str || "").split(/\\s+/).filter(Boolean));
-  }
-  _syncToOwner() {
-    this.owner._className = Array.from(this._set).join(" ");
-  }
-  add(...names) {
-    for (const n of names) {
-      if (n) this._set.add(String(n));
-    }
-    this._syncToOwner();
-  }
-  remove(...names) {
-    for (const n of names) this._set.delete(String(n));
-    this._syncToOwner();
-  }
-  toggle(name, force) {
-    if (force === true) this._set.add(name);
-    else if (force === false) this._set.delete(name);
-    else if (this._set.has(name)) this._set.delete(name);
-    else this._set.add(name);
-    this._syncToOwner();
-    return this._set.has(name);
-  }
-  contains(name) {
-    return this._set.has(name);
-  }
-}
-
-class FakeStyle {
-  constructor() {
-    this._props = {};
-  }
-  setProperty(name, val) {
-    this._props[String(name)] = String(val);
-  }
-  getPropertyValue(name) {
-    return Object.prototype.hasOwnProperty.call(this._props, name) ? this._props[name] : "";
-  }
-  removeProperty(name) {
-    delete this._props[name];
-  }
-}
-
-function matchesSingleSelector(el, selector) {
-  if (!el || !selector) return false;
-  if (selector.startsWith(".")) {
-    return el.classList && el.classList.contains(selector.slice(1));
-  }
-  if (selector.startsWith("#")) {
-    return el.id === selector.slice(1);
-  }
-  const attrMatch = selector.match(/^\\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\\]]*)["']?)?\\]$/);
-  if (attrMatch) {
-    const val = el.getAttribute ? el.getAttribute(attrMatch[1]) : null;
-    if (val === null) return false;
-    return attrMatch[2] === undefined ? true : val === attrMatch[2];
-  }
-  return el.tagName === selector.toUpperCase();
-}
-
-class FakeNode {
-  constructor(tagName = "div", id = "") {
-    this.tagName = String(tagName).toUpperCase();
-    this.id = id;
-    this._className = "";
-    this.classList = new FakeClassList(this);
-    this.attributes = {};
-    this.style = new FakeStyle();
-    this.dataset = {};
-    this.children = [];
-    this.listeners = {};
-    this.value = "";
-    this.textContent = "";
-    this._innerHTML = "";
-    this.checked = false;
-    this.disabled = false;
-    this.selected = false;
-    this.hidden = false;
-    this.title = "";
-    this.type = "";
-    this.parentNode = null;
-    this._rectFn = null;
-    this.data = null;
-  }
-  get className() {
-    return this._className;
-  }
-  set className(val) {
-    this._className = String(val || "");
-    this.classList._syncFromString(this._className);
-  }
-  get innerHTML() {
-    return this._innerHTML;
-  }
-  set innerHTML(val) {
-    this._innerHTML = String(val || "");
-    if (this._innerHTML === "") {
-      for (const ch of this.children) ch.parentNode = null;
-      this.children = [];
-    }
-  }
-  setAttribute(name, val) {
-    this.attributes[name] = String(val);
-  }
-  getAttribute(name) {
-    return Object.prototype.hasOwnProperty.call(this.attributes, name)
-      ? this.attributes[name]
-      : null;
-  }
-  appendChild(child) {
-    if (!child) return child;
-    if (child.parentNode && child.parentNode !== this) {
-      child.parentNode.removeChild(child);
-    }
-    child.parentNode = this;
-    if (!this.children.includes(child)) {
-      this.children.push(child);
-    }
-    return child;
-  }
-  removeChild(child) {
-    const idx = this.children.indexOf(child);
-    if (idx !== -1) {
-      this.children.splice(idx, 1);
-      child.parentNode = null;
-    }
-    return child;
-  }
-  getBoundingClientRect() {
-    if (typeof this._rectFn === "function") return this._rectFn();
-    return { left: 0, top: 0, right: 1000, bottom: 400, width: 1000, height: 400 };
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners[type]) this.listeners[type] = [];
-    this.listeners[type].push(fn);
-  }
-  removeEventListener(type, fn) {
-    const list = this.listeners[type];
-    if (!list) return;
-    this.listeners[type] = list.filter((f) => f !== fn);
-  }
-  dispatchEvent(ev) {
-    const eventObj = ev || { type: "" };
-    const isPlain = typeof Event === "undefined" || !(eventObj instanceof Event);
-    if (isPlain) {
-      if (!eventObj.target) eventObj.target = this;
-      eventObj.defaultPrevented = Boolean(eventObj.defaultPrevented);
-      eventObj.preventDefault = () => {
-        eventObj.defaultPrevented = true;
-      };
-    }
-    let stopped = false;
-    if (isPlain) {
-      eventObj.stopPropagation = () => {
-        stopped = true;
-      };
-    }
-    let cur = this;
-    while (cur && !stopped) {
-      const handlers = (cur.listeners[eventObj.type] || []).slice();
-      for (const fn of handlers) {
-        if (isPlain) eventObj.currentTarget = cur;
-        fn.call(cur, eventObj);
-      }
-      cur = cur.parentNode;
-    }
-    return !eventObj.defaultPrevented;
-  }
-  closest(selector) {
-    let cur = this;
-    while (cur) {
-      if (matchesSingleSelector(cur, selector)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  querySelector(selector) {
-    for (const ch of this.children) {
-      if (matchesSingleSelector(ch, selector)) return ch;
-      const deep = ch.querySelector(selector);
-      if (deep) return deep;
-    }
-    return null;
-  }
-  querySelectorAll(selector) {
-    const out = [];
-    for (const ch of this.children) {
-      if (matchesSingleSelector(ch, selector)) out.push(ch);
-      out.push(...ch.querySelectorAll(selector));
-    }
-    return out;
-  }
-}
-
-globalThis.Node = FakeNode;
-globalThis.Element = FakeNode;
-
-const docNode = new FakeNode("#document");
-const htmlEl = new FakeNode("html");
-htmlEl.getAttribute = () => "print";
-const bodyEl = new FakeNode("body");
-docNode.appendChild(htmlEl);
-docNode.appendChild(bodyEl);
-
-const elementsById = {};
-function makeEl(tag, id) {
-  const el = new FakeNode(tag, id);
-  elementsById[id] = el;
-  bodyEl.appendChild(el);
-  return el;
-}
+const plotlyResizes = plotlyMock.resizeCalls;
+const plotlyReactCalls = plotlyMock.reactCalls;
+const plotlyRestyleCalls = plotlyMock.restyleCalls;
 
 const ledgerCard = makeEl("article", "trade-ledger-card");
 ledgerCard.setAttribute("data-panel-id", "trade_ledger");
-const ledgerSplit = makeEl("div", "ledger-split");
-const ledgerChart = makeEl("div", "chart-ledger");
-ledgerCard.appendChild(ledgerChart);
-const ledgerSplitter = makeEl("div", "ledger-split-splitter");
-makeEl("div", "ledger-kpi-strip");
-makeEl("div", "ledger-table-container");
-makeEl("thead", "ledger-table-head");
-makeEl("tbody", "ledger-table-body");
-
-globalThis.document = {
-  documentElement: htmlEl,
-  body: bodyEl,
-  getElementById(id) {
-    return elementsById[id] || null;
-  },
-  querySelector(sel) {
-    return docNode.querySelector(sel);
-  },
-  querySelectorAll(sel) {
-    return docNode.querySelectorAll(sel);
-  },
-  createElement(tag) {
-    return new FakeNode(tag);
-  },
-  addEventListener(type, fn) {
-    docNode.addEventListener(type, fn);
-  },
-  removeEventListener(type, fn) {
-    docNode.removeEventListener(type, fn);
-  },
-  dispatchEvent(ev) {
-    return docNode.dispatchEvent(ev);
-  },
+const ledgerSplit = makeEl("div", "ledger-split", ledgerCard);
+const ledgerChartToolbar = makeEl("div", "ledger-chart-toolbar", ledgerCard);
+const ledgerChartModeGroup = makeEl("div", "ledger-chart-mode-group", ledgerChartToolbar);
+for (const [mVal, isDefault] of [["equity", true], ["daily", false], ["drawdown", false]]) {
+  const b = new FakeNode("button");
+  b.setAttribute("data-ledger-chart-mode", mVal);
+  if (isDefault) b.classList.add("active");
+  ledgerChartModeGroup.appendChild(b);
+}
+const ledgerChartToggles = makeEl("div", "ledger-chart-toggles", ledgerChartToolbar);
+const showPremEl = makeEl("input", "ledger-chart-show-premium", ledgerChartToggles);
+showPremEl.checked = true;
+const showFeeEl = makeEl("input", "ledger-chart-show-after-fee", ledgerChartToggles);
+showFeeEl.checked = false;
+const ledgerOpenChartModeGroup = makeEl("div", "ledger-open-chart-mode-group", ledgerChartToolbar);
+ledgerOpenChartModeGroup.hidden = true;
+for (const [omVal, isDefault] of [["position", true], ["ticker_dte", false]]) {
+  const b = new FakeNode("button");
+  b.setAttribute("data-ledger-open-chart-mode", omVal);
+  if (isDefault) b.classList.add("active");
+  ledgerOpenChartModeGroup.appendChild(b);
+}
+const ledgerChart = makeEl("div", "chart-ledger", ledgerCard);
+const ledgerChartListeners = {};
+ledgerChart.on = (evName, fn) => {
+  if (!ledgerChartListeners[evName]) ledgerChartListeners[evName] = [];
+  ledgerChartListeners[evName].push(fn);
+};
+ledgerChart._emitPlot = (evName, payload) => {
+  for (const fn of ledgerChartListeners[evName] || []) fn(payload);
 };
 
-globalThis.window = {
-  location: { reload() {} },
-  Plotly: {
-    react() {},
-    purge() {},
-    Plots: {
-      resize(el) {
-        plotlyResizes.push(el ? el.id : "");
-      },
-    },
-  },
-  localStorage: {
-    getItem(k) {
-      return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
-    },
-    setItem(k, v) {
-      store[k] = String(v);
-    },
-    removeItem(k) {
-      delete store[k];
-    },
-  },
-  getComputedStyle() {
-    return { getPropertyValue: () => "#111111" };
-  },
-  fetch: async () => ({
-    ok: true,
-    status: 200,
-    text: async () => JSON.stringify({}),
-  }),
-  addEventListener() {},
-  removeEventListener() {},
-  requestAnimationFrame(cb) {
-    cb(16);
-    return 1;
-  },
-  cancelAnimationFrame() {},
+const ledgerSplitter = makeEl("div", "ledger-split-splitter", ledgerSplit);
+makeEl("div", "ledger-kpi-strip", ledgerCard);
+const ledgerTableToolbar = makeEl("div", "ledger-table-toolbar", ledgerCard);
+makeEl("input", "ledger-search-input", ledgerTableToolbar);
+const ledgerStatusFilter = makeEl("div", "ledger-status-filter", ledgerTableToolbar);
+for (const [stVal, isDefault] of [
+  ["ALL", true],
+  ["OPEN", false],
+  ["CLOSED", false],
+  ["ASSIGNED", false],
+  ["EXPIRED", false],
+]) {
+  const b = new FakeNode("button");
+  b.setAttribute("data-ledger-status", stVal);
+  if (isDefault) b.classList.add("active");
+  ledgerStatusFilter.appendChild(b);
+}
+makeEl("button", "ledger-expand-all-btn", ledgerTableToolbar);
+makeEl("button", "ledger-export-csv-btn", ledgerTableToolbar);
+makeEl("div", "ledger-table-container", ledgerCard);
+makeEl("thead", "ledger-table-head", ledgerCard);
+makeEl("tbody", "ledger-table-body", ledgerCard);
+const ledgerGroupGroup = makeEl("div", "ledger-group-group", ledgerCard);
+const ledgerViewGroup = makeEl("div", "ledger-view-group", ledgerCard);
+const ledgerWindowGroup = makeEl("div", "ledger-window-group", ledgerCard);
+makeEl("select", "ledger-ticker-filter", ledgerCard);
+makeEl("input", "ledger-stock-gain-toggle", ledgerCard);
+makeEl("select", "ledger-sync-mode", ledgerCard);
+makeEl("button", "btn-ledger-mtm", ledgerCard);
+
+const origPurge = Plotly.purge.bind(Plotly);
+Plotly.purge = (el) => {
+  origPurge(el);
+  if (el === ledgerChart) {
+    for (const k of Object.keys(ledgerChartListeners)) {
+      delete ledgerChartListeners[k];
+    }
+  }
 };
+domEnv.setCssVars({
+  "--accent-call-bg": "rgba(15, 110, 79, 0.11)",
+  "--accent-put-bg": "rgba(168, 32, 32, 0.11)",
+});
+domEnv.setSyncTimeout(true);
 """
 
 
 def _run_node_scenario(script_body: str) -> dict[str, Any]:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("Node.js binary not found on PATH for JS unit tests")
-    full_script = NODE_HARNESS_PREAMBLE + "\n" + script_body
-    env = os.environ.copy()
-    env["DASHBOARD_ROOT"] = str(DASHBOARD_DIR).replace("\\", "/")
-    proc = subprocess.run(
-        [node_bin, "--input-type=module", "-e", full_script],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.fail(
-            f"Node ES-module test failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
-    return json.loads(lines[-1]) if lines else {}
+    return run_node_scenario(NODE_HARNESS_PREAMBLE, script_body)
 
 
 def test_ledger_splitter_drag_persist_reset_keyboard_and_plotly_resize() -> None:
@@ -351,10 +103,10 @@ def test_ledger_splitter_drag_persist_reset_keyboard_and_plotly_resize() -> None
         const ledger = await import(modUrl("ledger.js"));
 
         // 1. Pure clamping & coordinate conversion helpers
-        assert.equal(ledger.DEFAULT_LEDGER_SPLIT_PCT, 34);
+        assert.equal(ledger.DEFAULT_LEDGER_SPLIT_PCT, 40);
         assert.equal(ledger.MIN_LEDGER_SPLIT_PCT, 22);
         assert.equal(ledger.MAX_LEDGER_SPLIT_PCT, 62);
-        assert.equal(ledger.clampLedgerSplitPct("bad"), 34);
+        assert.equal(ledger.clampLedgerSplitPct("bad"), 40);
         assert.equal(ledger.clampLedgerSplitPct(5), 22);
         assert.equal(ledger.clampLedgerSplitPct(95), 62);
         assert.equal(ledger.clampLedgerSplitPct(44.26), 44.3);
@@ -362,16 +114,16 @@ def test_ledger_splitter_drag_persist_reset_keyboard_and_plotly_resize() -> None
         assert.equal(ledger.computeLedgerSplitPct(500, { left: 100, width: 1000 }), 40);
         assert.equal(ledger.computeLedgerSplitPct(120, { left: 100, width: 1000 }), 22);
         assert.equal(ledger.computeLedgerSplitPct(980, { left: 100, width: 1000 }), 62);
-        assert.equal(ledger.computeLedgerSplitPct(500, { left: 0, width: 0 }), 34);
+        assert.equal(ledger.computeLedgerSplitPct(500, { left: 0, width: 0 }), 40);
 
-        // 2. Default init sets 34% / 66% split
+        // 2. Default init sets 40% / 60% split
         ledgerSplit._rectFn = () => ({
           left: 100, top: 0, right: 1100, bottom: 400, width: 1000, height: 400,
         });
         ledger.initLedgerSplitter();
-        assert.equal(state.ledgerSplitPct, 34);
-        assert.equal(ledgerSplit.style.getPropertyValue("--ledger-chart-col"), "34%");
-        assert.equal(ledgerSplitter.getAttribute("aria-valuenow"), "34");
+        assert.equal(state.ledgerSplitPct, 40);
+        assert.equal(ledgerSplit.style.getPropertyValue("--ledger-chart-col"), "40%");
+        assert.equal(ledgerSplitter.getAttribute("aria-valuenow"), "40");
 
         // Enable plotted state to verify Plotly.Plots.resize triggers on resize
         ledgerChart.data = [{ x: ["2026-11-01"], y: [100] }];
@@ -379,7 +131,7 @@ def test_ledger_splitter_drag_persist_reset_keyboard_and_plotly_resize() -> None
 
         // 3. Pointer drag updates CSS variable, aria-valuenow, triggers Plotly resize, and persists
         ledgerSplitter.dispatchEvent({
-          type: "pointerdown", button: 0, pointerId: 2, clientX: 440,
+          type: "pointerdown", button: 0, pointerId: 2, clientX: 500,
         });
         assert.equal(ledgerSplitter.classList.contains("is-dragging"), true);
         assert.equal(ledgerSplit.classList.contains("is-dragging"), true);
@@ -398,25 +150,25 @@ def test_ledger_splitter_drag_persist_reset_keyboard_and_plotly_resize() -> None
         assert.ok(plotlyResizes.includes("chart-ledger"));
 
         // 4. Re-init restores persisted split preference without duplicating event listeners
-        state.ledgerSplitPct = 34;
+        state.ledgerSplitPct = 40;
         ledger.initLedgerSplitter();
         assert.equal(state.ledgerSplitPct, 45);
         assert.equal(ledgerSplit.style.getPropertyValue("--ledger-chart-col"), "45%");
 
-        // 5. Double-click resets to 34% and clears preference
+        // 5. Double-click resets to 40% and clears preference
         ledgerSplitter.dispatchEvent({ type: "dblclick" });
-        assert.equal(state.ledgerSplitPct, 34);
-        assert.equal(ledgerSplit.style.getPropertyValue("--ledger-chart-col"), "34%");
-        assert.equal(ledgerSplitter.getAttribute("aria-valuenow"), "34");
+        assert.equal(state.ledgerSplitPct, 40);
+        assert.equal(ledgerSplit.style.getPropertyValue("--ledger-chart-col"), "40%");
+        assert.equal(ledgerSplitter.getAttribute("aria-valuenow"), "40");
         assert.equal(store[LEDGER_SPLIT_KEY], undefined);
 
         // 6. Keyboard support: ArrowRight, ArrowLeft, Home, End, Enter, Space
         ledgerSplitter.dispatchEvent({ type: "keydown", key: "ArrowRight" });
-        assert.equal(state.ledgerSplitPct, 36);
-        assert.deepEqual(JSON.parse(store[LEDGER_SPLIT_KEY]), { leftPct: 36 });
+        assert.equal(state.ledgerSplitPct, 42);
+        assert.deepEqual(JSON.parse(store[LEDGER_SPLIT_KEY]), { leftPct: 42 });
 
         ledgerSplitter.dispatchEvent({ type: "keydown", key: "ArrowLeft" });
-        assert.equal(state.ledgerSplitPct, 34);
+        assert.equal(state.ledgerSplitPct, 40);
 
         ledgerSplitter.dispatchEvent({ type: "keydown", key: "Home" });
         assert.equal(state.ledgerSplitPct, 22);
@@ -425,14 +177,652 @@ def test_ledger_splitter_drag_persist_reset_keyboard_and_plotly_resize() -> None
         assert.equal(state.ledgerSplitPct, 62);
 
         ledgerSplitter.dispatchEvent({ type: "keydown", key: "Enter" });
-        assert.equal(state.ledgerSplitPct, 34);
+        assert.equal(state.ledgerSplitPct, 40);
         assert.equal(store[LEDGER_SPLIT_KEY], undefined);
 
         ledgerSplitter.dispatchEvent({ type: "keydown", key: "ArrowRight" });
-        assert.equal(state.ledgerSplitPct, 36);
+        assert.equal(state.ledgerSplitPct, 42);
         ledgerSplitter.dispatchEvent({ type: "keydown", key: " " });
-        assert.equal(state.ledgerSplitPct, 34);
+        assert.equal(state.ledgerSplitPct, 40);
         assert.equal(store[LEDGER_SPLIT_KEY], undefined);
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_ledger_chart_modes_zero_duplication_tooltips_and_open_ticker_dte() -> None:
+    result = _run_node_scenario(
+        """
+        const { state } = await import(modUrl("state.js"));
+        const { renderLedgerChart } = await import(modUrl("ledger_chart.js"));
+
+        const chartPoints = [
+          {
+            date: "2026-11-01",
+            label: "2026-11-01",
+            cumulative_realized_ex_fee: 300,
+            cumulative_premium_ex_fee: 450,
+            period_pnl_ex_fee: 300,
+            period_premium_ex_fee: 450,
+            fees: 2.2,
+            cumulative_fees: 2.2,
+            cumulative_after_fee: 297.8,
+            drawdown_ex_fee: 0,
+          },
+          {
+            date: "2026-11-05",
+            label: "2026-11-05",
+            cumulative_realized_ex_fee: 220,
+            cumulative_premium_ex_fee: 520,
+            period_pnl_ex_fee: -80,
+            period_premium_ex_fee: 70,
+            fees: 1.5,
+            cumulative_fees: 3.7,
+            cumulative_after_fee: 216.3,
+            drawdown_ex_fee: -80,
+          },
+        ];
+
+        // 1. Equity mode with Net Premium + After-Fee enabled
+        state.ledgerChartMode = "equity";
+        state.ledgerShowPremium = true;
+        state.ledgerShowAfterFee = true;
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "realized",
+          chart_points: chartPoints,
+        });
+
+        let lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces.length, 3);
+        assert.equal(lastCall.traces[0].name, "Realized (Ex-Fee)");
+        assert.equal(lastCall.traces[1].name, "Net Option Premium");
+        assert.equal(lastCall.traces[2].name, "After-Fee Realized");
+        assert.equal(lastCall.traces[0].fillcolor, "rgba(15, 110, 79, 0.11)");
+        for (const tr of lastCall.traces) {
+          assert.ok(!tr.hovertemplate.includes("2026-11-01"));
+          assert.ok(!tr.hovertemplate.includes("2026-11-05"));
+          for (const cd of tr.customdata) {
+            assert.ok(!cd.join(" ").includes("2026-11-"));
+          }
+        }
+        assert.notEqual(lastCall.traces[0].hovertemplate, lastCall.traces[1].hovertemplate);
+        assert.notEqual(lastCall.traces[1].hovertemplate, lastCall.traces[2].hovertemplate);
+
+        // 2. Daily P&L bar mode
+        state.ledgerChartMode = "daily";
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "realized",
+          chart_points: chartPoints,
+        });
+        lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces.length, 1);
+        assert.equal(lastCall.traces[0].type, "bar");
+        assert.deepEqual(lastCall.traces[0].y, [300, -80]);
+        assert.ok(lastCall.traces[0].hovertemplate.includes("Day P&L"));
+
+        // 3. Drawdown area mode
+        state.ledgerChartMode = "drawdown";
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "realized",
+          chart_points: chartPoints,
+        });
+        lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces.length, 1);
+        assert.equal(lastCall.traces[0].type, "scatter");
+        assert.equal(lastCall.traces[0].fillcolor, "rgba(168, 32, 32, 0.11)");
+        assert.deepEqual(lastCall.traces[0].y, [0, -80]);
+
+        // 4. Case 2: By Strategy distinct tooltips + bar click filter CustomEvent
+        const filterEvents = [];
+        document.addEventListener("ibkr:ledger-chart-filter", (ev) => filterEvents.push(ev.detail));
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "strategy",
+          view: "realized",
+          include_stock_gain: false,
+          breakdowns: [
+            {
+              key: "BULL_PUT_SPREAD",
+              label: "BULL PUT SPREAD",
+              trade_count: 3,
+              roll_count: 1,
+              win_count: 2,
+              loss_count: 1,
+              win_rate_pct: 66.7,
+              net_premium_ex_fee: 400,
+              realized_pnl_ex_fee: 280,
+              stock_realized_pnl_ex_fee: 0,
+              fees: 4.5,
+            },
+          ],
+        });
+        lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces.length, 2);
+        assert.notEqual(lastCall.traces[0].text[0], lastCall.traces[1].text[0]);
+        assert.ok(lastCall.traces[0].text[0].includes("Realized P&L (Ex-Fee)"));
+        assert.ok(lastCall.traces[1].text[0].includes("Net Option Premium"));
+
+        ledgerChart._emitPlot("plotly_click", {
+          points: [{ customdata: "BULL_PUT_SPREAD", y: "BULL PUT SPREAD" }],
+        });
+        assert.deepEqual(filterEvents[0], { kind: "strategy", value: "BULL_PUT_SPREAD" });
+
+        // 5. Case 1: Open MTM position + ticker_dte mode
+        const openPositions = [
+          {
+            position_key: "p1",
+            underlying: "NVDA",
+            asset_class: "OPT",
+            strategy_type: "SHORT_PUT",
+            symbol: "NVDA 261218P00130000",
+            expiry: "20261218",
+            strike: 130,
+            right: "P",
+            quantity: -2,
+            avg_cost_price: 4.0,
+            mark_price: 1.5,
+            mark_source: "LIVE_GATEWAY",
+            unrealized_pnl_ex_fee: 500,
+            fees: 2.2,
+            dte: 6,
+            profit_captured_pct: 62.5,
+          },
+          {
+            position_key: "p2",
+            underlying: "NVDA",
+            asset_class: "OPT",
+            strategy_type: "COVERED_CALL",
+            symbol: "NVDA 261224C00150000",
+            expiry: "20261224",
+            strike: 150,
+            right: "C",
+            quantity: -1,
+            avg_cost_price: 2.0,
+            mark_price: 2.5,
+            mark_source: "FLEX_MARK",
+            unrealized_pnl_ex_fee: -50,
+            fees: 1.1,
+            dte: 12,
+            profit_captured_pct: -25.0,
+          },
+        ];
+        state.ledgerOpenChartMode = "position";
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "open_mtm",
+          open_positions: openPositions,
+        });
+        lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.ok(lastCall.traces[0].text[1].includes("DTE: 6d"));
+        assert.ok(lastCall.traces[0].text[1].includes("Credit Captured: 62.5%"));
+
+        state.ledgerOpenChartMode = "ticker_dte";
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "open_mtm",
+          open_positions: openPositions,
+        });
+        lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces[0].x[0], 450);
+        assert.ok(lastCall.traces[0].y[0].includes("NVDA"));
+        assert.ok(lastCall.traces[0].y[0].includes("6d"));
+        ledgerChart._emitPlot("plotly_click", { points: [{ customdata: "NVDA" }] });
+        assert.deepEqual(filterEvents[1], { kind: "ticker", value: "NVDA" });
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_ledger_kpis_6_cards_for_realized_and_open_mtm() -> None:
+    result = _run_node_scenario(
+        """
+        const { state, dom } = await import(modUrl("state.js"));
+        const ledger = await import(modUrl("ledger.js"));
+
+        const realizedPayload = {
+          status: {
+            flex_configured: true,
+            gateway_sync_enabled: false,
+            execution_count: 4,
+            open_position_count: 1,
+          },
+          report: {
+            window: "1M",
+            ticker: "ALL",
+            group_by: "campaigns",
+            view: "realized",
+            include_stock_gain: false,
+            available_tickers: ["NVDA", "AVGO"],
+            kpis: {
+              realized_pnl_ex_fee: 640,
+              stock_pnl_ex_fee: 0,
+              total_pnl_ex_fee: 640,
+              net_premium_ex_fee: 720,
+              fees: 12.5,
+              win_rate_pct: 75.0,
+              closed_count: 4,
+              open_count: 1,
+              roll_count: 2,
+              unrealized_mtm_ex_fee: null,
+              profit_factor: 3.25,
+              avg_win_ex_fee: 260,
+              avg_loss_ex_fee: -140,
+              expectancy_ex_fee: 160,
+              max_drawdown_ex_fee: -140,
+              best_campaign_pnl: 400,
+              worst_campaign_pnl: -140,
+              fee_drag_pct: 1.6,
+            },
+            campaigns: [],
+            breakdowns: [],
+            executions: [],
+            open_positions: [],
+            chart_points: [],
+          },
+        };
+
+        nextFetchImpl = async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(realizedPayload),
+        });
+        await ledger.loadLedger();
+        const kpiHtml = dom.ledgerKpiStrip.innerHTML;
+        assert.equal((kpiHtml.match(/ledger-kpi-card/g) || []).length >= 6, true);
+        assert.equal(kpiHtml.split('<div class="ledger-kpi-card').length - 1, 6);
+        assert.ok(kpiHtml.includes("Profit Factor"));
+        assert.ok(kpiHtml.includes("3.25"));
+        assert.ok(kpiHtml.includes("Max Drawdown &amp; Range"));
+        assert.ok(kpiHtml.includes("Fee Drag: 1.6% of wins"));
+        assert.equal(dom.ledgerChartToolbar.hidden, false);
+        assert.equal(dom.ledgerChartModeGroup.hidden, false);
+        assert.equal(dom.ledgerOpenChartModeGroup.hidden, true);
+        assert.equal(dom.ledgerStatusFilter.hidden, false);
+
+        // Switch to strategy breakdown -> chart toolbar & campaign-only controls hide
+        state.ledgerGroupBy = "strategy";
+        ledger.syncLedgerControlStates({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "strategy",
+          view: "realized",
+          available_tickers: ["NVDA"],
+        });
+        assert.equal(dom.ledgerChartToolbar.hidden, true);
+        assert.equal(dom.ledgerStatusFilter.hidden, true);
+        assert.equal(dom.ledgerExpandAllBtn.hidden, true);
+
+        // Open MTM view -> 6 KPI cards + open chart mode group visible
+        state.ledgerView = "open_mtm";
+        const openPayload = {
+          status: realizedPayload.status,
+          report: {
+            window: "1M",
+            ticker: "ALL",
+            group_by: "campaigns",
+            view: "open_mtm",
+            include_stock_gain: false,
+            available_tickers: ["NVDA"],
+            kpis: {
+              realized_pnl_ex_fee: 0,
+              stock_pnl_ex_fee: 0,
+              total_pnl_ex_fee: 0,
+              net_premium_ex_fee: 0,
+              fees: 0,
+              win_rate_pct: null,
+              closed_count: 0,
+              open_count: 1,
+              roll_count: 0,
+              unrealized_mtm_ex_fee: 450,
+              expiring_soon_count: 1,
+              next_expiry: "20261218",
+              next_expiry_dte: 5,
+              avg_credit_captured_pct: 62.5,
+              tp50_ready_count: 1,
+            },
+            campaigns: [],
+            breakdowns: [],
+            executions: [],
+            open_positions: [
+              {
+                position_key: "p1",
+                underlying: "NVDA",
+                asset_class: "OPT",
+                strategy_type: "SHORT_PUT",
+                symbol: "NVDA 261218P00130000",
+                expiry: "20261218",
+                strike: 130,
+                right: "P",
+                quantity: -2,
+                avg_cost_price: 4.0,
+                mark_price: 1.5,
+                mark_source: "LIVE_GATEWAY",
+                cost_basis_ex_fee: -800,
+                market_value: -300,
+                unrealized_pnl_ex_fee: 500,
+                fees: 2.2,
+                dte: 5,
+                profit_captured_pct: 62.5,
+              },
+            ],
+            chart_points: [],
+          },
+        };
+        nextFetchImpl = async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(openPayload),
+        });
+        await ledger.loadLedger();
+        const openKpiHtml = dom.ledgerKpiStrip.innerHTML;
+        assert.equal(openKpiHtml.split('<div class="ledger-kpi-card').length - 1, 6);
+        assert.ok(openKpiHtml.includes("Avg Credit Captured"));
+        assert.ok(openKpiHtml.includes("62.5%"));
+        assert.ok(openKpiHtml.includes("Expiring Soon (&lt;=7d)"));
+        assert.ok(openKpiHtml.includes("ledger-kpi-card--warn"));
+        assert.equal(dom.ledgerChartToolbar.hidden, false);
+        assert.equal(dom.ledgerChartModeGroup.hidden, true);
+        assert.equal(dom.ledgerOpenChartModeGroup.hidden, false);
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_ledger_tables_filter_sort_expand_all_open_mtm_and_csv() -> None:
+    result = _run_node_scenario(
+        """
+        const { state, dom } = await import(modUrl("state.js"));
+        const tables = await import(modUrl("ledger_tables.js"));
+
+        const payload = {
+          status: { flex_configured: true },
+          report: {
+            window: "ALL",
+            ticker: "ALL",
+            group_by: "campaigns",
+            view: "realized",
+            include_stock_gain: false,
+            campaigns: [
+              {
+                campaign_id: "c1",
+                underlying: "NVDA",
+                strategy_type: "BULL_PUT_SPREAD",
+                status: "CLOSED",
+                roll_count: 1,
+                initial_summary: "130/125P",
+                current_summary: "135/130P",
+                net_premium_ex_fee: 410,
+                realized_pnl_ex_fee: 320,
+                stock_realized_pnl_ex_fee: 0,
+                fees: 4.2,
+                steps: [
+                  {
+                    step_index: 1,
+                    executed_at: "2026-11-01T14:30:00Z",
+                    action: "OPEN",
+                    asset_class: "OPT",
+                    roll_label: "OPEN",
+                    summary: "Sell 130/125P",
+                    strike_summary: "130/125P",
+                    contracts: 2,
+                    cashflow_ex_fee: 300,
+                    realized_pnl_ex_fee: 0,
+                    fees: 2.1,
+                  },
+                ],
+              },
+              {
+                campaign_id: "c2",
+                underlying: "AVGO",
+                strategy_type: "COVERED_CALL",
+                status: "OPEN",
+                roll_count: 0,
+                initial_summary: "180C",
+                current_summary: "180C",
+                net_premium_ex_fee: 150,
+                realized_pnl_ex_fee: 500,
+                stock_realized_pnl_ex_fee: 0,
+                fees: 1.5,
+                steps: [],
+              },
+            ],
+            breakdowns: [],
+            executions: [],
+            open_positions: [
+              {
+                position_key: "op1",
+                underlying: "NVDA",
+                asset_class: "OPT",
+                strategy_type: "SHORT_PUT",
+                symbol: "NVDA 261218P00130000",
+                expiry: "20261218",
+                strike: 130,
+                right: "P",
+                quantity: -2,
+                avg_cost_price: 4.0,
+                mark_price: 1.6,
+                mark_source: "LIVE_GATEWAY",
+                market_value: -320,
+                unrealized_pnl_ex_fee: 480,
+                fees: 2.1,
+                dte: 5,
+                profit_captured_pct: 60.0,
+              },
+              {
+                position_key: "op2",
+                underlying: "AAPL",
+                asset_class: "STK",
+                strategy_type: "STOCK_LOT",
+                symbol: "AAPL",
+                quantity: 100,
+                avg_cost_price: 220,
+                mark_price: null,
+                mark_source: "NONE",
+                market_value: null,
+                unrealized_pnl_ex_fee: null,
+                fees: 1.0,
+                dte: null,
+                profit_captured_pct: null,
+              },
+            ],
+          },
+        };
+        state.ledgerData = payload;
+
+        // 1. Expand All + timeline column headers
+        tables.toggleAllCampaignsExpand();
+        assert.equal(state.ledgerExpandedIds.c1, true);
+        assert.equal(dom.ledgerExpandAllBtn.textContent, "Collapse All");
+        assert.ok(dom.ledgerTableBody.innerHTML.includes("ledger-timeline-head"));
+        assert.ok(dom.ledgerTableBody.innerHTML.includes("data-ledger-desk-ticker=\\"NVDA\\""));
+
+        tables.toggleAllCampaignsExpand();
+        assert.equal(state.ledgerExpandedIds.c1, undefined);
+        assert.equal(dom.ledgerExpandAllBtn.textContent, "Expand All");
+
+        // 2. Column sort + aria-sort
+        tables.sortLedgerByColumn("realized_pnl", "desc");
+        assert.ok(dom.ledgerTableHead.innerHTML.includes('aria-sort="descending"'));
+        const posAvgo = dom.ledgerTableBody.innerHTML.indexOf("AVGO");
+        const posNvda = dom.ledgerTableBody.innerHTML.indexOf("NVDA");
+        assert.ok(posAvgo !== -1 && posNvda !== -1 && posAvgo < posNvda);
+
+        // 3. Status + search filter + CSV export
+        state.ledgerStatusFilter = "CLOSED";
+        state.ledgerSearchQuery = '135/130P';
+        tables.renderLedgerTable(payload);
+        assert.ok(dom.ledgerTableBody.innerHTML.includes("NVDA"));
+        assert.ok(!dom.ledgerTableBody.innerHTML.includes("AVGO"));
+        const csvCamps = tables.buildVisibleLedgerCsv(payload);
+        assert.ok(csvCamps.includes("Campaign ID,Ticker,Strategy"));
+        assert.ok(csvCamps.includes("NVDA"));
+        assert.ok(!csvCamps.includes("AVGO"));
+
+        // 4. Open MTM 11-col table + nulls-last sorting + DTE/% Capt. styling
+        state.ledgerStatusFilter = "ALL";
+        state.ledgerSearchQuery = "";
+        state.ledgerSort = { col: null, dir: "desc" };
+        payload.report.view = "open_mtm";
+        tables.sortLedgerByColumn("dte", "asc");
+        assert.ok(dom.ledgerTableHead.innerHTML.includes("DTE"));
+        assert.ok(dom.ledgerTableHead.innerHTML.includes("% Capt."));
+        assert.ok(dom.ledgerTableBody.innerHTML.includes("ledger-dte-urgent"));
+        assert.ok(dom.ledgerTableBody.innerHTML.includes("ledger-captured-ready"));
+        assert.ok(dom.ledgerTableBody.innerHTML.includes('data-ledger-desk-ticker="AAPL"'));
+        // Null DTE (AAPL) sorts last even in asc order
+        assert.ok(
+          dom.ledgerTableBody.innerHTML.indexOf("NVDA 261218P00130000") <
+            dom.ledgerTableBody.innerHTML.indexOf("AAPL")
+        );
+
+        tables.sortLedgerByColumn("dte", "desc");
+        // Null DTE (AAPL) still sorts last in desc order
+        assert.ok(
+          dom.ledgerTableBody.innerHTML.indexOf("NVDA 261218P00130000") <
+            dom.ledgerTableBody.innerHTML.indexOf("AAPL")
+        );
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_ledger_chart_reattaches_after_purge_and_table_sort_retains_focus() -> None:
+    result = _run_node_scenario(
+        """
+        const { state, dom } = await import(modUrl("state.js"));
+        const { renderLedgerChart, renderLedgerEmptyPlaceholder } = await import(
+          modUrl("ledger_chart.js")
+        );
+        const { sortLedgerByColumn } = await import(modUrl("ledger_tables.js"));
+
+        let resizeInitCount = 0;
+        window.ResizeObserver = class FakeResizeObserver {
+          constructor() {
+            resizeInitCount += 1;
+          }
+          observe() {}
+        };
+
+        const pts = [
+          {
+            date: "2026-11-01",
+            label: "2026-11-01",
+            cumulative_realized_ex_fee: 100,
+            cumulative_premium_ex_fee: 120,
+            period_pnl_ex_fee: 100,
+            period_premium_ex_fee: 120,
+            fees: 1.0,
+            cumulative_fees: 1.0,
+            cumulative_after_fee: 99.0,
+            drawdown_ex_fee: 0,
+          },
+        ];
+
+        // 1. Initial timeline render attaches ResizeObserver + plotly_click + plotly_relayout
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "realized",
+          chart_points: pts,
+        });
+        assert.equal(resizeInitCount, 1);
+        assert.equal(dom.ledgerChartEl._ledgerResizeAttached, true);
+        assert.equal(dom.ledgerChartEl._ledgerClickAttached, true);
+        assert.equal(dom.ledgerChartEl._ledgerRelayoutAttached, true);
+
+        // 2. Empty placeholder purges Plotly & resets Plotly listener flags, keeping ResizeObserver
+        renderLedgerEmptyPlaceholder("Empty");
+        assert.equal(dom.ledgerChartEl._ledgerClickAttached, false);
+        assert.equal(dom.ledgerChartEl._ledgerRelayoutAttached, false);
+        assert.equal(dom.ledgerChartEl._ledgerResizeAttached, true);
+
+        // 3. Returning to plotted state re-attaches Plotly handlers without duping ResizeObserver
+        const filterEvents = [];
+        document.addEventListener("ibkr:ledger-chart-filter", (ev) => filterEvents.push(ev.detail));
+        renderLedgerChart({
+          window: "1M",
+          ticker: "ALL",
+          group_by: "ticker",
+          view: "realized",
+          include_stock_gain: false,
+          breakdowns: [
+            {
+              key: "NVDA",
+              label: "NVDA",
+              trade_count: 1,
+              roll_count: 0,
+              win_count: 1,
+              loss_count: 0,
+              win_rate_pct: 100,
+              net_premium_ex_fee: 120,
+              realized_pnl_ex_fee: 100,
+              stock_realized_pnl_ex_fee: 0,
+              fees: 1.0,
+            },
+          ],
+        });
+        assert.equal(resizeInitCount, 1);
+        assert.equal(dom.ledgerChartEl._ledgerClickAttached, true);
+        dom.ledgerChartEl._emitPlot("plotly_click", { points: [{ customdata: "NVDA" }] });
+        assert.deepEqual(filterEvents, [{ kind: "ticker", value: "NVDA" }]);
+
+        // 4. Focus retention across sortLedgerByColumn re-render
+        const preBtn = new FakeNode("button");
+        preBtn.setAttribute("data-ledger-sort", "realized_pnl");
+        dom.ledgerTableHead.appendChild(preBtn);
+        preBtn.focus();
+        assert.equal(document.activeElement, preBtn);
+
+        let refocused = false;
+        const postBtn = new FakeNode("button");
+        postBtn.setAttribute("data-ledger-sort", "realized_pnl");
+        postBtn.focus = () => {
+          refocused = true;
+          document.activeElement = postBtn;
+        };
+        const origQuerySelector = dom.ledgerTableHead.querySelector.bind(dom.ledgerTableHead);
+        dom.ledgerTableHead.querySelector = (sel) => {
+          if (sel === '[data-ledger-sort="realized_pnl"]') return postBtn;
+          return origQuerySelector(sel);
+        };
+
+        state.ledgerData = {
+          status: { flex_configured: true },
+          report: {
+            window: "ALL",
+            ticker: "ALL",
+            group_by: "campaigns",
+            view: "realized",
+            include_stock_gain: false,
+            campaigns: [],
+          },
+        };
+        sortLedgerByColumn("realized_pnl", "desc");
+        assert.equal(refocused, true);
+        assert.equal(document.activeElement, postBtn);
 
         console.log(JSON.stringify({ ok: true }));
         """

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 
 import numpy as np
@@ -16,11 +16,13 @@ from src.analytics.backtest import (
 )
 from src.analytics.backtest.engine import _simulate_bars
 from src.analytics.backtest.pricing import evaluate_trade_step_on_bar, lookup_legs_on_bar
-from src.analytics.bsm_fallback import DAYS_PER_YEAR, DEFAULT_RISK_FREE_RATE, bsm_greeks, bsm_price
+from src.analytics.bsm_fallback import DEFAULT_RISK_FREE_RATE
 from src.analytics.strategies import evaluate_strategy
 from src.analytics.strategies.engine import strategy_risk_metrics
 from src.storage.backtest_store import DailyChainBar
-from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionRight, SnapshotMeta
+from src.storage.schema import SnapshotMeta
+from tests.support.factories import make_chain_df
+from tests.support.factories import trading_days as _trading_days
 
 
 def _make_chain_df(
@@ -34,80 +36,20 @@ def _make_chain_df(
     iv: float = 0.35,
     omit_greeks: bool = False,
 ) -> pl.DataFrame:
-    rows: list[dict[str, Any]] = []
-    conid = 30_000
-    ts_str = ts_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    day_d = date.fromisoformat(market_date)
-    for expiry, explicit_dte in expiries:
-        dte = (
-            explicit_dte if explicit_dte >= 0 else max(0, (date.fromisoformat(expiry) - day_d).days)
-        )
-        t_years = max(float(dte), 0.5) / DAYS_PER_YEAR
-        for strike in strikes:
-            for right in ("C", "P"):
-                right_lit: OptionRight = "C" if right == "C" else "P"
-                conid += 1
-                s_arr = np.array([spot], dtype=np.float64)
-                k_arr = np.array([strike], dtype=np.float64)
-                t_arr = np.array([t_years], dtype=np.float64)
-                iv_arr = np.array([iv], dtype=np.float64)
-                c_arr = np.array([right_lit == "C"], dtype=np.bool_)
-                theo = float(
-                    bsm_price(s_arr, k_arr, t_arr, DEFAULT_RISK_FREE_RATE, iv_arr, c_arr)[0]
-                )
-                d_arr, g_arr, th_arr, v_arr = bsm_greeks(
-                    s_arr, k_arr, t_arr, DEFAULT_RISK_FREE_RATE, iv_arr, c_arr
-                )
-                bid = round(max(0.05, theo - 0.05), 2)
-                ask = round(max(0.10, theo + 0.05), 2)
-                mid = round((bid + ask) / 2.0, 2)
-                oi = 800
-                if right_lit == "P" and abs(strike - 95.0) < 0.01:
-                    oi = 10_000
-                elif right_lit == "C" and abs(strike - 105.0) < 0.01:
-                    oi = 11_000
-                rows.append(
-                    {
-                        "snapshot_id": snapshot_id,
-                        "snapshot_ts_utc": ts_str,
-                        "market_date": market_date,
-                        "market_data_type": 3,
-                        "underlying": "NVDA",
-                        "underlying_conid": 4815,
-                        "underlying_price": spot,
-                        "option_conid": conid,
-                        "expiry": expiry,
-                        "dte": dte,
-                        "strike": strike,
-                        "moneyness_pct": round((strike - spot) / spot * 100.0, 4),
-                        "right": right_lit,
-                        "bid": bid,
-                        "ask": ask,
-                        "mid": mid,
-                        "last": mid,
-                        "close": round(max(0.05, mid - 0.04), 2),
-                        "mark_price": mid,
-                        "volume": 200,
-                        "open_interest": oi,
-                        "iv": None if omit_greeks else iv,
-                        "delta": None if omit_greeks else float(d_arr[0]),
-                        "gamma": None if omit_greeks else float(g_arr[0]),
-                        "theta": None if omit_greeks else float(th_arr[0]),
-                        "vega": None if omit_greeks else float(v_arr[0]),
-                        "greeks_source": "NONE" if omit_greeks else "IBKR_MODEL",
-                    }
-                )
-    return pl.DataFrame(rows, schema=OPTION_CHAIN_POLARS_SCHEMA)
-
-
-def _trading_days(start: date, count: int) -> list[date]:
-    days: list[date] = []
-    cur = start
-    while len(days) < count:
-        if cur.weekday() < 5:
-            days.append(cur)
-        cur += timedelta(days=1)
-    return days
+    return make_chain_df(
+        snapshot_id=snapshot_id,
+        ts_utc=ts_utc,
+        market_date=market_date,
+        spot=spot,
+        strikes=strikes,
+        expiries=expiries,
+        iv=iv,
+        omit_greeks=omit_greeks,
+        conid_base=30_000,
+        volume=200,
+        wall_oi_95_105=(10_000, 11_000),
+        close_offset=0.04,
+    )
 
 
 def _build_multi_bar_series(

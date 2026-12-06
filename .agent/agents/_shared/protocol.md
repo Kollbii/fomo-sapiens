@@ -1,7 +1,7 @@
 ## Shared Sub-Agent Protocol (all agents)
 
 **Hard invariants — never violate, never "temporarily" relax:**
-1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`). Never weaken `src/core/security.py`.
+1. No order/mutation APIs (`placeOrder`, `cancelOrder`, `reqGlobalCancel`, `exerciseOptions`, `whatIfOrder[Async]`) and no account queries (`reqAccountSummary`, `reqPositions`, `reqPnL`, `managedAccounts`) — the sole scoped exception is `reqExecutionsAsync`/`reqPositionsAsync` inside `src/broker/ledger_sync.py` when `ENABLE_GATEWAY_LEDGER_SYNC=true` (dropping account IDs immediately). Never weaken `src/core/security.py`.
 2. Every user ticker passes `TickerValidator.validate()` before touching file paths or IBKR contracts.
 3. Never request an unfiltered chain: weekly `[dte_min, dte_max]` DTE + `range_pct` + `strike_step` filters, pages `<= 80`, corridor `<= 90` (`88` options + `1` spot = `89 <= 90`, keeping a 10-line buffer below IBKR's 100-line ceiling), every `reqMktData` paired with `cancelMktData` in `finally:`.
 4. Never block the event loop (`time.sleep`, sync sockets). Use `asyncio.sleep` and `*Async` ib-async calls.
@@ -22,5 +22,5 @@
     contracts_touched: <public functions / API routes / CSV columns / config keys / CSS ids changed, or "none">
     tests: <command + result>
     docs_impact: <which docs/*.md need sync, or "none">
-    next: <suggested next agent: doc-sync-auditor | safety-reviewer | qa-git-runner | <domain agent>>
+    next: <suggested next agent: doc-sync-auditor | safety-reviewer | ux-ui-reviewer | qa-usability-eng | refactoring-specialist | performance-optimizer | qa-git-runner | <domain agent>>
     notes: <blockers, assumptions, risks — 1-3 lines>

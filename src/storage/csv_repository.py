@@ -17,12 +17,14 @@ from pydantic import ValidationError
 from src.core.config import PROJECT_ROOT, StorageSettings
 from src.core.exceptions import SnapshotNotFoundError, StorageSchemaError
 from src.core.security import TickerValidator
+from src.core.time_utils import utc_now_iso as _utc_now_iso
 from src.storage._atomic import (
     StatSig,
     atomic_copy_file,
     atomic_write_bytes,
     atomic_write_csv,
     path_stat_sig,
+    read_validated_csv,
 )
 from src.storage.quality import measure_quote_quality
 from src.storage.schema import (
@@ -46,10 +48,6 @@ def make_snapshot_id(ticker: str, ts: datetime) -> str:
     """`{TICKER}_{YYYYMMDD_HHMMSS}` in UTC."""
     symbol = TickerValidator.validate(ticker)
     return f"{symbol}_{ts.astimezone(UTC).strftime(SNAPSHOT_ID_TS_FORMAT)}"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _clone_snapshot_meta(meta: SnapshotMeta) -> SnapshotMeta:
@@ -240,19 +238,13 @@ class CSVRepository:
 
     # ------------------------------------------------------------------ read
     def _read_csv(self, path: Path) -> pl.DataFrame:
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                header = fh.readline().strip().split(",")
-            if tuple(header) != COLUMNS:
-                raise StorageSchemaError(
-                    f"{path.name}: header does not match the {len(COLUMNS)}-column schema"
-                )
-            df = pl.read_csv(path, schema=OPTION_CHAIN_POLARS_SCHEMA)
-        except StorageSchemaError:
-            raise
-        except (pl.exceptions.PolarsError, UnicodeDecodeError, OSError) as exc:
-            raise StorageSchemaError(f"{path.name}: unreadable or corrupt CSV: {exc}") from exc
-        return validate_frame(df, path.name)
+        return read_validated_csv(
+            path,
+            columns=COLUMNS,
+            schema=OPTION_CHAIN_POLARS_SCHEMA,
+            non_nullable=NON_NULLABLE_COLUMNS,
+            allow_empty=False,
+        )
 
     def load_snapshot(self, ticker: str, snapshot_id: str) -> pl.DataFrame:
         path = self.snapshot_path(ticker, snapshot_id)

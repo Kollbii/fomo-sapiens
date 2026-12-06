@@ -1,0 +1,28 @@
+<!-- Sticky Mini Context Bar (Revealed when Control Bar scrolls out of view) -->
+<aside id="sticky-context-bar" class="sticky-context-bar" aria-label="Active Ticker Context" aria-hidden="true" inert>
+  <div class="sticky-context-inner">
+    <div class="sticky-context-meta">
+      <span id="sticky-logo" class="wl-logo wl-logo--toggle" aria-hidden="true"></span>
+      <button
+        type="button"
+        id="sticky-ticker"
+        class="sticky-context-ticker"
+        title="Jump to top and switch ticker"
+      >{{ default_ticker }}</button>
+      <span id="sticky-spot" class="sticky-context-spot">&mdash;</span>
+      <span id="sticky-walls" class="sticky-context-walls">CW &mdash; | PW &mdash;</span>
+      <span id="sticky-snap" class="sticky-context-snap">CACHE</span>
+    </div>
+    <div id="sticky-workspace-tabs" class="sticky-context-tabs" role="tablist" aria-label="Workspace Switcher">
+      <button type="button" class="workspace-tab workspace-tab--compact is-active" role="tab" data-workspace-tab="screener" aria-selected="true">Screener</button>
+      <button type="button" class="workspace-tab workspace-tab--compact" role="tab" data-workspace-tab="desk" aria-selected="false">Ticker Desk</button>
+      <button type="button" class="workspace-tab workspace-tab--compact" role="tab" data-workspace-tab="portfolio" aria-selected="false">Portfolio</button>
+      <button type="button" class="workspace-tab workspace-tab--compact" role="tab" data-workspace-tab="backtest" aria-selected="false">Backtest</button>
+      <button type="button" class="workspace-tab workspace-tab--compact" role="tab" data-workspace-tab="all" aria-selected="false" hidden>All</button>
+    </div>
+    <div class="sticky-context-actions">
+      <button type="button" id="sticky-refresh-btn" class="btn btn-sm btn-primary btn--network" data-action-scope="network" title="Pull fresh option chain snapshot from IBKR Gateway">REFRESH</button>
+      <button type="button" id="sticky-top-btn" class="btn btn-sm" title="Scroll back to top">&uarr; TOP</button>
+    </div>
+  </div>
+</aside>

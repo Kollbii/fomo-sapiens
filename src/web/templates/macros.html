@@ -1,0 +1,31 @@
+{% macro bt_info_btn(tip, label) -%}
+<button type="button" class="bt-info-btn" data-tip="{{ tip }}" aria-label="Info: {{ label }}">i</button>
+{%- endmacro %}
+
+{% macro bt_field_head(label_text, tip, info_label, for_id="") -%}
+<div class="backtest-field-head">
+  {%- if for_id %}
+  <label class="field-label" for="{{ for_id }}">{{ label_text }}</label>
+  {%- else %}
+  <span class="field-label">{{ label_text }}</span>
+  {%- endif %}
+  {{ bt_info_btn(tip, info_label) }}
+</div>
+{%- endmacro %}
+
+{% macro split_separator(id, base_class, aria_label, title, vmin, vmax, vnow) -%}
+<div
+  id="{{ id }}"
+  class="{{ base_class }}"
+  role="separator"
+  aria-orientation="vertical"
+  aria-label="{{ aria_label }}"
+  aria-valuemin="{{ vmin }}"
+  aria-valuemax="{{ vmax }}"
+  aria-valuenow="{{ vnow }}"
+  tabindex="0"
+  title="{{ title }}"
+>
+  <span class="{{ base_class }}__grip" aria-hidden="true"></span>
+</div>
+{%- endmacro %}

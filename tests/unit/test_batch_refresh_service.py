@@ -80,7 +80,7 @@ def _rows(
                 dte=37,
                 strike=strike,
                 moneyness_pct=(strike - 145.0) / 145.0,
-                right=right,  # type: ignore[arg-type]
+                right=right,
                 bid=2.0,
                 ask=2.2,
                 mid=2.1,
@@ -781,7 +781,7 @@ def test_gateway_error_without_finished_page_saves_nothing(tmp_path: Path) -> No
 
 
 def test_partial_save_failure_is_reported_and_batch_still_stops(tmp_path: Path) -> None:
-    svc, batch, fetcher, _, _ = _make(
+    svc, batch, _fetcher, _, _ = _make(
         tmp_path, failures={"NVDA": GatewayConnectionError("Lost during chain_fetch")}
     )
 

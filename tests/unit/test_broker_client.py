@@ -216,6 +216,10 @@ def _conn_state(client: IBKRBrokerClient) -> str:
     return client.connection_state
 
 
+def _conn_notice(client: IBKRBrokerClient) -> str | None:
+    return client.connection_notice
+
+
 def test_run_stage_times_out_recycles_socket_and_tracks_connection_state() -> None:
     fake_ib = FakeChainIB()
     client = IBKRBrokerClient(Settings(), ib_factory=lambda: fake_ib)
@@ -245,7 +249,7 @@ def test_run_stage_times_out_recycles_socket_and_tracks_connection_state() -> No
     assert not client.is_connected
     assert not client.was_connected
     assert _conn_state(client) == "timeout_reset"
-    assert client.connection_notice == (
+    assert _conn_notice(client) == (
         "Socket recycled after Gateway time-out during underlying qualification (NVDA); "
         "auto-reconnects on next pull"
     )

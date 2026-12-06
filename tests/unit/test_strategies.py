@@ -32,6 +32,7 @@ from src.analytics.strategies import (
     try_suggest_strategy_legs_from_walls,
 )
 from src.analytics.strategies.builders import _select_iron_condor
+from src.analytics.strategies.chain import prepare_rows
 from src.analytics.walls import compute_walls
 from src.storage.schema import OPTION_CHAIN_POLARS_SCHEMA, OptionContractRow, OptionRight
 
@@ -558,6 +559,8 @@ def test_preset_strategies_order_literals_and_every_preset_builds() -> None:
         "IRON_CONDOR",
         "BEAR_CALL_SPREAD",
         "BEAR_PUT_SPREAD",
+        "SHORT_PUT",
+        "COVERED_CALL",
     )
     assert get_args(PresetStrategyKind) == PRESET_STRATEGIES
     assert set(get_args(StrategyKind)) == {*PRESET_STRATEGIES, "CUSTOM"}
@@ -1406,3 +1409,10 @@ def test_repick_validation_errors() -> None:
             [leg.model_copy(update={"expiry": "2030-01-18"}) for leg in current],
             df,
         )
+
+
+@pytest.mark.parametrize("bad_spot", [0.0, -10.0, math.nan, math.inf, -math.inf])
+def test_prepare_rows_rejects_non_finite_or_non_positive_spot(bad_spot: float) -> None:
+    df = _build_synthetic_chain(spot=100.0).with_columns(pl.lit(bad_spot).alias("underlying_price"))
+    with pytest.raises(ValueError, match="Invalid underlying_price"):
+        prepare_rows(df)

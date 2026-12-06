@@ -8,6 +8,12 @@ profile: balanced-coding
 color: yellow
 tools: [read, bash, grep, glob]
 owns: []
+reads:
+  - src/
+  - tests/unit/
+  - tests/integration/
+  - docs/CODING_STANDARDS.md
+  - docs/ARCHITECTURE.md
 forbidden:
   - Editing, creating, or deleting application, test, or doc files (strictly read-only auditor)
   - Proposing refactors without checking existing test coverage and layer import rules (`docs/CODING_STANDARDS.md` §1)

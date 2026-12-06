@@ -17,17 +17,23 @@ from src.analytics.strategies.builders import (
 )
 from src.analytics.strategies.chain import EntryPriceBasis
 from src.analytics.strategies.engine import (
+    compute_chain_vol_context,
+    compute_desk_score,
     compute_expected_return_on_risk_pct,
     compute_nearest_breakeven_distance_pct,
     evaluate_strategy,
+    rank_score_for_objective,
 )
 from src.analytics.strategies.models import (
     PRESET_STRATEGIES,
+    ChainVolContext,
+    DeskScoreBreakdown,
     EvaluatedLeg,
     LegSide,
     PositionGreeks,
     PresetStrategyKind,
     RepickKeepReason,
+    ScreenerRankBy,
     StrategyCandidateFilters,
     StrategyEvaluationResponse,
     StrategyKind,
@@ -39,18 +45,27 @@ from src.analytics.strategies.models import (
 )
 from src.analytics.strategies.repick import (
     candidate_passes_filters,
+    failed_filter_reasons,
     repick_strategy_legs,
     repick_window_strikes,
 )
+from src.analytics.strategies.search import (
+    ScreenerSearchResult,
+    search_best_strategy_candidate,
+)
 
 __all__ = [
+    "PRESET_STRATEGIES",
+    "ChainVolContext",
+    "DeskScoreBreakdown",
     "EntryPriceBasis",
     "EvaluatedLeg",
     "LegSide",
-    "PRESET_STRATEGIES",
     "PositionGreeks",
     "PresetStrategyKind",
     "RepickKeepReason",
+    "ScreenerRankBy",
+    "ScreenerSearchResult",
     "StrategyCandidateFilters",
     "StrategyEvaluationResponse",
     "StrategyFilterError",
@@ -62,11 +77,16 @@ __all__ = [
     "StrategyRiskMetrics",
     "StrategySuggestionOutcome",
     "candidate_passes_filters",
+    "compute_chain_vol_context",
+    "compute_desk_score",
     "compute_expected_return_on_risk_pct",
     "compute_nearest_breakeven_distance_pct",
     "evaluate_strategy",
+    "failed_filter_reasons",
+    "rank_score_for_objective",
     "repick_strategy_legs",
     "repick_window_strikes",
+    "search_best_strategy_candidate",
     "suggest_strategy_legs_from_walls",
     "try_suggest_strategy_legs_from_walls",
 ]

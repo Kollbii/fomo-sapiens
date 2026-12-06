@@ -1,0 +1,182 @@
+<!-- Big Strategy Builder, Wall Auto-Constructor & T+n Payoff Lab -->
+<article
+  id="strategy-lab-card"
+  class="panel-card panel-card--span-12 panel-card--strategy"
+  data-panel-id="strategy"
+  data-default-span="12"
+>
+  <header class="panel-header panel-header--strategy">
+    <div class="panel-title-stack">
+      <h2 class="panel-title">Strategy Lab &mdash; Wall Auto-Builder &amp; T+n Payoff</h2>
+      <span id="strategy-basis-badge" class="panel-meta">IDLE &bull; CLICK TO BUILD</span>
+    </div>
+    <div class="panel-controls panel-controls--strategy">
+      <div
+        id="strategy-preset-pills"
+        class="watchlist-pills strategy-preset-pills"
+        role="group"
+        aria-label="Strategy Presets"
+      >
+        <button type="button" class="pill-btn strategy-preset-btn active" data-strategy-preset="BULL_PUT_SPREAD" title="Credit Put Spread anchored near Put Wall">Bull Put</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="BULL_CALL_SPREAD" title="Debit Call Spread capped near Call Wall">Bull Call</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="BEAR_CALL_SPREAD" title="Credit Call Spread anchored near Call Wall">Bear Call</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="BEAR_PUT_SPREAD" title="Debit Put Spread reaching toward Put Wall">Bear Put</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="DIAGONAL_SPREAD" title="Calendar Diagonal Spread across DTEs">Diagonal</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="IRON_CONDOR" title="4-leg Iron Condor anchored between Put &amp; Call Walls">Iron Condor</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="SHORT_PUT" title="Cash-Secured Short Put anchored near Put Wall">Short Put</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="COVERED_CALL" title="Full 100-share Buy-Write Covered Call anchored near Call Wall">Covered Call</button>
+        <button type="button" class="pill-btn strategy-preset-btn" data-strategy-preset="CUSTOM" title="Evaluate custom hand-picked legs">Custom</button>
+      </div>
+      <label class="field-group">
+        <span class="field-label">Expiry</span>
+        <select id="strategy-expiry-select" class="select-control" aria-label="Strategy target expiry" title="Target expiration for Strategy Lab; Auto follows the governing Put &amp; Call Walls DTE selection">
+          <option value="">Auto (Follow Walls)</option>
+        </select>
+      </label>
+      <label class="field-group">
+        <span class="field-label">Qty</span>
+        <input
+          id="strategy-qty-input"
+          type="number"
+          min="1"
+          max="100"
+          value="1"
+          class="select-control strategy-qty-input"
+          aria-label="Strategy contracts multiplier"
+        />
+      </label>
+      <button
+        id="strategy-autobuild-btn"
+        type="button"
+        class="btn btn-primary btn-xs"
+        title="Select optimal option legs anchored to Put/Call Walls, Greeks &amp; liquidity"
+      >
+        Auto-Build from Walls
+      </button>
+      <button
+        id="strategy-evaluate-btn"
+        type="button"
+        class="btn btn-xs"
+        title="Evaluate or re-price exact current legs table using cached or live Corridor quotes"
+      >
+        Evaluate / Re-Price
+      </button>
+      <button
+        id="strategy-add-leg-btn"
+        type="button"
+        class="btn btn-xs"
+        title="Add a pickable custom option leg row"
+      >
+        + Leg
+      </button>
+      <button
+        id="strategy-reset-btn"
+        type="button"
+        class="btn btn-xs"
+        title="Clear calculated payoff curves"
+      >
+        Clear
+      </button>
+      <label
+        class="field-group field-group--checkbox"
+        title="Automatically evaluate a default Wall-anchored strategy from cached CSV when loading or downloading data (zero IBKR calls)"
+      >
+        <input id="strategy-auto-populate" type="checkbox" checked />
+        <span class="field-label">Auto-Build on Load</span>
+      </label>
+    </div>
+  </header>
+
+  <div class="strategy-workspace">
+    <div id="strategy-kpi-grid" class="strategy-kpi-grid">
+      <div class="strategy-kpi-card">
+        <div class="strategy-kpi-label">Net Mid / Natural</div>
+        <div id="strategy-kpi-price" class="strategy-kpi-value">&mdash;</div>
+        <div id="strategy-kpi-price-sub" class="strategy-kpi-sub">Click a preset or Auto-Build</div>
+      </div>
+      <div class="strategy-kpi-card">
+        <div class="strategy-kpi-label">Slippage &amp; Limit Ladder</div>
+        <div id="strategy-kpi-slip" class="strategy-kpi-value">&mdash;</div>
+        <div id="strategy-kpi-slip-sub" class="strategy-kpi-sub">Nat &rarr; Fair &rarr; Mid</div>
+      </div>
+      <div class="strategy-kpi-card">
+        <div class="strategy-kpi-label">Max Profit / Max Loss</div>
+        <div id="strategy-kpi-risk" class="strategy-kpi-value">&mdash;</div>
+        <div id="strategy-kpi-risk-sub" class="strategy-kpi-sub">RoR %</div>
+      </div>
+      <div class="strategy-kpi-card">
+        <div class="strategy-kpi-label">Breakevens / POP / &plusmn;1&sigma;</div>
+        <div id="strategy-kpi-pop" class="strategy-kpi-value">&mdash;</div>
+        <div id="strategy-kpi-pop-sub" class="strategy-kpi-sub">1&sigma; expected move</div>
+      </div>
+      <div class="strategy-kpi-card">
+        <div class="strategy-kpi-label">Net Position Greeks</div>
+        <div id="strategy-kpi-greeks" class="strategy-kpi-value">&mdash;</div>
+        <div id="strategy-kpi-greeks-sub" class="strategy-kpi-sub">&Delta; / &Gamma; / &Theta; / V</div>
+      </div>
+    </div>
+
+    <div id="strategy-rationale" class="strategy-rationale">
+      Cached snapshot ready. Click any strategy preset or <strong>Auto-Build from Walls</strong>, or edit custom legs below and click <strong>Evaluate / Re-Price</strong>.
+    </div>
+
+    <div class="strategy-split">
+      <section class="strategy-legs-pane" aria-label="Interactive Option Legs">
+        <div class="strategy-table-wrap">
+          <table class="chain-table strategy-legs-table">
+            <thead>
+              <tr>
+                <th>Side</th>
+                <th>Rgt</th>
+                <th>Expiry</th>
+                <th>Strike</th>
+                <th class="num">Qty</th>
+                <th class="num">Bid/Ask</th>
+                <th class="num">Mid</th>
+                <th class="num">&Delta; / IV</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="strategy-legs-tbody"></tbody>
+          </table>
+        </div>
+        <div class="strategy-sim-bar">
+          <label class="strategy-slider-label">
+            <span>Time Forward: <strong id="strategy-days-readout">T+0d</strong></span>
+            <input
+              id="strategy-days-slider"
+              type="range"
+              min="0"
+              max="120"
+              step="1"
+              value="0"
+            />
+          </label>
+          <label class="strategy-slider-label">
+            <span>IV Shock: <strong id="strategy-iv-readout">0%</strong></span>
+            <input
+              id="strategy-iv-slider"
+              type="range"
+              min="-30"
+              max="50"
+              step="5"
+              value="0"
+            />
+          </label>
+        </div>
+      </section>
+
+      <section class="strategy-chart-pane" aria-label="Strategy T+n Payoff Chart">
+        <div
+          id="chart-strategy-payoff"
+          class="chart-canvas chart-canvas--strategy is-idle"
+          aria-label="Strategy Payoff Diagram"
+        >
+          <div class="strategy-empty-state">
+            Click a preset or <strong>Auto-Build from Walls</strong> / <strong>Evaluate Legs</strong> to plot T+0, Midpoint, Expiration &amp; Simulated P&amp;L curves.
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</article>
