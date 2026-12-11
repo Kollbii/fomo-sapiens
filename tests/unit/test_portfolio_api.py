@@ -122,7 +122,7 @@ def test_get_portfolio_offline_and_cached_chain_enrichment(
                 r_html = await client.get("/")
                 assert r_html.status_code == 200
                 assert 'id="portfolio-advisor-card"' in r_html.text
-                assert 'href="/static/css/portfolio_advisor.css?v=20261211c"' in r_html.text
+                assert 'href="/static/css/portfolio_advisor.css?v=20261211d"' in r_html.text
 
                 r = await client.get("/api/portfolio")
                 assert r.status_code == 200
