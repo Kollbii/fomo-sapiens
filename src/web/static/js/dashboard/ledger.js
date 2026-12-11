@@ -269,11 +269,13 @@ function setLedgerBusy(busy, label) {
 }
 
 // ------------------------------------------------------------------ KPI Strip
-function buildKpiCardHtml(label, valueText, subText, cardModifier, valueModifier) {
+function buildKpiCardHtml(label, valueText, subText, cardModifier, valueModifier, titleAttr) {
   return (
     '<div class="ledger-kpi-card' +
     (cardModifier ? " " + cardModifier : "") +
-    '">' +
+    '"' +
+    (titleAttr ? ' title="' + escapeHtml(titleAttr) + '"' : "") +
+    ">" +
     '<span class="ledger-kpi-label">' +
     escapeHtml(label) +
     "</span>" +
@@ -415,6 +417,29 @@ function renderLedgerKpis(report) {
       " / Stk " +
       fmtSignedMoney(kpis.stock_pnl_ex_fee);
   }
+  var camps = report.campaigns || [];
+  var openRollRealized = 0;
+  var openRollCount = 0;
+  for (var idx = 0; idx < camps.length; idx++) {
+    var camp = camps[idx];
+    var campOptReal = Number(camp.realized_pnl_ex_fee || 0);
+    if (camp.status === "OPEN" && Math.abs(campOptReal) > 1e-6) {
+      openRollRealized += campOptReal;
+      openRollCount += 1;
+    }
+  }
+  var pnlTitle = "";
+  if (openRollCount > 0) {
+    pnlSub += " \u2022 Open rolls: " + fmtSignedMoney(openRollRealized);
+    pnlTitle =
+      "Includes " +
+      fmtSignedMoney(openRollRealized) +
+      " realized on " +
+      openRollCount +
+      " still-open rolled campaign" +
+      (openRollCount === 1 ? "" : "s") +
+      "; replacement open credits stay unrealized until closed.";
+  }
   var pnlCardMod =
     headlinePnl > 1e-6
       ? "ledger-kpi-card--positive"
@@ -500,7 +525,8 @@ function renderLedgerKpis(report) {
       fmtSignedMoney(headlinePnl),
       pnlSub,
       pnlCardMod,
-      kpiToneClass(headlinePnl)
+      kpiToneClass(headlinePnl),
+      pnlTitle
     ) +
     buildKpiCardHtml(
       "Total Fees & Drag",
@@ -624,6 +650,9 @@ export async function syncLedgerFromUI() {
       await loadLedger();
       await fetchStatus();
       await loadPaperTrades();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ledger-updated"));
+      }
       return;
     }
     var errTone = res.status === 503 || res.status === 422 ? "warn" : "error";
@@ -686,6 +715,9 @@ export async function importLedgerFile(file) {
       await loadLedger();
       await fetchStatus();
       await loadPaperTrades();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ledger-updated"));
+      }
       return;
     }
     var errMsg = extractApiErrorMessage(res.body, res.textSnippet || "Ledger file import failed.");
@@ -735,6 +767,9 @@ export async function refreshOpenLedgerMtm() {
       });
       await loadLedger();
       await fetchStatus();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ledger-updated"));
+      }
       return;
     }
     var errTone = res.status === 503 ? "warn" : "error";

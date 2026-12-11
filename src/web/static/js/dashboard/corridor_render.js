@@ -19,6 +19,7 @@ import {
   renderCorridorEmptyPlaceholder,
 } from "./charts.js";
 import { schedulePlotlyResize } from "./grid_layout.js";
+import { normalizeLiveStreamInterval } from "./settings_store.js";
 
 // ------------------------------------------------------------------ Wall Strike Corridor (+-10 Strikes & Live Streaming)
 export function getDefaultWindowStrikes() {
@@ -122,7 +123,13 @@ export function updateCorridorStatusUI(frame, modeLabel) {
       dom.corridorStatusBadge.textContent = "IDLE \u2022 MANUAL";
     } else if (frame.mode === "STREAM" && state.corridorStreaming) {
       dom.corridorStatusBadge.textContent =
-        "STREAMING LIVE \u2022 #" + frame.sequence + " \u2022 " + frame.target_dte + "d EXP";
+        "LIVE \u2022 " +
+        normalizeLiveStreamInterval(state.liveStreamIntervalSec) +
+        "s \u2022 #" +
+        frame.sequence +
+        " \u2022 " +
+        frame.target_dte +
+        "d EXP";
     } else if (frame.mode === "STREAM") {
       dom.corridorStatusBadge.textContent =
         "STREAM STOPPED \u2022 " + frame.quotes.length + " OPT \u2022 " + frame.target_dte + "d";

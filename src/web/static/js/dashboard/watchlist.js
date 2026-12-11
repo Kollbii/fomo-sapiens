@@ -252,26 +252,47 @@ function updateRows() {
   }
 }
 
+function syncQuickTickerSelect() {
+  var sel = dom.quickTickerSelect;
+  if (!sel) return;
+  var syms = state.watchlist.slice();
+  if (state.ticker && syms.indexOf(state.ticker) < 0) {
+    syms.push(state.ticker);
+  }
+  sel.innerHTML = "";
+  for (var i = 0; i < syms.length; i++) {
+    var opt = document.createElement("option");
+    opt.value = syms[i];
+    opt.textContent = syms[i];
+    sel.appendChild(opt);
+  }
+  if (state.ticker) {
+    sel.value = state.ticker;
+  }
+}
+
 function renderRows() {
-  if (!dom.watchlistRows) return;
-  var overlayEl = marquee.getOverlayEl();
-  dom.watchlistRows.innerHTML = "";
-  for (var i = 0; i < state.watchlist.length; i++) {
-    var sym = state.watchlist[i];
-    marquee.syncPreDragCheckedForSymbol(sym);
-    dom.watchlistRows.appendChild(buildRow(sym));
+  if (dom.watchlistRows) {
+    var overlayEl = marquee.getOverlayEl();
+    dom.watchlistRows.innerHTML = "";
+    for (var i = 0; i < state.watchlist.length; i++) {
+      var sym = state.watchlist[i];
+      marquee.syncPreDragCheckedForSymbol(sym);
+      dom.watchlistRows.appendChild(buildRow(sym));
+    }
+    if (overlayEl) {
+      dom.watchlistRows.appendChild(overlayEl);
+    }
+    if (dom.watchlistEmpty) dom.watchlistEmpty.hidden = state.watchlist.length > 0;
+    if (dom.watchlistCount) dom.watchlistCount.textContent = String(state.watchlist.length);
+    updateRows();
+    if (marquee.isDragging()) {
+      marquee.updateMarqueeFrame();
+    } else {
+      syncControls();
+    }
   }
-  if (overlayEl) {
-    dom.watchlistRows.appendChild(overlayEl);
-  }
-  if (dom.watchlistEmpty) dom.watchlistEmpty.hidden = state.watchlist.length > 0;
-  if (dom.watchlistCount) dom.watchlistCount.textContent = String(state.watchlist.length);
-  updateRows();
-  if (marquee.isDragging()) {
-    marquee.updateMarqueeFrame();
-  } else {
-    syncControls();
-  }
+  syncQuickTickerSelect();
 }
 
 function syncControls() {
@@ -563,6 +584,14 @@ export function wireWatchlist() {
       state.watchlistBatch = null;
       renderProgress();
       updateRows();
+    });
+  }
+  if (dom.quickTickerSelect) {
+    dom.quickTickerSelect.addEventListener("change", function () {
+      var chosen = String(dom.quickTickerSelect.value || "").trim().toUpperCase();
+      if (chosen && chosen !== state.ticker) {
+        loadChain(chosen, "");
+      }
     });
   }
   if (dom.watchlistAddForm) {

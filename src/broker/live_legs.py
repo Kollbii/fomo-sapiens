@@ -36,7 +36,11 @@ from typing import Any, Final
 
 from ib_async import Stock
 
-from src.broker._stream_utils import generic_ticks_for_client, raise_if_stream_busy
+from src.broker._stream_utils import (
+    generic_ticks_for_client,
+    raise_if_stream_busy,
+    sleep_responsive,
+)
 from src.broker.client import IBKRBrokerClient, SleepFn
 from src.broker.contracts import extract_spot
 from src.broker.corridor.lines import (
@@ -61,6 +65,7 @@ from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.core.config import Settings
 from src.core.exceptions import GatewayConnectionError, PacingViolationError, ScreenerLiveBusyError
 from src.core.security import TickerValidator
+from src.storage.schema import sanitize_price
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +184,7 @@ class LiveLegsFrame:
     quotes: Mapping[LegLineKey, CorridorQuoteRow]
     live_keys: frozenset[LegLineKey]
     notices: tuple[str, ...] = ()
+    spot_closes: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -202,6 +208,12 @@ class _LegSession:
 
     def option_tickers(self) -> list[Any]:
         return [line.ticker for _, line in self.options.values()]
+
+    def all_tickers(self) -> list[Any]:
+        return [
+            *(line.ticker for _, line in self.options.values()),
+            *(line.ticker for _, line in self.spots.values()),
+        ]
 
 
 class LiveLegQuoteService:
@@ -298,6 +310,7 @@ class LiveLegQuoteService:
         interval_sec: float = LIVE_LEGS_INTERVAL_SEC,
         is_disconnected: Callable[[], bool | Awaitable[bool]] | None = None,
         is_busy: Callable[[], bool] | None = None,
+        busy_exc_factory: Callable[[], Exception] | None = None,
         on_register: Callable[[], Awaitable[Sequence[str]]] | None = None,
         max_frames: int | None = None,
     ) -> AsyncGenerator[LiveLegsFrame, None]:
@@ -307,13 +320,18 @@ class LiveLegQuoteService:
         re-check: the service layer stops the other live feed there and returns notices for the
         first frame; it may also stop this session (superseded) to end the stream with no line.
         """
-        if interval_sec < PAGE_PACING_PAUSE_SEC:
+        if interval_sec < PAGE_PACING_PAUSE_SEC or interval_sec > 60.0:
             raise ValueError(
-                f"interval_sec must be >= {PAGE_PACING_PAUSE_SEC} s (got {interval_sec!r})"
+                f"interval_sec must be between {PAGE_PACING_PAUSE_SEC} and 60.0 s "
+                f"(got {interval_sec!r})"
             )
 
+        exc_factory = busy_exc_factory or (
+            lambda: ScreenerLiveBusyError(SCREENER_LIVE_BUSY_MESSAGE)
+        )
+
         def _raise_if_busy() -> None:
-            raise_if_stream_busy(is_busy, lambda: ScreenerLiveBusyError(SCREENER_LIVE_BUSY_MESSAGE))
+            raise_if_stream_busy(is_busy, exc_factory)
 
         _raise_if_busy()
         spec = spec_source()
@@ -354,7 +372,11 @@ class LiveLegQuoteService:
                     self.client,
                     self.settings,
                     sleep=self.sleep,
-                    option_tickers=sess.option_tickers,
+                    option_tickers=(
+                        sess.option_tickers
+                        if spec.options
+                        else (lambda: [line.ticker for _, line in sess.spots.values()])
+                    ),
                     stopped=sess.is_stopped,
                     label="Live screener",
                 )
@@ -373,7 +395,7 @@ class LiveLegQuoteService:
                     if sess.is_stopped():
                         break
                     applied = latest
-                self.client.observe_tickers_market_data_type(sess.option_tickers())
+                self.client.observe_tickers_market_data_type(sess.all_tickers())
                 sequence += 1
                 yield self._frame(
                     sess,
@@ -385,7 +407,13 @@ class LiveLegQuoteService:
                     break
                 if sess.is_stopped() or await is_client_disconnected(is_disconnected):
                     break
-                await self.sleep(interval_sec)
+                if not await sleep_responsive(
+                    interval_sec,
+                    sleep=self.sleep,
+                    is_stopped=sess.is_stopped,
+                    is_disconnected=is_disconnected,
+                ):
+                    break
         finally:
             self._release(sess)
 
@@ -517,10 +545,16 @@ class LiveLegQuoteService:
     ) -> LiveLegsFrame:
         ts_utc = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         live_spots: dict[str, float] = {}
+        live_spot_closes: dict[str, float] = {}
         for symbol, (_, spot_line) in sess.spots.items():
             price = extract_spot(spot_line.ticker)
             if price is not None:
                 live_spots[symbol] = float(price)
+            close_px = sanitize_price(getattr(spot_line.ticker, "close", None)) or sanitize_price(
+                getattr(spot_line.ticker, "delayedClose", None)
+            )
+            if close_px is not None:
+                live_spot_closes[symbol] = float(close_px)
         reference = {s.symbol: s.reference_price for s in applied.spots}
         items = list(sess.options.items())
         specs = [opt for _, (opt, _) in items]
@@ -543,6 +577,7 @@ class LiveLegQuoteService:
             lines_budget=self.lines_budget,
             option_lines_budget=self.option_lines_budget,
             spots=live_spots,
+            spot_closes=live_spot_closes,
             quotes=dict(zip(keys, rows, strict=True)),
             live_keys=frozenset(k for k, ok in zip(keys, priced, strict=True) if ok),
             notices=tuple(notices),

@@ -824,6 +824,215 @@ def test_ledger_chart_reattaches_after_purge_and_table_sort_retains_focus() -> N
         assert.equal(refocused, true);
         assert.equal(document.activeElement, postBtn);
 
+        // 5. Open-roll Realized P&L context note + tooltip for open rolled campaigns
+        const { loadLedger } = await import(modUrl("ledger.js"));
+        nextFetchImpl = async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              status: { flex_configured: true, execution_count: 4, position_count: 1 },
+              report: {
+                window: "1M",
+                ticker: "ALL",
+                group_by: "campaigns",
+                view: "realized",
+                include_stock_gain: false,
+                available_tickers: ["NVDA", "AVGO"],
+                kpis: {
+                  realized_pnl_ex_fee: -1000,
+                  stock_pnl_ex_fee: 0,
+                  total_pnl_ex_fee: -1000,
+                  fees: 5.0,
+                  net_premium_ex_fee: 900,
+                  win_rate_pct: 100.0,
+                  closed_count: 1,
+                  open_count: 1,
+                  roll_count: 1,
+                  max_drawdown_ex_fee: -1200,
+                },
+                campaigns: [
+                  {
+                    campaign_id: "NVDA-OPEN",
+                    underlying: "NVDA",
+                    strategy_type: "SHORT_PUT",
+                    status: "OPEN",
+                    opened_at: "2026-11-10T12:00:00Z",
+                    last_activity_at: "2026-11-12T12:00:00Z",
+                    roll_count: 1,
+                    initial_summary: "Dec24 $155P",
+                    current_summary: "Feb19 $150P",
+                    net_premium_ex_fee: 535,
+                    realized_pnl_ex_fee: -1200,
+                    stock_realized_pnl_ex_fee: 0,
+                    fees: 2.0,
+                    steps: [],
+                  },
+                  {
+                    campaign_id: "AVGO-CLOSED",
+                    underlying: "AVGO",
+                    strategy_type: "BULL_PUT_SPREAD",
+                    status: "CLOSED",
+                    opened_at: "2026-11-05T12:00:00Z",
+                    last_activity_at: "2026-11-09T12:00:00Z",
+                    roll_count: 0,
+                    initial_summary: "Nov20 $170/$165P",
+                    current_summary: "Nov20 $170/$165P",
+                    net_premium_ex_fee: 200,
+                    realized_pnl_ex_fee: 200,
+                    stock_realized_pnl_ex_fee: 0,
+                    fees: 3.0,
+                    steps: [],
+                  },
+                ],
+                chart_points: [],
+                breakdowns: [],
+                executions: [],
+                open_positions: [],
+              },
+            }),
+        });
+        await loadLedger();
+        assert.ok(dom.ledgerKpiStrip.innerHTML.includes("Open rolls: -$1200.00"));
+        assert.ok(
+          dom.ledgerKpiStrip.innerHTML.includes(
+            "still-open rolled campaign; replacement open credits stay unrealized until closed."
+          )
+        );
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True
+
+
+def test_ledger_equity_zero_crossing_split_green_red() -> None:
+    result = _run_node_scenario(
+        """
+        const { state } = await import(modUrl("state.js"));
+        const {
+          renderLedgerChart,
+          splitEquitySeriesAtZero,
+        } = await import(modUrl("ledger_chart.js"));
+
+        domEnv.setCssVars({
+          "--accent-call": "#0F6E4F",
+          "--accent-put": "#A82020",
+        });
+
+        // 1. Pure helper interpolates exact zero crossings cleanly
+        const split = splitEquitySeriesAtZero(
+          ["2026-07-01", "2026-07-03", "2026-09-01", "2026-09-05", "2026-11-01", "2026-11-03"],
+          [-400, 400, -800, 1600, 1000, -1000]
+        );
+        assert.equal(split.hasPos, true);
+        assert.equal(split.hasNeg, true);
+        // Four zero crossings inserted => 6 + 4 = 10 samples
+        assert.equal(split.posX.length, 10);
+        assert.equal(split.negX.length, 10);
+        // Midpoint crossing between 2026-07-01 (-400) and 2026-07-03 (+400) is 2026-07-02
+        assert.equal(split.posX[1], "2026-07-02T00:00:00.000Z");
+        assert.equal(split.posY[0], null);
+        assert.equal(split.posY[1], 0);
+        assert.equal(split.posY[2], 400);
+        assert.equal(split.negY[0], -400);
+        assert.equal(split.negY[1], 0);
+        assert.equal(split.negY[2], null);
+        for (const v of split.posY) {
+          assert.ok(v === null || v >= 0);
+        }
+        for (const v of split.negY) {
+          assert.ok(v === null || v <= 0);
+        }
+
+        // 2. Mixed-sign equity renders separate green (+), red (-), and marker hover traces
+        const mixedPoints = [
+          {
+            date: "2026-07-01",
+            cumulative_realized_ex_fee: -400,
+            cumulative_premium_ex_fee: 100,
+            period_pnl_ex_fee: -400,
+            period_premium_ex_fee: 100,
+            fees: 1.0,
+            cumulative_fees: 1.0,
+            cumulative_after_fee: -401,
+            drawdown_ex_fee: -400,
+          },
+          {
+            date: "2026-07-03",
+            cumulative_realized_ex_fee: 400,
+            cumulative_premium_ex_fee: 950,
+            period_pnl_ex_fee: 800,
+            period_premium_ex_fee: 850,
+            fees: 1.0,
+            cumulative_fees: 2.0,
+            cumulative_after_fee: 398,
+            drawdown_ex_fee: 0,
+          },
+          {
+            date: "2026-07-05",
+            cumulative_realized_ex_fee: -200,
+            cumulative_premium_ex_fee: 1000,
+            period_pnl_ex_fee: -600,
+            period_premium_ex_fee: 50,
+            fees: 1.0,
+            cumulative_fees: 3.0,
+            cumulative_after_fee: -203,
+            drawdown_ex_fee: -600,
+          },
+        ];
+
+        state.ledgerChartMode = "equity";
+        state.ledgerShowPremium = false;
+        state.ledgerShowAfterFee = false;
+        renderLedgerChart({
+          window: "ALL",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "realized",
+          chart_points: mixedPoints,
+        });
+
+        let lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces.length, 3);
+        const posTrace = lastCall.traces[0];
+        const negTrace = lastCall.traces[1];
+        const markerTrace = lastCall.traces[2];
+
+        assert.equal(posTrace.mode, "lines");
+        assert.equal(posTrace.showlegend, true);
+        assert.equal(posTrace.legendgroup, "realized_ex_fee");
+        assert.equal(posTrace.line.color, "#0F6E4F");
+        assert.equal(posTrace.fillcolor, "rgba(15, 110, 79, 0.11)");
+        assert.equal(posTrace.hoverinfo, "skip");
+
+        assert.equal(negTrace.mode, "lines");
+        assert.equal(negTrace.showlegend, false);
+        assert.equal(negTrace.legendgroup, "realized_ex_fee");
+        assert.equal(negTrace.line.color, "#A82020");
+        assert.equal(negTrace.fillcolor, "rgba(168, 32, 32, 0.11)");
+        assert.equal(negTrace.hoverinfo, "skip");
+
+        assert.equal(markerTrace.mode, "markers");
+        assert.equal(markerTrace.showlegend, false);
+        assert.equal(markerTrace.legendgroup, "realized_ex_fee");
+        assert.deepEqual(markerTrace.y, [-400, 400, -200]);
+        assert.deepEqual(markerTrace.marker.color, ["#A82020", "#0F6E4F", "#A82020"]);
+        assert.ok(markerTrace.hovertemplate.includes("Realized (Ex-Fee)"));
+
+        // 3. All-negative keeps single red trace
+        renderLedgerChart({
+          window: "ALL",
+          ticker: "ALL",
+          group_by: "campaigns",
+          view: "realized",
+          chart_points: [mixedPoints[0], mixedPoints[2]],
+        });
+        lastCall = plotlyReactCalls[plotlyReactCalls.length - 1];
+        assert.equal(lastCall.traces.length, 1);
+        assert.equal(lastCall.traces[0].line.color, "#A82020");
+        assert.equal(lastCall.traces[0].fillcolor, "rgba(168, 32, 32, 0.11)");
+
         console.log(JSON.stringify({ ok: true }));
         """
     )

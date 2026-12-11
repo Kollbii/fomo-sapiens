@@ -817,7 +817,7 @@ export function buildWallsAiPrompt(data, langOverride) {
   ].join("\n");
 }
 
-function copyTextToClipboard(text) {
+export function copyTextToClipboard(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     return navigator.clipboard.writeText(text).catch(function () {
       return fallbackCopyText(text);

@@ -176,6 +176,36 @@ def _match_stk_execution(
         absorbed = min(remaining, pre_ledger_shares[0])
         pre_ledger_shares[0] -= absorbed
         remaining -= absorbed
+        if ex.realized_pnl_ib is not None and ex.quantity > _EPS:
+            ex_ratio = absorbed / ex.quantity
+            close_fee_slice = ex.commission_base * ex_ratio
+            ib_pnl_ex_fee = (ex.realized_pnl_ib * ex_ratio) + close_fee_slice
+            close_proceeds_slice = ex.proceeds_ex_fee * ex_ratio
+            implied_open_price = max(0.0, (close_proceeds_slice - ib_pnl_ex_fee) / absorbed)
+            realized_total += ib_pnl_ex_fee
+            realizations.append(
+                StkRealization(
+                    close_exec_id=ex.exec_id,
+                    open_exec_id=f"PRELEDGER:{ex.exec_id}",
+                    underlying=ex.underlying,
+                    close_side=ex.side,
+                    quantity=absorbed,
+                    close_price=ex.price,
+                    realized_pnl_ex_fee=ib_pnl_ex_fee,
+                    open_fee_slice=0.0,
+                    close_fee_slice=close_fee_slice,
+                    open_executed_at=ex.executed_at,
+                    open_executed_at_dt=ex.executed_at_dt,
+                    close_executed_at=ex.executed_at,
+                    close_executed_at_dt=ex.executed_at_dt,
+                    ib_order_id=ex.ib_order_id,
+                    event_code=ex.event_code,
+                    open_price=implied_open_price,
+                    open_event_code="PRE_LEDGER",
+                    open_ib_order_id=None,
+                    open_campaign_id=None,
+                )
+            )
 
     if remaining > _EPS and ex.open_close != "C":
         ratio = remaining / ex.quantity if ex.quantity > _EPS else 1.0

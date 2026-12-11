@@ -406,6 +406,23 @@ export function setActiveTickerUI(ticker) {
   if (dom.watchlistActive) {
     dom.watchlistActive.textContent = ticker;
   }
+  if (dom.quickTickerSelect) {
+    var sel = dom.quickTickerSelect;
+    var found = false;
+    for (var j = 0; j < sel.options.length; j++) {
+      if (sel.options[j].value === ticker) {
+        found = true;
+        break;
+      }
+    }
+    if (!found && ticker) {
+      var opt = document.createElement("option");
+      opt.value = ticker;
+      opt.textContent = ticker;
+      sel.appendChild(opt);
+    }
+    sel.value = ticker;
+  }
   if (dom.stickyTicker) {
     dom.stickyTicker.textContent = ticker;
   }

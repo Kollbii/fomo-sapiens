@@ -1,6 +1,6 @@
 ---
 name: broker-storage-eng
-description: Use for any change in src/core/ (config, exceptions, calendar, time_utils — excluding security.py), src/storage/ (27-column option-chain Polars schema, Mode 1 atomic CSV archive, snapshot index, data/ledger/ execution & open-position CSV/JSON archives, logo_store, watchlist_store), src/broker/ (ib-async client, DELAYED 3->4 / LIVE 1->2 cascade, weekly 30-120 DTE + optional 0-29d Pass 2 discovery, strike striding, <=80 paged fetcher, <=90 Wall Corridor streaming, _stream_utils, live_legs, corridor/lines, Flex Web Service v3, opt-in ledger_sync), src/services/ (`AnalyzerService`, `RefreshCoordinator`, `ChainAnalyticsService`, `CorridorService`, `LedgerService`, `PaperTradeService`, `WatchlistService`, `BatchRefreshService`, `LogoService`, `ScreenerService`, `ScreenerLiveService`, `schemas/`), root infra (`Makefile`, `pyproject.toml`, `Dockerfile`, `docker-compose.yml`), and `tests/support/`. Also use for IBKR error codes, pacing, disconnect recovery, and cancelMktData cleanup bugs.
+description: Use for any change in src/core/ (config, exceptions, calendar, time_utils — excluding security.py), src/storage/ (27-column option-chain Polars schema, Mode 1 atomic CSV archive, snapshot index, data/ledger/ execution & open-position CSV/JSON archives, logo_store, watchlist_store), src/broker/ (ib-async client, DELAYED 3->4 / LIVE 1->2 cascade, weekly 30-120 DTE + optional 0-29d Pass 2 discovery, strike striding, <=80 paged fetcher, <=90 Wall Corridor streaming, _stream_utils, live_legs, corridor/lines, Flex Web Service v3, opt-in ledger_sync), src/services/ (`AnalyzerService`, `RefreshCoordinator`, `ChainAnalyticsService`, `CorridorService`, `LedgerService`, `PortfolioService`, `PortfolioLiveService`, `PaperTradeService`, `WatchlistService`, `BatchRefreshService`, `LogoService`, `ScreenerService`, `ScreenerLiveService`, `schemas/`), root infra (`Makefile`, `pyproject.toml`, `Dockerfile`, `docker-compose.yml`), and `tests/support/`. Also use for IBKR error codes, pacing, disconnect recovery, and cancelMktData cleanup bugs.
 kind: local
 tools:
 - read_file
@@ -110,11 +110,14 @@ weaken the read-only guarantee. Favor explicit invariants over cleverness.
 - `tests/unit/test_paper_trade_store.py`
 - `tests/unit/test_backtest_store.py`
 - `tests/unit/test_flex_and_ledger_storage.py`
+- `tests/unit/test_portfolio_storage_and_sync.py`
 - `tests/unit/test_watchlist_store.py`
 - `tests/unit/test_logo_store_and_service.py`
 - `tests/unit/test_ledger_sync.py`
 - `tests/unit/test_analyzer_concurrency.py`
 - `tests/unit/test_ledger_service.py`
+- `tests/unit/test_portfolio_service.py`
+- `tests/unit/test_portfolio_live.py`
 - `tests/unit/test_paper_trades_service.py`
 - `tests/unit/test_backtest_service.py`
 - `tests/unit/test_watchlist_service.py`

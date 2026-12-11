@@ -17,6 +17,7 @@ from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.core.exceptions import ConfigurationError, PacingViolationError
 from src.core.time_utils import parse_utc_iso
 from src.storage.ledger_schema import (
+    AccountSummarySnapshot,
     LedgerEventCode,
     LedgerExecutionRow,
     LedgerPositionRow,
@@ -425,13 +426,313 @@ async def fetch_gateway_ledger(
     )
 
     now_iso = normalize_utc_timestamp((clock or (lambda: datetime.now(UTC)))())
-    positions: list[LedgerPositionRow] = []
-    for pos in raw_positions:
-        prow = _position_to_row(pos, include_stock=include_stock, updated_at=now_iso)
-        if prow is not None:
-            positions.append(prow)
+    positions = _convert_gateway_positions(
+        raw_positions,
+        include_stock=include_stock,
+        updated_at=now_iso,
+    )
 
     return tagged_rows, positions
+
+
+def _convert_gateway_positions(
+    raw_positions: Sequence[Any],
+    *,
+    include_stock: bool,
+    updated_at: str,
+) -> list[LedgerPositionRow]:
+    positions: list[LedgerPositionRow] = []
+    for pos in raw_positions:
+        prow = _position_to_row(pos, include_stock=include_stock, updated_at=updated_at)
+        if prow is not None:
+            positions.append(prow)
+    return positions
+
+
+async def fetch_gateway_positions(
+    broker: IBKRBrokerClient,
+    *,
+    include_stock: bool = True,
+    clock: Callable[[], datetime] | None = None,
+) -> list[LedgerPositionRow]:
+    """Opt-in read-only sync of open OPT/STK positions via IBKR Gateway (account IDs stripped)."""
+    if not broker.settings.ledger.gateway_sync_enabled:
+        raise ConfigurationError(
+            "Gateway ledger sync is disabled; set ENABLE_GATEWAY_LEDGER_SYNC=true to opt in."
+        )
+
+    await broker.ensure_connected()
+    raw_positions = list(
+        await broker.run_stage("reqPositions", broker.ib.reqPositionsAsync()) or []
+    )
+    now_iso = normalize_utc_timestamp((clock or (lambda: datetime.now(UTC)))())
+    return _convert_gateway_positions(
+        raw_positions,
+        include_stock=include_stock,
+        updated_at=now_iso,
+    )
+
+
+_ADDITIVE_ACCOUNT_TAGS: dict[str, str] = {
+    "NetLiquidation": "net_liquidation",
+    "TotalCashValue": "total_cash_value",
+    "SettledCash": "settled_cash",
+    "AccruedCash": "accrued_cash",
+    "BuyingPower": "buying_power",
+    "EquityWithLoanValue": "equity_with_loan",
+    "GrossPositionValue": "gross_position_value",
+    "InitMarginReq": "init_margin_req",
+    "MaintMarginReq": "maint_margin_req",
+    "AvailableFunds": "available_funds",
+    "ExcessLiquidity": "excess_liquidity",
+    "LookAheadInitMarginReq": "look_ahead_init_margin",
+    "LookAheadMaintMarginReq": "look_ahead_maint_margin",
+    "LookAheadExcessLiquidity": "look_ahead_excess_liquidity",
+    "RegTEquity": "reg_t_equity",
+    "RegTMargin": "reg_t_margin",
+    "SMA": "sma",
+}
+
+
+def _pick_tag_value(
+    entries: Sequence[tuple[str, str]],
+    primary_currency: str,
+) -> str | None:
+    """Pick the first entry matching `primary_currency`, else the first non-empty entry."""
+    for currency, value in entries:
+        if currency == primary_currency:
+            return value
+    return entries[0][1] if entries else None
+
+
+async def _fetch_gateway_daily_pnl_for_accounts(
+    broker: IBKRBrokerClient,
+    account_codes: Sequence[str],
+    *,
+    timeout_sec: float = 1.5,
+    poll_interval_sec: float = 0.15,
+    sleep: SleepFn = asyncio.sleep,
+) -> tuple[float | None, float | None, float | None]:
+    """Read-only bounded `reqPnL`/`cancelPnL` sum across accounts (zero account IDs retained)."""
+    codes = [c for c in account_codes if c and c.upper() != "ALL"]
+    req_fn = getattr(broker.ib, "reqPnL", None)
+    cancel_fn = getattr(broker.ib, "cancelPnL", None)
+    if not codes or not callable(req_fn) or not callable(cancel_fn):
+        return None, None, None
+
+    subscribed: list[tuple[str, Any]] = []
+    stage = f"gateway pnl snapshot ({len(codes)} account(s))"
+    try:
+        with broker.link_watch() as link_since:
+            for code in codes:
+                broker.ensure_still_connected(stage=stage)
+                broker.ensure_link_alive(since=link_since, stage=stage)
+                pnl_obj = req_fn(code, "")
+                subscribed.append((code, pnl_obj))
+
+            def _ready() -> bool:
+                return broker.link_lost_since(link_since) or all(
+                    sanitize_signed_float(getattr(obj, "dailyPnL", None)) is not None
+                    for _, obj in subscribed
+                )
+
+            await poll_until(_ready, timeout_sec, poll_interval_sec, sleep)
+            broker.ensure_still_connected(stage=stage)
+            broker.ensure_link_alive(since=link_since, stage=stage)
+    except (AttributeError, NotImplementedError, TypeError):
+        return None, None, None
+    except Exception as exc:
+        # Daily PnL is optional; never log raw exception strings that may contain account IDs.
+        logger.debug("Gateway reqPnL unavailable (%s).", type(exc).__name__)
+        return None, None, None
+    finally:
+        for code, _ in subscribed:
+            try:
+                cancel_fn(code, "")
+            except Exception:  # pragma: no cover - defensive cleanup
+                logger.warning("Gateway cancelPnL failed for an ephemeral account subscription.")
+
+    def _sum_attr(attr: str) -> float | None:
+        vals: list[float] = []
+        for _, obj in subscribed:
+            val = sanitize_signed_float(getattr(obj, attr, None))
+            if val is not None:
+                vals.append(val)
+        return round(sum(vals), 4) if vals else None
+
+    return (
+        _sum_attr("dailyPnL"),
+        _sum_attr("unrealizedPnL"),
+        _sum_attr("realizedPnL"),
+    )
+
+
+def _group_raw_account_entries(
+    raw_vals: Sequence[Any],
+) -> tuple[dict[str, int], dict[int, dict[str, list[tuple[str, str]]]], str | None]:
+    # Assign ephemeral in-memory integer keys for distinct accounts; never log/store/return IDs.
+    acct_index_map: dict[str, int] = {}
+    per_acct_entries: dict[int, dict[str, list[tuple[str, str]]]] = {}
+    primary_currency: str | None = None
+
+    for item in raw_vals:
+        tag = str(getattr(item, "tag", "") or "").strip()
+        if not tag or tag.startswith("$LEDGER"):
+            continue
+        currency = str(getattr(item, "currency", "") or "").strip().upper()
+        if currency == "BASE":
+            continue
+        raw_val = str(getattr(item, "value", "") or "").strip()
+        acct_raw = str(getattr(item, "account", "") or "").strip()
+        acct_idx = acct_index_map.setdefault(acct_raw, len(acct_index_map))
+        if tag == "NetLiquidation" and primary_currency is None and currency:
+            primary_currency = currency
+        per_acct_entries.setdefault(acct_idx, {}).setdefault(tag, []).append((currency, raw_val))
+    return acct_index_map, per_acct_entries, primary_currency
+
+
+async def fetch_gateway_account_summary(
+    broker: IBKRBrokerClient,
+    *,
+    clock: Callable[[], datetime] | None = None,
+    include_daily_pnl: bool = True,
+    pnl_timeout_sec: float = 1.5,
+    sleep: SleepFn = asyncio.sleep,
+) -> AccountSummarySnapshot | None:
+    """Opt-in read-only Gateway account standing (`accountSummaryAsync`, zero account IDs)."""
+    if not broker.settings.ledger.gateway_sync_enabled:
+        raise ConfigurationError(
+            "Gateway ledger sync is disabled; set ENABLE_GATEWAY_LEDGER_SYNC=true to opt in."
+        )
+
+    await broker.ensure_connected()
+    raw_vals = list(await broker.run_stage("accountSummary", broker.ib.accountSummaryAsync()) or [])
+    if not raw_vals:
+        return None
+
+    acct_index_map, per_acct_entries, primary_currency = _group_raw_account_entries(raw_vals)
+    if not per_acct_entries:
+        return None
+
+    resolved_currency = primary_currency or "USD"
+    monetary_totals: dict[str, float] = {}
+    monetary_accts: set[int] = set()
+    account_types: set[str] = set()
+    cushions: list[float] = []
+    leverages: list[float] = []
+    day_trades_vals: list[int] = []
+
+    for acct_idx, tag_map in per_acct_entries.items():
+        acct_has_monetary = False
+        for tag, field_name in _ADDITIVE_ACCOUNT_TAGS.items():
+            entries = tag_map.get(tag)
+            if not entries:
+                continue
+            picked = _pick_tag_value(entries, resolved_currency)
+            num = sanitize_signed_float(picked)
+            if num is None:
+                continue
+            acct_has_monetary = True
+            monetary_totals[field_name] = round(monetary_totals.get(field_name, 0.0) + num, 10)
+        if acct_has_monetary:
+            monetary_accts.add(acct_idx)
+
+        acct_type_entries = tag_map.get("AccountType")
+        if acct_type_entries:
+            picked_type = _pick_tag_value(acct_type_entries, resolved_currency)
+            if picked_type:
+                account_types.add(picked_type)
+
+        cushion_entries = tag_map.get("Cushion")
+        if cushion_entries:
+            c_val = sanitize_signed_float(_pick_tag_value(cushion_entries, resolved_currency))
+            if c_val is not None:
+                cushions.append(c_val)
+
+        lev_entries = tag_map.get("Leverage")
+        if lev_entries:
+            l_val = sanitize_signed_float(_pick_tag_value(lev_entries, resolved_currency))
+            if l_val is not None:
+                leverages.append(l_val)
+
+        dt_entries = tag_map.get("DayTradesRemaining")
+        if dt_entries:
+            dt_num = sanitize_signed_float(_pick_tag_value(dt_entries, resolved_currency))
+            if dt_num is not None and 0 <= int(dt_num) < INT_SENTINEL:
+                day_trades_vals.append(int(dt_num))
+
+    if not monetary_totals:
+        return None
+
+    account_count = max(1, len(monetary_accts))
+    net_liq = monetary_totals.get("net_liquidation")
+    excess_liq = monetary_totals.get("excess_liquidity")
+    gross_pos = monetary_totals.get("gross_position_value")
+
+    if account_count == 1:
+        cushion = (
+            cushions[0]
+            if cushions
+            else (
+                (excess_liq / net_liq)
+                if (excess_liq is not None and net_liq is not None and net_liq > 0.0)
+                else None
+            )
+        )
+        leverage = (
+            leverages[0]
+            if leverages
+            else (
+                (gross_pos / net_liq)
+                if (gross_pos is not None and net_liq is not None and net_liq > 0.0)
+                else None
+            )
+        )
+    else:
+        cushion = (
+            (excess_liq / net_liq)
+            if (excess_liq is not None and net_liq is not None and net_liq > 0.0)
+            else None
+        )
+        leverage = (
+            (gross_pos / net_liq)
+            if (gross_pos is not None and net_liq is not None and net_liq > 0.0)
+            else None
+        )
+
+    account_type: str | None = None
+    if len(account_types) == 1:
+        account_type = next(iter(account_types))
+    elif len(account_types) > 1:
+        account_type = ", ".join(sorted(account_types))
+
+    day_trades_remaining = min(day_trades_vals) if day_trades_vals else None
+    daily_pnl: float | None = None
+    unrealized_pnl: float | None = None
+    realized_pnl: float | None = None
+    if include_daily_pnl:
+        daily_pnl, unrealized_pnl, realized_pnl = await _fetch_gateway_daily_pnl_for_accounts(
+            broker,
+            list(acct_index_map.keys()),
+            timeout_sec=pnl_timeout_sec,
+            sleep=sleep,
+        )
+    now_iso = normalize_utc_timestamp((clock or (lambda: datetime.now(UTC)))())
+
+    return AccountSummarySnapshot(
+        source="GATEWAY_LIVE",
+        currency=resolved_currency,
+        account_type=account_type,
+        account_count=account_count,
+        cushion=cushion,
+        leverage=leverage,
+        daily_pnl=daily_pnl,
+        unrealized_pnl=unrealized_pnl,
+        realized_pnl=realized_pnl,
+        day_trades_remaining=day_trades_remaining,
+        updated_at=now_iso,
+        **monetary_totals,
+    )
 
 
 def _contract_for_mark(pos: LedgerPositionRow) -> Contract | None:
@@ -458,6 +759,12 @@ def _contract_for_mark(pos: LedgerPositionRow) -> Contract | None:
     )
 
 
+def _extract_ticker_prior_close(ticker: Any) -> float | None:
+    return sanitize_price(getattr(ticker, "close", None)) or sanitize_price(
+        getattr(ticker, "delayedClose", None)
+    )
+
+
 def _extract_ticker_mark(ticker: Any) -> float | None:
     bid = sanitize_price(getattr(ticker, "bid", None)) or sanitize_price(
         getattr(ticker, "delayedBid", None)
@@ -468,13 +775,11 @@ def _extract_ticker_mark(ticker: Any) -> float | None:
     last = sanitize_price(getattr(ticker, "last", None)) or sanitize_price(
         getattr(ticker, "delayedLast", None)
     )
-    close = sanitize_price(getattr(ticker, "close", None)) or sanitize_price(
-        getattr(ticker, "delayedClose", None)
-    )
+    close = _extract_ticker_prior_close(ticker)
     return compute_mid(bid, ask, last, close)
 
 
-async def refresh_open_option_marks(
+async def refresh_open_position_quotes(
     broker: IBKRBrokerClient,
     positions: Sequence[LedgerPositionRow],
     *,
@@ -482,8 +787,8 @@ async def refresh_open_option_marks(
     collect_timeout_sec: float = 2.0,
     poll_interval_sec: float = 0.25,
     sleep: SleepFn = asyncio.sleep,
-) -> dict[int, float]:
-    """Read-only bounded mark-price refresh (`<= 60` contracts, `cancelMktData` in `finally:`)."""
+) -> dict[int, tuple[float, float | None]]:
+    """Read-only bounded mark & prior-close refresh (`<= 60` contracts, `cancelMktData` cleanup)."""
     if max_contracts < 1 or max_contracts > MAX_MARK_CONTRACTS:
         raise PacingViolationError(
             f"max_contracts must be between 1 and {MAX_MARK_CONTRACTS}, got {max_contracts}"
@@ -572,9 +877,40 @@ async def refresh_open_option_marks(
 
     broker.observe_tickers_market_data_type([tk for _, tk in tickers])
 
-    marks: dict[int, float] = {}
+    quotes: dict[int, tuple[float, float | None]] = {}
     for conid, tk in tickers:
         mark = _extract_ticker_mark(tk)
-        if mark is not None:
-            marks[conid] = round(mark, 4)
-    return marks
+        if mark is None:
+            continue
+        prior_close = _extract_ticker_prior_close(tk)
+        quotes[conid] = (
+            round(mark, 4),
+            round(prior_close, 4) if prior_close is not None else None,
+        )
+    return quotes
+
+
+async def refresh_open_option_marks(
+    broker: IBKRBrokerClient,
+    positions: Sequence[LedgerPositionRow],
+    *,
+    max_contracts: int = MAX_MARK_CONTRACTS,
+    collect_timeout_sec: float = 2.0,
+    poll_interval_sec: float = 0.25,
+    sleep: SleepFn = asyncio.sleep,
+    prior_closes_out: dict[int, float] | None = None,
+) -> dict[int, float]:
+    """Read-only bounded mark-price refresh (`<= 60` contracts, `cancelMktData` in `finally:`)."""
+    quotes = await refresh_open_position_quotes(
+        broker,
+        positions,
+        max_contracts=max_contracts,
+        collect_timeout_sec=collect_timeout_sec,
+        poll_interval_sec=poll_interval_sec,
+        sleep=sleep,
+    )
+    if prior_closes_out is not None:
+        for conid, (_, prior_close) in quotes.items():
+            if prior_close is not None:
+                prior_closes_out[conid] = prior_close
+    return {conid: mark for conid, (mark, _) in quotes.items()}

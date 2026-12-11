@@ -19,6 +19,13 @@ import {
 export var UI_SETTINGS_KEY = "ibkr_ui_settings_v1";
 export var UI_THEME_KEY = "ibkr_options_theme";
 export var GRID_LAYOUT_KEY = "ibkr_chart_grid_layout_v1";
+export var ALLOWED_LIVE_INTERVALS = [1, 3, 5, 10, 60];
+export var DEFAULT_LIVE_INTERVAL_SEC = 3;
+
+export function normalizeLiveStreamInterval(raw) {
+  var num = Number(raw);
+  return ALLOWED_LIVE_INTERVALS.indexOf(num) >= 0 ? num : DEFAULT_LIVE_INTERVAL_SEC;
+}
 var WALLS_VIEW_KEY = "ibkr_walls_view";
 var WALLS_METRIC_KEY = "ibkr_walls_metric";
 var WALLS_SPLIT_DTE_KEY = "ibkr_walls_split_dte";
@@ -117,6 +124,7 @@ export function defaultUiSettings() {
     chainTableSort: null,
     watchlistSelection: null,
     aiPromptLanguage: "en",
+    liveStreamIntervalSec: DEFAULT_LIVE_INTERVAL_SEC,
   };
 }
 
@@ -225,6 +233,7 @@ export function loadUiSettings() {
   var stored = readJsonPref(UI_SETTINGS_KEY, null);
   if (stored && typeof stored === "object" && stored.version === 1) {
     return Object.assign({}, defaults, stored, {
+      liveStreamIntervalSec: normalizeLiveStreamInterval(stored.liveStreamIntervalSec),
       panelVisibility: normalizeVisibilityMap(stored.panelVisibility),
       backtestDefaults: Object.assign(
         {},
@@ -241,6 +250,7 @@ export function loadUiSettings() {
 export function saveUiSettings(nextSettings) {
   var defaults = defaultUiSettings();
   var merged = Object.assign({}, defaults, nextSettings || {}, { version: 1 });
+  merged.liveStreamIntervalSec = normalizeLiveStreamInterval(merged.liveStreamIntervalSec);
   writeJsonPref(UI_SETTINGS_KEY, merged);
   return merged;
 }

@@ -604,3 +604,38 @@ def test_corridor_stream_sanitizes_unexpected_error_and_priority_legs_returns_in
         body = resp.json()
         assert body["error_code"] == "INVALID_REQUEST"
         assert body["detail"] == body["message"]
+
+
+def test_corridor_stream_interval_sec_validation_and_forwarding(tmp_path: Path) -> None:
+    app, _repo, _mock_ib = _build_corridor_test_app(tmp_path, offline=True)
+    svc = app.state.service
+    seen: list[float | None] = []
+
+    async def _fake_open(raw_ticker: str, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("poll_interval_sec"))
+
+        async def _empty() -> Any:
+            items: tuple[Any, ...] = ()
+            for item in items:
+                yield item
+
+        return _empty()
+
+    async def _exercise() -> None:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                assert (
+                    await client.get("/api/corridor/stream/NVDA?interval_sec=0.5")
+                ).status_code == 422
+                assert (
+                    await client.get("/api/corridor/stream/NVDA?interval_sec=61")
+                ).status_code == 422
+                svc.open_corridor_stream = _fake_open
+                res = await client.get("/api/corridor/stream/NVDA?interval_sec=10&max_frames=1")
+                assert res.status_code == 200
+                assert seen == [10.0]
+
+    run_virtual_loop(_exercise())

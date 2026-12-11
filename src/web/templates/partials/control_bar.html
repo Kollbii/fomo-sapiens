@@ -21,6 +21,20 @@
   <div class="control-group" data-control-group="ticker">
     {% include "partials/watchlist_panel.html" %}
 
+    <label class="field-group">
+      <span class="field-label" id="quick-ticker-label">Ticker</span>
+      <select
+        id="quick-ticker-select"
+        class="select-control"
+        aria-labelledby="quick-ticker-label"
+        title="Quick-switch active ticker (local cached chain)"
+      >
+        {% for sym in watchlist %}
+        <option value="{{ sym }}"{% if sym == default_ticker %} selected{% endif %}>{{ sym }}</option>
+        {% endfor %}
+      </select>
+    </label>
+
     <form id="watchlist-add-form" class="field-group wl-add" autocomplete="off">
       <label for="watchlist-add-input" class="sr-only">Add ticker to watchlist and load it from IBKR</label>
       <input

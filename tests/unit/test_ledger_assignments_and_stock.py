@@ -363,7 +363,18 @@ def test_put_spread_assignment_option_a_linkage_stock_steps_and_cache() -> None:
     )
     assert [s.action for s in rep_opt_again.campaigns[0].steps] == ["OPEN", "ASSIGN", "CLOSE"]
 
-    # Older 78 DCA shares remain intact in open_mtm with original basis & $19 open fees
+    # Older 78 standalone DCA shares stay out of option-linked Open MTM, but stay in Standing
+    rep_mtm_linked = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        ticker="NVDA",
+        view="open_mtm",
+        include_stock_gain=True,
+        as_of=AS_OF,
+    )
+    assert rep_mtm_linked.open_positions == []
+
     rep_mtm = build_ledger_report(
         execs,
         pos,
@@ -371,6 +382,7 @@ def test_put_spread_assignment_option_a_linkage_stock_steps_and_cache() -> None:
         ticker="NVDA",
         view="open_mtm",
         include_stock_gain=True,
+        include_standalone_open_stocks=True,
         as_of=AS_OF,
     )
     assert len(rep_mtm.open_positions) == 1
@@ -712,20 +724,54 @@ def test_standalone_stock_lot_gateway_reconciliation_and_steps() -> None:
     rep = build_ledger_report(
         execs, pos, window="ALL", ticker="AVGO", include_stock_gain=True, as_of=AS_OF
     )
-    assert len(rep.campaigns) == 1
-    stk_row = rep.campaigns[0]
-    assert stk_row.campaign_id == "AVGO-STK"
-    assert stk_row.status == "OPEN"
-    assert stk_row.contracts_open == pytest.approx(20.0)
-    assert stk_row.current_summary == "AVGO 20 shs"
-    assert stk_row.net_premium_ex_fee == pytest.approx(0.0)
-    assert stk_row.stock_realized_pnl_ex_fee == pytest.approx(800.0)
-    assert len(stk_row.steps) == 1
-    assert stk_row.steps[0].asset_class == "STK"
-    assert stk_row.steps[0].roll_label == "STOCK SOLD"
-    assert stk_row.steps[0].contracts == pytest.approx(80.0)
+    # Standalone stock sells must not create synthetic STOCK_LOT campaigns or inflate KPIs/charts
+    assert rep.campaigns == []
+    assert rep.breakdowns == []
+    assert rep.chart_points == []
+    assert rep.kpis.total_pnl_ex_fee == pytest.approx(0.0)
+    assert rep.kpis.stock_pnl_ex_fee == pytest.approx(0.0)
 
-    # Absent from newer GATEWAY_LIVE STK snapshot -> reconciled to CLOSED (0 shs)
+    # Stock fills remain auditable in Executions when Include Option-Linked Stock is enabled
+    rep_execs = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        ticker="AVGO",
+        group_by="executions",
+        include_stock_gain=True,
+        as_of=AS_OF,
+    )
+    assert len(rep_execs.executions) == 3
+    sell_exec = next(ex for ex in rep_execs.executions if ex.exec_id == "stk-sell-1")
+    assert sell_exec.strategy_type == "STOCK_LOT"
+    assert sell_exec.realized_pnl_ex_fee == pytest.approx(800.0)
+
+    # Standalone open shares stay hidden in Open MTM, but reconcile in Account Standing
+    rep_mtm_linked = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        ticker="AVGO",
+        view="open_mtm",
+        include_stock_gain=True,
+        as_of=AS_OF,
+    )
+    assert rep_mtm_linked.open_positions == []
+
+    rep_mtm_full = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        ticker="AVGO",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
+    )
+    assert len(rep_mtm_full.open_positions) == 1
+    assert rep_mtm_full.open_positions[0].quantity == pytest.approx(20.0)
+
+    # Absent from newer GATEWAY_LIVE STK snapshot -> reconciled to 0 shs (not listed)
     pos_flat = _pos_df(
         [
             {
@@ -739,13 +785,17 @@ def test_standalone_stock_lot_gateway_reconciliation_and_steps() -> None:
             }
         ]
     )
-    rep_all = build_ledger_report(
-        execs, pos_flat, window="ALL", ticker="ALL", include_stock_gain=True, as_of=AS_OF
+    rep_all_flat = build_ledger_report(
+        execs,
+        pos_flat,
+        window="ALL",
+        ticker="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
     )
-    avgo_closed = next(c for c in rep_all.campaigns if c.campaign_id == "AVGO-STK")
-    assert avgo_closed.status == "CLOSED"
-    assert avgo_closed.contracts_open == pytest.approx(0.0)
-    assert avgo_closed.current_summary == "Closed"
+    assert all(p.underlying != "AVGO" for p in rep_all_flat.open_positions)
 
 
 def test_bull_put_spread_assigned_then_protective_put_exercised_preserves_dca_lots() -> None:
@@ -896,6 +946,17 @@ def test_bull_put_spread_assigned_then_protective_put_exercised_preserves_dca_lo
     assert camp.steps[3].strike_summary == "STK $155 -> $150.00"
     assert camp.steps[3].fees == pytest.approx(0.31)
 
+    rep_mtm_linked = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        ticker="CRDO",
+        view="open_mtm",
+        include_stock_gain=True,
+        as_of=AS_OF,
+    )
+    assert rep_mtm_linked.open_positions == []
+
     rep_mtm = build_ledger_report(
         execs,
         pos,
@@ -903,6 +964,7 @@ def test_bull_put_spread_assigned_then_protective_put_exercised_preserves_dca_lo
         ticker="CRDO",
         view="open_mtm",
         include_stock_gain=True,
+        include_standalone_open_stocks=True,
         as_of=AS_OF,
     )
     assert len(rep_mtm.open_positions) == 1
@@ -1219,27 +1281,158 @@ def test_stock_step_fees_reconcile_open_and_close_fees_in_window() -> None:
         execs, _empty_positions(), window="ALL", include_stock_gain=True, as_of=AS_OF
     )
     nvda_all = next(c for c in rep_all.campaigns if c.underlying == "NVDA")
-    amd_all = next(c for c in rep_all.campaigns if c.campaign_id == "AMD-STK")
+    assert all(c.underlying != "AMD" for c in rep_all.campaigns)
     assert nvda_all.fees == pytest.approx(2.15)
     assert sum(s.fees for s in nvda_all.steps) == pytest.approx(nvda_all.fees)
     nvda_stk_all = next(s for s in nvda_all.steps if s.asset_class == "STK")
     assert nvda_stk_all.fees == pytest.approx(1.50)
     assert "fees $1.00 open + $0.50 close" in nvda_stk_all.summary
 
-    assert amd_all.fees == pytest.approx(2.00)
-    assert sum(s.fees for s in amd_all.steps) == pytest.approx(amd_all.fees)
-    assert "fees $1.25 open + $0.75 close" in amd_all.steps[0].summary
-
     # 1W window excludes the 20d-old stock buys -> open fees excluded from BOTH campaign and step
     rep_1w = build_ledger_report(
         execs, _empty_positions(), window="1W", include_stock_gain=True, as_of=AS_OF
     )
     nvda_1w = next(c for c in rep_1w.campaigns if c.underlying == "NVDA")
-    amd_1w = next(c for c in rep_1w.campaigns if c.campaign_id == "AMD-STK")
+    assert all(c.underlying != "AMD" for c in rep_1w.campaigns)
     assert nvda_1w.fees == pytest.approx(0.50)
     assert sum(s.fees for s in nvda_1w.steps) == pytest.approx(nvda_1w.fees)
     assert "open +" not in nvda_1w.steps[-1].summary
 
-    assert amd_1w.fees == pytest.approx(0.75)
-    assert sum(s.fees for s in amd_1w.steps) == pytest.approx(amd_1w.fees)
-    assert "open +" not in amd_1w.steps[0].summary
+
+def test_pre_ledger_covered_call_assignment_uses_ibkr_basis_or_omits_when_absent() -> None:
+    """Closing pre-ledger shares links IBKR realized basis when available and omits otherwise."""
+    execs = _exec_df(
+        [
+            # Covered call on PLTR shares bought >365d ago (with realized_pnl_ib = +399.50 net)
+            {
+                "exec_id": "pre-cc-open",
+                "underlying": "PLTR",
+                "expiry": "20261120",
+                "strike": 44.0,
+                "right": "C",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 1.20,
+                "commission": 0.65,
+                "open_close": "O",
+                "executed_at": _ts(15),
+            },
+            {
+                "exec_id": "pre-cc-asg-opt",
+                "underlying": "PLTR",
+                "expiry": "20261120",
+                "strike": 44.0,
+                "right": "C",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(2),
+            },
+            {
+                "exec_id": "pre-cc-asg-stk",
+                "underlying": "PLTR",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 100.0,
+                "price": 44.0,
+                "proceeds": 4400.0,
+                "commission": 0.50,
+                "realized_pnl_ib": 399.50,  # +400 ex-fee after adding $0.50 close commission
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(2),
+            },
+            # Covered call on AMD pre-ledger shares WITHOUT realized_pnl_ib -> omitted (not $0)
+            {
+                "exec_id": "pre-amd-open",
+                "underlying": "AMD",
+                "expiry": "20261120",
+                "strike": 160.0,
+                "right": "C",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 2.00,
+                "commission": 0.65,
+                "open_close": "O",
+                "executed_at": _ts(15),
+            },
+            {
+                "exec_id": "pre-amd-asg-opt",
+                "underlying": "AMD",
+                "expiry": "20261120",
+                "strike": 160.0,
+                "right": "C",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "commission": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(2),
+            },
+            {
+                "exec_id": "pre-amd-asg-stk",
+                "underlying": "AMD",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 100.0,
+                "price": 160.0,
+                "proceeds": 16000.0,
+                "commission": 0.50,
+                "realized_pnl_ib": None,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(2),
+            },
+            # Pre-ledger standalone stock sell with realized_pnl_ib -> execution attribution only
+            {
+                "exec_id": "pre-crdo-sell",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 10.0,
+                "price": 150.0,
+                "proceeds": 1500.0,
+                "commission": 0.40,
+                "realized_pnl_ib": 299.60,  # +300 ex-fee
+                "open_close": "C",
+                "executed_at": _ts(3),
+            },
+        ]
+    )
+
+    rep = build_ledger_report(
+        execs, _empty_positions(), window="ALL", include_stock_gain=True, as_of=AS_OF
+    )
+    by_u = {c.underlying: c for c in rep.campaigns}
+    assert set(by_u) == {"PLTR", "AMD"}
+
+    pltr = by_u["PLTR"]
+    assert pltr.realized_pnl_ex_fee == pytest.approx(120.0)
+    assert pltr.stock_realized_pnl_ex_fee == pytest.approx(400.0)
+    assert pltr.fees == pytest.approx(1.15)
+    stk_step = next(s for s in pltr.steps if s.asset_class == "STK")
+    assert stk_step.roll_label == "STOCK SOLD"
+    assert "IBKR basis $40.00" in stk_step.summary
+    assert stk_step.realized_pnl_ex_fee == pytest.approx(400.0)
+
+    amd = by_u["AMD"]
+    assert amd.stock_realized_pnl_ex_fee == pytest.approx(0.0)
+    assert all(s.asset_class == "OPT" for s in amd.steps)
+
+    assert rep.kpis.stock_pnl_ex_fee == pytest.approx(400.0)
+    assert rep.kpis.total_pnl_ex_fee == pytest.approx(720.0)
+
+    rep_execs = build_ledger_report(
+        execs,
+        _empty_positions(),
+        window="ALL",
+        group_by="executions",
+        include_stock_gain=True,
+        as_of=AS_OF,
+    )
+    crdo_exec = next(ex for ex in rep_execs.executions if ex.exec_id == "pre-crdo-sell")
+    assert crdo_exec.realized_pnl_ex_fee == pytest.approx(300.0)

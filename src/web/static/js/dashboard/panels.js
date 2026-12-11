@@ -85,7 +85,7 @@ export function isPanelInWorkspace(panelId, mode) {
 
 export function workspaceForPanel(panelId) {
   if (panelId === "best_option") return "screener";
-  if (panelId === "trade_ledger") return "portfolio";
+  if (panelId === "trade_ledger" || panelId === "portfolio_advisor") return "portfolio";
   if (panelId === "backtest") return "backtest";
   return "desk";
 }
@@ -182,6 +182,9 @@ export function applyPanelVisibility(nextVis, options) {
   if (!normalized.corridor) {
     invokePanelHooks("corridor", "onHide");
   }
+  if (!normalized.portfolio_advisor) {
+    invokePanelHooks("portfolio_advisor", "onHide");
+  }
 
   var revealed = [];
   Object.keys(DEFAULT_PANEL_VISIBILITY).forEach(function (pid) {
@@ -269,6 +272,10 @@ export function applyWorkspaceMode(nextMode, options) {
   var corridorNowVisible = isPanelVisible("corridor");
   if (wasVisible.corridor && !corridorNowVisible) {
     invokePanelHooks("corridor", "onHide");
+  }
+  var portfolioNowVisible = isPanelVisible("portfolio_advisor");
+  if (wasVisible.portfolio_advisor && !portfolioNowVisible) {
+    invokePanelHooks("portfolio_advisor", "onHide");
   }
 
   syncPanelVisibilityUI(state.panelVisibility);

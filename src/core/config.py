@@ -47,6 +47,9 @@ class AppSettings(_StrictModel):
 _LIVE_MD_TYPES: tuple[int, ...] = (1, 2)
 _DELAYED_MD_TYPES: tuple[int, ...] = (3, 4)
 
+ALLOWED_STREAM_INTERVALS_SEC: tuple[int, ...] = (1, 3, 5, 10, 60)
+DEFAULT_STREAM_INTERVAL_SEC: int = 3
+
 
 class IBKRSettings(_StrictModel):
     host: str = "127.0.0.1"
@@ -215,7 +218,7 @@ class CorridorSettings(_StrictModel):
     default_window_strikes: int = Field(default=10, ge=1, le=15)
     default_max_contracts: int = Field(default=88, ge=1, le=90)
     hard_max_contracts: int = Field(default=90, ge=1, le=90)
-    stream_poll_interval_sec: float = Field(default=0.75, gt=0.1, le=10.0)
+    stream_poll_interval_sec: float = Field(default=0.75, gt=0.1, le=60.0)
     oneshot_collect_timeout_sec: float = Field(default=2.0, gt=0.1, le=15.0)
     heartbeat_interval_sec: float = Field(default=5.0, gt=0.5, le=30.0)
 

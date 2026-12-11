@@ -7,6 +7,7 @@ import io
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 from src.broker._flex_xml import (
     _SUMMARY_DETAIL_LEVELS,
@@ -18,10 +19,12 @@ from src.broker._flex_xml import (
 from src.core.exceptions import StorageSchemaError
 from src.core.redaction import redact_flex_secrets
 from src.storage.ledger_schema import (
+    AccountSummarySnapshot,
     LedgerExecutionRow,
     LedgerPositionRow,
     LedgerSource,
     normalize_utc_timestamp,
+    sanitize_signed_float,
 )
 
 _ACTIVITY_SECTIONS: frozenset[str] = frozenset(
@@ -233,6 +236,17 @@ def _parse_flat_flex_csv_rows(
     return executions, positions
 
 
+def _read_csv_rows(csv_text: str | bytes) -> list[list[str]]:
+    text = (
+        csv_text.decode("utf-8-sig") if isinstance(csv_text, bytes) else csv_text.lstrip("\ufeff")
+    )
+    if not text.strip():
+        return []
+    if "\x00" in text:
+        raise StorageSchemaError("Malformed ledger row/payload: unexpected NUL byte in CSV")
+    return [row for row in csv.reader(io.StringIO(text)) if any(cell.strip() for cell in row)]
+
+
 def parse_activity_csv(
     csv_text: str | bytes,
     *,
@@ -240,23 +254,217 @@ def parse_activity_csv(
 ) -> tuple[list[LedgerExecutionRow], list[LedgerPositionRow]]:
     """Parse either flat Flex CSV or multi-section IBKR Activity Statement CSV (`OPT`/`STK`)."""
     try:
-        text = (
-            csv_text.decode("utf-8-sig")
-            if isinstance(csv_text, bytes)
-            else csv_text.lstrip("\ufeff")
-        )
-        if not text.strip():
-            return ([], [])
-        if "\x00" in text:
-            raise StorageSchemaError("Malformed ledger row/payload: unexpected NUL byte in CSV")
-
-        rows = [row for row in csv.reader(io.StringIO(text)) if any(cell.strip() for cell in row)]
+        rows = _read_csv_rows(csv_text)
         if not rows:
             return ([], [])
 
         if _is_activity_statement(rows):
             return _parse_activity_statement_rows(rows, default_source=default_source)
         return _parse_flat_flex_csv_rows(rows, default_source=default_source)
+    except (StorageSchemaError, UnicodeDecodeError):
+        raise
+    except (ValueError, csv.Error) as exc:
+        raise StorageSchemaError(
+            redact_flex_secrets(f"Malformed ledger row/payload: {exc}")
+        ) from exc
+
+
+def _parse_activity_acct_info(
+    row: Sequence[str],
+    header: Sequence[str],
+    *,
+    currency: str,
+    account_type: str | None,
+) -> tuple[str, str | None]:
+    mapped = _map_activity_row(header, row) if header else {}
+    key = (row[2] if len(row) >= 3 else "").strip().lower()
+    val = (row[3] if len(row) >= 4 else "").strip()
+    if key == "base currency" and val and val.upper() not in {"BASE_SUMMARY", "BASE"}:
+        currency = val.upper()
+    elif key == "account type" and val:
+        account_type = val
+    else:
+        bc = _extract_attr(mapped, "Base Currency")
+        if bc and bc.upper() not in {"BASE_SUMMARY", "BASE"}:
+            currency = bc.upper()
+        at = _extract_attr(mapped, "Account Type")
+        if at:
+            account_type = at
+    return currency, account_type
+
+
+def _parse_activity_nav_row(
+    row: Sequence[str],
+    row_type: str,
+    header: Sequence[str],
+    nav_vals: dict[str, float | None],
+) -> None:
+    mapped = _map_activity_row(header, row) if header else {}
+    header_lower = {c.lower() for c in header}
+    if "total" in header_lower and not ({"asset class", "field name"} & header_lower):
+        for key, aliases in (
+            ("total", ("Total", "Current Total")),
+            ("cash", ("Cash",)),
+            ("stock", ("Stock", "Stocks")),
+            ("options", ("Options", "Option")),
+        ):
+            parsed = sanitize_signed_float(_extract_attr(mapped, *aliases))
+            if parsed is not None:
+                nav_vals[key] = parsed
+        return
+
+    label = (row[2] if len(row) >= 3 else "").strip().lower()
+    if not label and row_type == "Total":
+        label = "total"
+    raw_num = _extract_attr(mapped, "Current Total", "Total", "Field Value", "Value")
+    if raw_num is None and len(row) >= 4:
+        raw_num = row[3].strip()
+    parsed_num = sanitize_signed_float(raw_num)
+    if parsed_num is None:
+        return
+    label_map = {
+        "total": "total",
+        "cash": "cash",
+        "stock": "stock",
+        "stocks": "stock",
+        "options": "options",
+        "option": "options",
+    }
+    target = label_map.get(label)
+    if target is not None:
+        nav_vals[target] = parsed_num
+
+
+def _parse_activity_cash_row(
+    row: Sequence[str],
+    header: Sequence[str],
+    cash_state: dict[str, Any],
+) -> None:
+    mapped = _map_activity_row(header, row) if header else {}
+    header_lower = {c.lower() for c in header}
+    if "ending cash" in header_lower or "ending settled cash" in header_lower:
+        ec = sanitize_signed_float(_extract_attr(mapped, "Ending Cash"))
+        esc = sanitize_signed_float(_extract_attr(mapped, "Ending Settled Cash"))
+        if ec is not None:
+            cash_state["ending_cash"] = ec
+        if esc is not None:
+            cash_state["ending_settled_cash"] = esc
+        return
+
+    label = (row[2] if len(row) >= 3 else "").strip()
+    label_lower = label.lower()
+    if label_lower in {"base currency summary", "base summary"}:
+        cash_state["in_base"] = True
+        return
+    if (
+        len(label) == 3
+        and label.isalpha()
+        and label.isupper()
+        and not any(c.strip() for c in row[3:])
+    ):
+        if cash_state["in_base"] is True:
+            cash_state["in_base"] = False
+        return
+    if label_lower not in {"ending cash", "ending settled cash"}:
+        return
+    if cash_state["in_base"] is False:
+        return
+
+    raw_num = _extract_attr(mapped, "Total", "Field Value", "Value", "Amount")
+    if raw_num is None and len(row) >= 4:
+        raw_num = row[3].strip()
+    parsed_num = sanitize_signed_float(raw_num)
+    if parsed_num is None:
+        return
+    field = "ending_cash" if label_lower == "ending cash" else "ending_settled_cash"
+    if cash_state[field] is None or cash_state["in_base"] is True:
+        cash_state[field] = parsed_num
+
+
+def parse_activity_csv_account_summary(
+    raw_bytes: bytes | str,
+) -> AccountSummarySnapshot | None:
+    """Extract `Net Asset Value` and `Cash Report` standing from a multi-section Activity CSV."""
+    try:
+        rows = _read_csv_rows(raw_bytes)
+        if not rows or not _is_activity_statement(rows):
+            return None
+
+        stmt_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        currency = "USD"
+        account_type: str | None = None
+        headers: dict[str, list[str]] = {}
+        nav_vals: dict[str, float | None] = {
+            "total": None,
+            "cash": None,
+            "stock": None,
+            "options": None,
+        }
+        cash_state: dict[str, Any] = {
+            "in_base": None,
+            "ending_cash": None,
+            "ending_settled_cash": None,
+        }
+
+        for row in rows:
+            if len(row) < 2:
+                continue
+            section, row_type = row[0].strip(), row[1].strip()
+            if (
+                section == "Statement"
+                and row_type == "Data"
+                and len(row) >= 4
+                and row[2].strip().lower() == "period"
+            ):
+                parsed_end = _parse_period_end_date(row[3])
+                if parsed_end is not None:
+                    stmt_ts = parsed_end
+            elif section in {"Account Information", "Net Asset Value", "Cash Report"}:
+                if row_type == "Header":
+                    headers[section] = [col.strip() for col in row[2:]]
+                elif section == "Account Information" and row_type == "Data":
+                    currency, account_type = _parse_activity_acct_info(
+                        row,
+                        headers.get(section, ()),
+                        currency=currency,
+                        account_type=account_type,
+                    )
+                elif section == "Net Asset Value" and row_type in {"Data", "Total"}:
+                    _parse_activity_nav_row(row, row_type, headers.get(section, ()), nav_vals)
+                elif section == "Cash Report" and row_type == "Data":
+                    _parse_activity_cash_row(row, headers.get(section, ()), cash_state)
+
+        nav_total = nav_vals["total"]
+        nav_cash = nav_vals["cash"]
+        nav_stock = nav_vals["stock"]
+        nav_options = nav_vals["options"]
+        ending_cash: float | None = cash_state["ending_cash"]
+        ending_settled_cash: float | None = cash_state["ending_settled_cash"]
+
+        if all(
+            v is None
+            for v in (nav_total, nav_cash, nav_stock, nav_options, ending_cash, ending_settled_cash)
+        ):
+            return None
+
+        gross_pos = (
+            abs(nav_stock or 0.0) + abs(nav_options or 0.0)
+            if (nav_stock is not None or nav_options is not None)
+            else None
+        )
+        total_cash = nav_cash if nav_cash is not None else ending_cash
+
+        return AccountSummarySnapshot(
+            source="ACTIVITY_CSV",
+            currency=currency,
+            account_type=account_type,
+            account_count=1,
+            net_liquidation=nav_total,
+            total_cash_value=total_cash,
+            settled_cash=ending_settled_cash,
+            gross_position_value=gross_pos,
+            updated_at=stmt_ts,
+        )
     except (StorageSchemaError, UnicodeDecodeError):
         raise
     except (ValueError, csv.Error) as exc:

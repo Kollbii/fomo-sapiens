@@ -32,8 +32,8 @@ Frontend code is split by panel: `src/web/static/js/dashboard/*.js` (ES modules,
 
 ## 2. Backend Rules (`src/web/api.py`, `src/web/backtest_api.py`, `src/web/errors.py`, `src/main.py`)
 - Routes stay thin: parse HTTP input, call one service method (`AnalyzerService` / `PaperTradeService` / `backtest` — running `TickerValidator`), return its model. Domain errors map to JSON in `src/web/errors.py`: `409` concurrency/paper-trade guards (`REFRESH_BUSY`, `DUPLICATE_PAPER_TRADE`, `PAPER_TRADE_CAP`, `PAPER_TRADE_STATE`, `WATCHLIST_FULL`), `422` ticker/request/config/backtest (`INVALID_TICKER`, `INVALID_REQUEST`, `BACKTEST_VALIDATION_ERROR`, `CONFIGURATION_ERROR`), `404` missing snapshot, `503` Gateway offline (configured `{host}:{port}`) or `STORAGE_UNAVAILABLE`, `502` fetch/spot/Flex (`FLEX_SERVICE_ERROR`), `429` pacing, `403` security. Never leak tracebacks to the browser.
-- Routes: `GET /api/status`, `GET /api/snapshots/{ticker}`, `GET /api/chain/{ticker}`, `POST /api/refresh`, `POST /api/refresh/batch`, `GET /api/refresh/batch/current`, `GET /api/refresh/batch/{batch_id}`, `POST /api/refresh/batch/{batch_id}/cancel`, `GET /api/watchlist`, `POST /api/watchlist/tickers`, `DELETE /api/watchlist/tickers/{ticker}`, `GET /api/logo/{ticker}`, `GET /api/csv/{ticker}`, `POST /api/strategy/suggest`, `POST /api/strategy/evaluate`, `POST /api/corridor/quotes`, `POST /api/corridor/stop`, `GET /api/corridor/stream/{ticker}`, `GET /api/ledger`, `POST /api/ledger/sync`, `POST /api/ledger/import`, `POST /api/ledger/mtm`, `GET /api/backtest/entries/{ticker}`, `POST /api/backtest/run`, `POST /api/backtest/robustness`, `POST /api/screener/run`, `GET /api/screener/stream`, `POST /api/screener/stream/reallocate`, `POST /api/screener/stop`, `GET /api/backtest/paper-trades`, `POST /api/backtest/paper-trades`, `POST /api/backtest/paper-trades/{trade_id}/stop`, `POST /api/backtest/paper-trades/sync-ledger`. A new/renamed route => `contracts_touched`.
-- SSE: `AnalyzerService.open_corridor_stream()` validates and calls `ensure_connected()` before the route returns a `StreamingResponse` (so failures are `409`/`422`/`503`, not a broken stream); the route keeps `finally: await gen.aclose()`; the screener stream (`GET /api/screener/stream`, `q` JSON validated by `_parse_screener_live_query`) follows the same pattern; lifespan shutdown awaits `stop_corridor_streams()` and `screener_live.stop_live_streams(reason="shutdown")` before disconnect.
+- Routes: `GET /api/status`, `GET /api/snapshots/{ticker}`, `GET /api/chain/{ticker}`, `POST /api/refresh`, `POST /api/refresh/batch`, `GET /api/refresh/batch/current`, `GET /api/refresh/batch/{batch_id}`, `POST /api/refresh/batch/{batch_id}/cancel`, `GET /api/watchlist`, `POST /api/watchlist/tickers`, `DELETE /api/watchlist/tickers/{ticker}`, `GET /api/logo/{ticker}`, `GET /api/csv/{ticker}`, `POST /api/strategy/suggest`, `POST /api/strategy/evaluate`, `POST /api/corridor/quotes`, `POST /api/corridor/stop`, `GET /api/corridor/stream/{ticker}`, `GET /api/ledger`, `POST /api/ledger/sync`, `POST /api/ledger/import`, `POST /api/ledger/mtm`, `GET /api/portfolio`, `POST /api/portfolio/sync`, `GET /api/portfolio/stream`, `POST /api/portfolio/stop`, `GET /api/backtest/entries/{ticker}`, `POST /api/backtest/run`, `POST /api/backtest/robustness`, `POST /api/screener/run`, `GET /api/screener/stream`, `POST /api/screener/stream/reallocate`, `POST /api/screener/stop`, `GET /api/backtest/paper-trades`, `POST /api/backtest/paper-trades`, `POST /api/backtest/paper-trades/{trade_id}/stop`, `POST /api/backtest/paper-trades/sync-ledger`. A new/renamed route => `contracts_touched`.
+- SSE: `AnalyzerService.open_corridor_stream()` validates and calls `ensure_connected()` before the route returns a `StreamingResponse` (so failures are `409`/`422`/`503`, not a broken stream); the route keeps `finally: await gen.aclose()`; the screener stream (`GET /api/screener/stream`, `q` JSON validated by `_parse_screener_live_query`) and portfolio live stream (`GET /api/portfolio/stream`) follow the same pattern (all three accept `interval_sec` `[1.0, 60.0]` and emit 5s `: heartbeat` keepalives); lifespan shutdown awaits `stop_corridor_streams()`, `screener_live.stop_live_streams(reason="shutdown")`, and `portfolio_live.stop_live_streams(reason="shutdown")` before disconnect.
 - Corridor live quotes and `/api/ledger/mtm` marks overlay in-memory caches only; Mode 1 chain CSVs and `data/ledger/*.csv` archives are never mutated silently.
 - Boot must succeed with the Gateway closed (Offline Cache Mode), including `LedgerService.ensure_layout()` and `PaperTradeStore.ensure_layout()`.
 
@@ -76,6 +76,8 @@ Frontend code is split by panel: `src/web/static/js/dashboard/*.js` (ES modules,
 - `tests/unit/test_backtest_ui_js.py`
 - `tests/unit/test_workspace_ui_js.py`
 - `tests/unit/test_ledger_ui_js.py`
+- `tests/unit/test_portfolio_api.py`
+- `tests/unit/test_portfolio_advisor_ui_js.py`
 - `tests/unit/test_screener_ui_js.py`
 - `tests/unit/test_settings_drawer_js.py`
 - `tests/unit/test_ui_integrity.py`
@@ -86,7 +88,7 @@ Frontend code is split by panel: `src/web/static/js/dashboard/*.js` (ES modules,
 - docs/reference/IMPLEMENTATION_NOTES.md §5.1 (only the row you are changing)
 - docs/reference/IMPLEMENTATION_NOTES.md (section 5 only)
 - src/web/, src/main.py
-- src/services/schemas.py (or schemas/) and public methods of src/services/{analyzer,ledger,paper_trades,backtest,screener,screener_live,watchlist,batch_refresh,logos,error_messages}.py
+- src/services/schemas.py (or schemas/) and public methods of src/services/{analyzer,ledger,portfolio,portfolio_live,paper_trades,backtest,screener,screener_live,watchlist,batch_refresh,logos,error_messages}.py
 
 **Forbidden:**
 - `src/core/security.py`

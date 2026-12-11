@@ -9,10 +9,8 @@ from typing import Any
 
 from src.analytics.ledger.classifier import (
     NormalizedExecution,
-    NormalizedPosition,
     format_expiry_short,
     format_strike,
-    format_utc_iso,
 )
 from src.analytics.ledger.extract import _EPS, _parse_utc_dt_and_iso
 from src.analytics.ledger.models import (
@@ -27,10 +25,8 @@ from src.analytics.ledger.models import (
     LedgerView,
     RollStep,
 )
-from src.analytics.ledger.open_positions import _stk_pos_key, _StkPosKey
 from src.analytics.ledger.rolls import (
     CampaignRecord,
-    StkLot,
     StkRealization,
     resolve_campaign_status,
 )
@@ -102,6 +98,13 @@ def _build_stock_roll_steps(
         else:
             avg_open = grp[0].open_price
         roll_label = "STOCK SOLD" if close_side == "SLD" else "STOCK COVERED"
+        pre_ledger_count = sum(1 for r in grp if r.open_event_code == "PRE_LEDGER")
+        if pre_ledger_count == len(grp):
+            basis_label = "IBKR basis"
+        elif pre_ledger_count > 0:
+            basis_label = "mixed FIFO/IBKR basis"
+        else:
+            basis_label = "basis"
         fee_note = (
             f"; fees ${open_fees:.2f} open + ${close_fees:.2f} close" if open_fees > _EPS else ""
         )
@@ -114,7 +117,7 @@ def _build_stock_roll_steps(
                 roll_label=roll_label,
                 summary=(
                     f"{close_side} {qty:g} shs @ ${close_price:.2f} "
-                    f"(basis ${avg_open:.2f}{fee_note})"
+                    f"({basis_label} ${avg_open:.2f}{fee_note})"
                 ),
                 expiry=None,
                 strike_summary=f"STK {format_strike(round(avg_open, 2))} -> ${close_price:.2f}",
@@ -223,82 +226,6 @@ def _build_window_campaigns(
             )
         )
     return window_campaigns
-
-
-def _append_standalone_stock_campaigns(
-    window_campaigns: list[LedgerCampaignRow],
-    *,
-    standalone_stk_by_u: Mapping[str, list[StkRealization]],
-    filtered_positions: Sequence[NormalizedPosition],
-    open_stk_lots_all: Sequence[StkLot],
-    latest_stk_exec_at: Mapping[_StkPosKey, str],
-    in_window: Any,
-    daily_pnl: dict[str, float],
-    daily_fees: dict[str, float],
-) -> None:
-    pos_stk_map: dict[_StkPosKey, NormalizedPosition] = {
-        _stk_pos_key(pos.underlying): pos for pos in filtered_positions if pos.asset_class == "STK"
-    }
-    gw_stk_snapshot_ts = max(
-        (
-            p.updated_at
-            for p in filtered_positions
-            if p.source == "GATEWAY_LIVE" and p.asset_class == "STK" and p.updated_at
-        ),
-        default="",
-    )
-    for u, reals in sorted(standalone_stk_by_u.items()):
-        stk_pnl = sum(r.realized_pnl_ex_fee for r in reals)
-        stk_fees = 0.0
-        total_qty = sum(r.quantity for r in reals)
-        opened_dt = min(r.open_executed_at_dt for r in reals)
-        closed_dt = max(r.close_executed_at_dt for r in reals)
-        for r in reals:
-            stk_fees += r.close_fee_slice
-            daily_pnl[r.close_executed_at[:10]] += r.realized_pnl_ex_fee
-            daily_fees[r.close_executed_at[:10]] += r.close_fee_slice
-            if in_window(r.open_executed_at_dt):
-                stk_fees += r.open_fee_slice
-                daily_fees[r.open_executed_at[:10]] += r.open_fee_slice
-
-        u_open_lots = [lot for lot in open_stk_lots_all if lot.underlying == u]
-        open_stk_qty = sum(lot.remaining_qty for lot in u_open_lots)
-        stk_key = _stk_pos_key(u)
-        pos_row = pos_stk_map.get(stk_key)
-        latest_stk_activity_at = max(
-            max((lot.executed_at for lot in u_open_lots), default=""),
-            latest_stk_exec_at.get(stk_key, ""),
-        )
-        if (
-            pos_row is not None
-            and pos_row.source == "GATEWAY_LIVE"
-            and pos_row.updated_at >= latest_stk_activity_at
-        ):
-            open_stk_qty = abs(pos_row.position)
-        elif pos_row is None and gw_stk_snapshot_ts and latest_stk_activity_at < gw_stk_snapshot_ts:
-            open_stk_qty = 0.0
-        curr_sum = f"{u} {open_stk_qty:g} shs" if open_stk_qty > _EPS else "Closed"
-        window_campaigns.append(
-            LedgerCampaignRow(
-                campaign_id=f"{u}-STK",
-                underlying=u,
-                strategy_type="STOCK_LOT",
-                status="OPEN" if open_stk_qty > _EPS else "CLOSED",
-                opened_at=format_utc_iso(opened_dt),
-                last_activity_at=format_utc_iso(closed_dt),
-                roll_count=0,
-                initial_summary=f"{u} {total_qty:g} shs",
-                current_summary=curr_sum,
-                contracts_total=total_qty,
-                contracts_open=open_stk_qty,
-                net_premium_ex_fee=0.0,
-                realized_pnl_ex_fee=0.0,
-                stock_realized_pnl_ex_fee=stk_pnl,
-                unrealized_mtm_ex_fee=None,
-                fees=stk_fees,
-                steps=_build_stock_roll_steps(reals, in_window=in_window),
-            )
-        )
 
 
 def _build_ledger_breakdowns(

@@ -10,10 +10,12 @@ import {
   state,
 } from "./state.js";
 import {
+  DEFAULT_LIVE_INTERVAL_SEC,
   LEGACY_PREF_KEYS,
   UI_SETTINGS_KEY,
   defaultUiSettings,
   loadUiSettings,
+  normalizeLiveStreamInterval,
   removePref,
   saveUiSettings,
   updateUiSettings,
@@ -227,6 +229,11 @@ function syncSettingsDrawerFromState() {
   if (aiLangEl) {
     aiLangEl.value = String(state.aiPromptLanguage || "en") === "pl" ? "pl" : "en";
   }
+
+  var liveIntEl = byId("setting-live-interval");
+  if (liveIntEl) {
+    liveIntEl.value = String(normalizeLiveStreamInterval(state.liveStreamIntervalSec));
+  }
 }
 
 function resetAllUiPreferences() {
@@ -240,6 +247,7 @@ function resetAllUiPreferences() {
   state.showKpiStrip = false;
   state.showAllTab = false;
   state.aiPromptLanguage = "en";
+  state.liveStreamIntervalSec = DEFAULT_LIVE_INTERVAL_SEC;
   state.ledgerSyncMode = "auto";
   state.ledgerIncludeStockGain = false;
 
@@ -282,6 +290,16 @@ function resetAllUiPreferences() {
   });
   applyWorkspaceMode(DEFAULT_WORKSPACE_MODE, { persist: true });
   syncSettingsDrawerFromState();
+  if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(
+      new CustomEvent("ibkr:live-interval-changed", {
+        detail: { intervalSec: state.liveStreamIntervalSec },
+      })
+    );
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent("ibkr:ai-lang-changed"));
+  }
   showBanner("info", "Dashboard settings and panel layouts restored to defaults.");
 }
 
@@ -546,12 +564,30 @@ export function initSettingsDrawer() {
     }
   );
 
+  var liveIntEl = byId("setting-live-interval");
+  if (liveIntEl) {
+    liveIntEl.addEventListener("change", function () {
+      var nextInt = normalizeLiveStreamInterval(liveIntEl.value);
+      liveIntEl.value = String(nextInt);
+      state.liveStreamIntervalSec = nextInt;
+      updateUiSettings({ liveStreamIntervalSec: nextInt });
+      if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+        document.dispatchEvent(
+          new CustomEvent("ibkr:live-interval-changed", { detail: { intervalSec: nextInt } })
+        );
+      }
+    });
+  }
+
   // Group 5: AI Prompt Language
   var aiLangEl = byId("setting-ai-prompt-lang");
   if (aiLangEl) {
     aiLangEl.addEventListener("change", function () {
       state.aiPromptLanguage = aiLangEl.value === "pl" ? "pl" : "en";
       updateUiSettings({ aiPromptLanguage: state.aiPromptLanguage });
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ai-lang-changed"));
+      }
     });
   }
 

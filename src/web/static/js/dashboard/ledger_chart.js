@@ -416,13 +416,23 @@ function syncLedgerTimelineForCurrentWidth(el, explicitRange) {
     var scatterIndices = [];
     var scatterModes = [];
     var scatterSizes = [];
+    var splitMarkerIndices = [];
+    var splitMarkerSizes = [];
+    var splitMarkerOpacities = [];
     for (var si = 0; si < el.data.length; si++) {
       var tr = el.data[si];
-      if (tr && tr.type === "scatter") {
-        scatterIndices.push(si);
-        scatterModes.push(spec.traceMode);
-        scatterSizes.push(si === 0 ? spec.primaryMarkerSize : spec.secondaryMarkerSize);
+      if (!tr || tr.type !== "scatter") continue;
+      var role = tr.meta && tr.meta.ledgerRole ? tr.meta.ledgerRole : "";
+      if (role === "equity_split_line") continue;
+      if (role === "equity_split_markers") {
+        splitMarkerIndices.push(si);
+        splitMarkerSizes.push(spec.primaryMarkerSize);
+        splitMarkerOpacities.push(spec.traceMode === "lines+markers" ? 1 : 0);
+        continue;
       }
+      scatterIndices.push(si);
+      scatterModes.push(spec.traceMode);
+      scatterSizes.push(si === 0 ? spec.primaryMarkerSize : spec.secondaryMarkerSize);
     }
     ctx.lastStyleKey = nextStyleKey;
     if (scatterIndices.length > 0) {
@@ -434,6 +444,18 @@ function syncLedgerTimelineForCurrentWidth(el, explicitRange) {
             "marker.size": scatterSizes,
           },
           scatterIndices
+        )
+      );
+    }
+    if (splitMarkerIndices.length > 0) {
+      tasks.push(
+        window.Plotly.restyle(
+          el,
+          {
+            "marker.size": splitMarkerSizes,
+            "marker.opacity": splitMarkerOpacities,
+          },
+          splitMarkerIndices
         )
       );
     }
@@ -575,6 +597,69 @@ function buildOpenPositionChartLabel(op) {
     );
   }
   return op.underlying + " STK (" + fmtSignedQty(op.quantity) + ")";
+}
+
+export function splitEquitySeriesAtZero(dates, values) {
+  var xs = Array.isArray(dates) ? dates : [];
+  var ys = Array.isArray(values) ? values : [];
+  var len = Math.min(xs.length, ys.length);
+  var hasPos = false;
+  var hasNeg = false;
+  var expanded = [];
+
+  for (var i = 0; i < len; i++) {
+    var y0 = Number(ys[i]);
+    if (y0 > 0) hasPos = true;
+    else if (y0 < 0) hasNeg = true;
+    expanded.push({ x: xs[i], y: y0 });
+    if (i + 1 < len) {
+      var y1 = Number(ys[i + 1]);
+      if ((y0 > 0 && y1 < 0) || (y0 < 0 && y1 > 0)) {
+        var frac = Math.abs(y0) / (Math.abs(y0) + Math.abs(y1));
+        var t0 = Date.parse(xs[i]);
+        var t1 = Date.parse(xs[i + 1]);
+        var xCross =
+          Number.isFinite(t0) && Number.isFinite(t1) && t1 !== t0
+            ? new Date(t0 + frac * (t1 - t0)).toISOString()
+            : xs[i + 1];
+        expanded.push({ x: xCross, y: 0 });
+      }
+    }
+  }
+
+  var posX = [];
+  var posY = [];
+  var negX = [];
+  var negY = [];
+  for (var k = 0; k < expanded.length; k++) {
+    var pt = expanded[k];
+    var prevY = k > 0 ? expanded[k - 1].y : null;
+    var nextY = k + 1 < expanded.length ? expanded[k + 1].y : null;
+    posX.push(pt.x);
+    negX.push(pt.x);
+    if (
+      pt.y > 0 ||
+      (pt.y === 0 && (!hasNeg || (prevY !== null && prevY > 0) || (nextY !== null && nextY > 0)))
+    ) {
+      posY.push(pt.y);
+    } else {
+      posY.push(null);
+    }
+    if (pt.y < 0 || (pt.y === 0 && ((prevY !== null && prevY < 0) || (nextY !== null && nextY < 0)))) {
+      negY.push(pt.y);
+    } else {
+      negY.push(null);
+    }
+  }
+
+  return {
+    hasPos: hasPos,
+    hasNeg: hasNeg,
+    posX: posX,
+    posY: posY,
+    negX: negX,
+    negY: negY,
+  };
 }
 
 export function renderLedgerChart(report, theme) {
@@ -955,8 +1040,9 @@ export function renderLedgerChart(report, theme) {
     ]);
   }
 
-  var finalPnl = cumPnl[cumPnl.length - 1] || 0;
-  var lineColor = finalPnl >= 0 ? t.call : t.put;
+  var equitySplit = splitEquitySeriesAtZero(dates, cumPnl);
+  var equityAllNeg = equitySplit.hasNeg && !equitySplit.hasPos;
+  var lineColor = equityAllNeg ? t.put : t.call;
 
   var chartWidth = measureLedgerChartWidth(el);
   var axisSpec = computeLedgerDateAxisSpec(dates, chartWidth, null);
@@ -1036,20 +1122,74 @@ export function renderLedgerChart(report, theme) {
         "<b>Drawdown (Ex-Fee):</b> %{customdata[0]} (Cumul. %{customdata[1]} \u2022 Cumul. Fees %{customdata[2]})<extra></extra>",
     });
   } else {
-    traces.push({
-      type: "scatter",
-      mode: traceMode,
-      name: "Realized (Ex-Fee)",
-      x: dates,
-      y: cumPnl,
-      line: { color: lineColor, width: 2.5 },
-      marker: { color: lineColor, size: primaryMarkerSize },
-      fill: "tozeroy",
-      fillcolor: finalPnl >= 0 ? t.callBg : t.putBg,
-      customdata: equityCustom,
-      hovertemplate:
-        "<b>Realized (Ex-Fee):</b> %{customdata[0]} (Day %{customdata[1]}%{customdata[2]})<extra></extra>",
-    });
+    if (equitySplit.hasPos && equitySplit.hasNeg) {
+      var equityPointColors = cumPnl.map(function (v) {
+        return v >= 0 ? t.call : t.put;
+      });
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: "Realized (Ex-Fee)",
+        legendgroup: "realized_ex_fee",
+        showlegend: true,
+        x: equitySplit.posX,
+        y: equitySplit.posY,
+        connectgaps: false,
+        line: { color: t.call, width: 2.5 },
+        fill: "tozeroy",
+        fillcolor: t.callBg,
+        hoverinfo: "skip",
+        meta: { ledgerRole: "equity_split_line" },
+      });
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: "Realized (Ex-Fee)",
+        legendgroup: "realized_ex_fee",
+        showlegend: false,
+        x: equitySplit.negX,
+        y: equitySplit.negY,
+        connectgaps: false,
+        line: { color: t.put, width: 2.5 },
+        fill: "tozeroy",
+        fillcolor: t.putBg,
+        hoverinfo: "skip",
+        meta: { ledgerRole: "equity_split_line" },
+      });
+      traces.push({
+        type: "scatter",
+        mode: "markers",
+        name: "Realized (Ex-Fee)",
+        legendgroup: "realized_ex_fee",
+        showlegend: false,
+        x: dates,
+        y: cumPnl,
+        marker: {
+          color: equityPointColors,
+          size: primaryMarkerSize,
+          opacity: traceMode === "lines+markers" ? 1 : 0,
+        },
+        customdata: equityCustom,
+        hovertemplate:
+          "<b>Realized (Ex-Fee):</b> %{customdata[0]} (Day %{customdata[1]}%{customdata[2]})<extra></extra>",
+        meta: { ledgerRole: "equity_split_markers" },
+      });
+    } else {
+      traces.push({
+        type: "scatter",
+        mode: traceMode,
+        name: "Realized (Ex-Fee)",
+        x: dates,
+        y: cumPnl,
+        line: { color: lineColor, width: 2.5 },
+        marker: { color: lineColor, size: primaryMarkerSize },
+        fill: "tozeroy",
+        fillcolor: equityAllNeg ? t.putBg : t.callBg,
+        customdata: equityCustom,
+        hovertemplate:
+          "<b>Realized (Ex-Fee):</b> %{customdata[0]} (Day %{customdata[1]}%{customdata[2]})<extra></extra>",
+      });
+    }
     if (showPremium) {
       traces.push({
         type: "scatter",

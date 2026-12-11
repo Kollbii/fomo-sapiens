@@ -371,6 +371,7 @@ def test_dashboard_html_static_assets_and_csv_download(
                 'id="settings-gear-btn"',
                 'id="settings-drawer"',
                 'id="watchlist-toggle"',
+                'id="quick-ticker-select"',
                 'id="watchlist-panel"',
                 'id="watchlist-filter-input"',
                 'id="watchlist-rows"',
@@ -454,7 +455,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert 'id="th-filter-source"' in html
 
             # Stylesheets: every <link> from base.html, in cascade order (tokens first).
-            sheets = re.findall(r'href="(/static/css/[a-z_]+\.css)\?v=20261206a"', html)
+            sheets = re.findall(r'href="(/static/css/[a-z_]+\.css)\?v=20261211d"', html)
             assert sheets[0] == "/static/css/tokens.css"
             assert sheets[-1] == "/static/css/responsive.css"
             css_texts: list[str] = []
@@ -486,7 +487,8 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert ".wl-marquee" in r_css.text
             assert ".wl-row.is-marquee" in r_css.text
             assert ".panel-card--backtest" in r_css.text
-            assert len(sheets) == 14
+            assert len(sheets) == 15
+            assert "/static/css/portfolio_advisor.css" in sheets
             assert "/static/css/backtest_robustness.css" in sheets
             assert "/static/css/settings.css" in sheets
             assert "/static/css/screener.css" in sheets
@@ -537,7 +539,7 @@ def test_dashboard_html_static_assets_and_csv_download(
             assert "var minStep = 5;" not in r_js.text
             assert "delBtn.disabled = state.strategyLegs.length <= 1" not in r_js.text
             assert "if (state.strategyLegs.length <= 1) return" not in r_js.text
-            assert '<script type="module" src="/static/js/dashboard/main.js?v=20261206a">' in html
+            assert '<script type="module" src="/static/js/dashboard/main.js?v=20261211d">' in html
             assert 'source === "CACHED_PREVIEW"' not in r_js.text
             assert 'source !== "CACHED_PREVIEW"' not in r_js.text
             assert "GATEWAY TIMEOUT \\u2022 SOCKET RESET" in r_js.text

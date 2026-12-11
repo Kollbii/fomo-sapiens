@@ -7,7 +7,7 @@ import logging
 import math
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
 
@@ -34,8 +34,11 @@ from src.core.time_utils import ensure_utc, normalize_iso_expiry, today_et_iso, 
 from src.services._concurrency import BlockingRunner, default_blocking_runner
 from src.services.ledger import LedgerService
 from src.services.paper_trades import PaperTradeService
-from src.services.schemas import ScreenerLiveStopReason
+from src.services.schemas import PortfolioLiveStopReason, ScreenerLiveStopReason
 from src.services.screener_live import ScreenerLiveService
+
+if TYPE_CHECKING:
+    from src.services.portfolio_live import PortfolioLiveService
 from src.storage.csv_repository import CSVRepository
 from src.storage.schema import (
     OPTION_CHAIN_POLARS_SCHEMA,
@@ -103,11 +106,34 @@ class TickerRefreshOutcome:
 class LiveFeedsStopped:
     """IBKR lines freed per live feed before a `refresh_lock` operation."""
 
-    __slots__ = ("corridor_lines", "screener_lines")
+    __slots__ = ("corridor_lines", "portfolio_lines", "screener_lines")
 
-    def __init__(self, *, corridor_lines: int = 0, screener_lines: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        corridor_lines: int = 0,
+        screener_lines: int = 0,
+        portfolio_lines: int = 0,
+    ) -> None:
         self.corridor_lines = corridor_lines
         self.screener_lines = screener_lines
+        self.portfolio_lines = portfolio_lines
+
+
+_SCREENER_TO_PORTFOLIO_STOP_REASON: dict[ScreenerLiveStopReason, PortfolioLiveStopReason] = {
+    "manual_stop": "manual_stop",
+    "superseded": "superseded",
+    "corridor_stream": "corridor_stream",
+    "corridor_snapshot": "corridor_snapshot",
+    "portfolio_stream": "superseded",
+    "portfolio_sync": "portfolio_sync",
+    "refresh_chain": "refresh_chain",
+    "batch_refresh": "batch_refresh",
+    "ledger": "ledger",
+    "ledger_sync": "ledger_sync",
+    "ledger_mtm": "ledger_mtm",
+    "shutdown": "shutdown",
+}
 
 
 class RefreshCoordinator:
@@ -124,6 +150,7 @@ class RefreshCoordinator:
         paper_trades: PaperTradeService,
         ledger: LedgerService,
         screener_live_getter: Callable[[], ScreenerLiveService | None],
+        portfolio_live_getter: Callable[[], PortfolioLiveService | None] | None = None,
         broker_client: IBKRBrokerClient | None = None,
         runner: BlockingRunner | None = None,
     ) -> None:
@@ -135,6 +162,7 @@ class RefreshCoordinator:
         self.paper_trades = paper_trades
         self.ledger = ledger
         self._screener_live_getter = screener_live_getter
+        self._portfolio_live_getter = portfolio_live_getter
         self.broker_client = broker_client
         self.runner: BlockingRunner = runner or default_blocking_runner
         self.refresh_lock = asyncio.Lock()
@@ -240,26 +268,52 @@ class RefreshCoordinator:
             return 0
         return screener_live.stop_now(reason=reason)
 
+    def stop_portfolio_feed(self, *, reason: PortfolioLiveStopReason) -> int:
+        portfolio_live = (
+            self._portfolio_live_getter() if self._portfolio_live_getter is not None else None
+        )
+        if portfolio_live is None:
+            return 0
+        return portfolio_live.stop_now(reason=reason)
+
     async def stop_live_feeds(
         self, *, reason: ScreenerLiveStopReason, ticker: str | None = None
     ) -> LiveFeedsStopped:
-        """Stop EVERY live feed (Wall Corridor + live screener) before a `refresh_lock` pull."""
+        """Stop EVERY live feed (Corridor + screener + portfolio) before `refresh_lock`."""
         corridor_lines = 0
+        screener_lines = 0
+        portfolio_lines = 0
         try:
             corridor_lines = await self.stop_corridor_feed(reason=reason, ticker=ticker)
         finally:
-            screener_lines = self.stop_screener_feed(reason=reason)
-        return LiveFeedsStopped(corridor_lines=corridor_lines, screener_lines=screener_lines)
+            try:
+                screener_lines = self.stop_screener_feed(reason=reason)
+            finally:
+                portfolio_lines = self.stop_portfolio_feed(
+                    reason=_SCREENER_TO_PORTFOLIO_STOP_REASON[reason]
+                )
+        return LiveFeedsStopped(
+            corridor_lines=corridor_lines,
+            screener_lines=screener_lines,
+            portfolio_lines=portfolio_lines,
+        )
 
     def on_corridor_stream_register(self) -> list[str]:
-        """The Corridor stream claims the single live feed: stop the live screener stream."""
-        stopped = self.stop_screener_feed(reason="corridor_stream")
-        if stopped <= 0:
-            return []
-        return [
-            f"Stopped the live Best Option screener stream ({stopped} line(s)): one live feed "
-            "at a time."
-        ]
+        """The Corridor stream claims the single live feed: stop screener and portfolio feeds."""
+        stopped_screener = self.stop_screener_feed(reason="corridor_stream")
+        stopped_portfolio = self.stop_portfolio_feed(reason="corridor_stream")
+        notices: list[str] = []
+        if stopped_screener > 0:
+            notices.append(
+                f"Stopped the live Best Option screener stream ({stopped_screener} line(s)): "
+                "one live feed at a time."
+            )
+        if stopped_portfolio > 0:
+            notices.append(
+                f"Stopped the live Portfolio Standing stream ({stopped_portfolio} line(s)): "
+                "one live feed at a time."
+            )
+        return notices
 
     def resolve_fetch_window(
         self,

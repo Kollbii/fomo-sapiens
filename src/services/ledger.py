@@ -24,11 +24,14 @@ from src.broker.flex import (
     FlexQuerySource,
     FlexWebServiceClient,
     parse_activity_csv,
+    parse_activity_csv_account_summary,
     parse_flex_xml,
+    parse_flex_xml_account_summary,
     select_flex_query_ids,
 )
 from src.broker.ledger_sync import (
     MAX_MARK_CONTRACTS,
+    fetch_gateway_account_summary,
     fetch_gateway_ledger,
     refresh_open_option_marks,
 )
@@ -39,6 +42,7 @@ from src.core.exceptions import (
     InvalidRequestError,
     RefreshBusyError,
 )
+from src.core.redaction import sanitize_client_notice
 from src.core.security import TickerValidator
 from src.core.time_utils import ensure_utc, utc_now_iso
 from src.services._concurrency import BlockingRunner, default_blocking_runner
@@ -52,7 +56,11 @@ from src.services.schemas import (
     LedgerSyncResponse,
 )
 from src.storage.ledger_repository import LedgerRepository
-from src.storage.ledger_schema import LedgerExecutionRow, LedgerPositionRow
+from src.storage.ledger_schema import (
+    AccountSummarySnapshot,
+    LedgerExecutionRow,
+    LedgerPositionRow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -158,11 +166,19 @@ RefreshReleaseFn = Callable[[], None]
 
 def _make_flex_parser_job(
     raw_bytes: bytes, source: FlexQuerySource
-) -> Callable[[], tuple[list[LedgerExecutionRow], list[LedgerPositionRow]]]:
-    def _parse() -> tuple[list[LedgerExecutionRow], list[LedgerPositionRow]]:
+) -> Callable[
+    [], tuple[list[LedgerExecutionRow], list[LedgerPositionRow], AccountSummarySnapshot | None]
+]:
+    def _parse() -> tuple[
+        list[LedgerExecutionRow], list[LedgerPositionRow], AccountSummarySnapshot | None
+    ]:
         if raw_bytes.lstrip().startswith(b"<"):
-            return parse_flex_xml(raw_bytes, default_source=source)
-        return parse_activity_csv(raw_bytes, default_source=source)
+            execs, positions = parse_flex_xml(raw_bytes, default_source=source)
+            acct = parse_flex_xml_account_summary(raw_bytes, default_source="FLEX_NAV")
+            return execs, positions, acct
+        execs, positions = parse_activity_csv(raw_bytes, default_source=source)
+        acct = parse_activity_csv_account_summary(raw_bytes)
+        return execs, positions, acct
 
     return _parse
 
@@ -182,6 +198,7 @@ class LedgerService:
         runner: BlockingRunner | None = None,
         corridor_stopper: CorridorStopper | None = None,
         screener_stopper: CorridorStopper | None = None,
+        portfolio_live_stopper: CorridorStopper | None = None,
         refresh_acquire: RefreshAcquireFn | None = None,
         refresh_release: RefreshReleaseFn | None = None,
         refresh_owner_getter: Callable[[], str | None] | None = None,
@@ -200,11 +217,13 @@ class LedgerService:
         self.corridor_stopper = corridor_stopper
         # Live Best Option screener stream stop (lines freed), run right after the Corridor's.
         self.screener_stopper = screener_stopper
+        self.portfolio_live_stopper = portfolio_live_stopper
         self._refresh_acquire = refresh_acquire
         self._refresh_release = refresh_release
         self._refresh_owner_getter = refresh_owner_getter
         self._on_ledger_changed = on_ledger_changed
         self._live_marks: dict[int, float] = {}
+        self._live_prior_closes: dict[int, float] = {}
         self._write_lock = threading.RLock()
         self._compiled_lock = threading.RLock()
         self._compiled_cache_key: (
@@ -265,6 +284,75 @@ class LedgerService:
     def ensure_layout(self) -> None:
         """Create `data/ledger/` and `imports/` directories idempotently."""
         self.repo.ensure_layout()
+
+    def _maybe_persist_account_summary(self, candidate: AccountSummarySnapshot | None) -> bool:
+        """Persist `candidate` account summary while preserving `GATEWAY_LIVE` precedence."""
+        if candidate is None:
+            return False
+        with self._write_lock:
+            if candidate.source == "GATEWAY_LIVE":
+                self.repo.save_account_summary(candidate)
+                return True
+            existing = self.repo.load_account_summary()
+            if existing is not None:
+                if existing.source == "GATEWAY_LIVE":
+                    return False
+                if existing.updated_at > candidate.updated_at:
+                    return False
+            self.repo.save_account_summary(candidate)
+            return True
+
+    def _persist_sync_state_locked(
+        self,
+        *,
+        last_sync_at: str,
+        last_sync_mode: str,
+        acct_summary: AccountSummarySnapshot | None,
+    ) -> dict[str, Any]:
+        acct_persisted = self._maybe_persist_account_summary(acct_summary)
+        if acct_persisted and acct_summary is not None:
+            return self.repo.save_sync_state(
+                last_sync_at=last_sync_at,
+                last_sync_mode=last_sync_mode,
+                last_account_sync_at=acct_summary.updated_at,
+                account_summary_source=acct_summary.source,
+            )
+        return self.repo.save_sync_state(
+            last_sync_at=last_sync_at,
+            last_sync_mode=last_sync_mode,
+        )
+
+    def reconcile_gateway_positions(
+        self,
+        gw_positions: Sequence[LedgerPositionRow],
+        *,
+        synced_at: str,
+        account_snapshot: AccountSummarySnapshot | None = None,
+    ) -> tuple[int, list[LedgerPositionRow]]:
+        """Reconcile & persist Gateway open positions and optional account summary."""
+        with self._write_lock:
+            existing_pos_df = self.repo.load_positions()
+            existing_positions = [
+                LedgerPositionRow.model_validate(r) for r in existing_pos_df.to_dicts()
+            ]
+            final_positions = (
+                _merge_positions(
+                    None,
+                    gw_positions,
+                    gateway_synced=True,
+                    existing_positions=existing_positions,
+                    include_stock=self.settings.ledger.gateway_include_stock,
+                )
+                or []
+            )
+            op_count = self.repo.replace_positions(final_positions)
+            self._persist_sync_state_locked(
+                last_sync_at=synced_at,
+                last_sync_mode="gateway",
+                acct_summary=account_snapshot,
+            )
+            self._notify_ledger_changed()
+            return op_count, final_positions
 
     def get_ledger_status(self) -> LedgerStatusSummary:
         """Return safe non-secret configuration and sync status flags."""
@@ -345,11 +433,94 @@ class LedgerService:
             group_by="campaigns",
             view="open_mtm",
             include_stock_gain=True,
+            include_standalone_open_stocks=True,
             roll_max_gap_hours=self.settings.ledger.roll_max_gap_hours,
             live_marks=dict(self._live_marks) if self._live_marks else None,
             as_of=as_of,
             compiled=compiled,
         )
+
+    async def _sync_gateway_part(
+        self,
+        *,
+        include_stock: bool,
+        can_run_flex: bool,
+        notices: list[str],
+    ) -> tuple[
+        list[LedgerExecutionRow],
+        list[LedgerPositionRow],
+        AccountSummarySnapshot | None,
+        bool,
+        str | None,
+    ]:
+        gw_execs: list[LedgerExecutionRow] = []
+        gw_positions: list[LedgerPositionRow] = []
+        gw_acct_summary: AccountSummarySnapshot | None = None
+        gateway_synced = False
+        gateway_note: str | None = None
+
+        acquired = await self._acquire_ib_lock("ledger:sync")
+        try:
+            if self.corridor_stopper is not None:
+                stopped_lines = await self.corridor_stopper()
+                if stopped_lines > 0:
+                    notices.append(
+                        f"Stopped {stopped_lines} active Wall Corridor subscription(s) "
+                        "before Gateway ledger sync."
+                    )
+            if self.screener_stopper is not None:
+                screener_lines = await self.screener_stopper()
+                if screener_lines > 0:
+                    notices.append(
+                        f"Stopped the live Best Option screener stream ({screener_lines} "
+                        "line(s)) before Gateway ledger sync."
+                    )
+            if self.portfolio_live_stopper is not None:
+                portfolio_lines = await self.portfolio_live_stopper()
+                if portfolio_lines > 0:
+                    notices.append(
+                        f"Stopped the live Portfolio Standing stream ({portfolio_lines} "
+                        "line(s)) before Gateway ledger sync."
+                    )
+            try:
+                gw_execs, gw_positions = await fetch_gateway_ledger(
+                    self.broker_client,
+                    include_stock=include_stock,
+                    clock=self.now_fn,
+                )
+                gateway_synced = True
+                gateway_note = (
+                    f"Gateway synced {len(gw_execs)} fills and {len(gw_positions)} positions."
+                )
+                try:
+                    gw_acct_summary = await fetch_gateway_account_summary(
+                        self.broker_client, clock=self.now_fn
+                    )
+                    if gw_acct_summary is None:
+                        notices.append(
+                            "Gateway account summary returned no monetary fields; "
+                            "existing account standing preserved."
+                        )
+                except Exception as acct_exc:
+                    safe_msg = sanitize_client_notice(str(acct_exc)) or type(acct_exc).__name__
+                    logger.warning(
+                        "Gateway account summary fetch failed after fills/positions: %s",
+                        safe_msg,
+                    )
+                    notices.append(
+                        f"Gateway account summary unavailable ({safe_msg}); "
+                        "fills and positions saved."
+                    )
+            except GatewayConnectionError as exc:
+                if not can_run_flex:
+                    raise
+                gateway_note = f"Gateway offline ({exc}); Flex results preserved."
+                notices.append(gateway_note)
+        finally:
+            if acquired and self._refresh_release is not None:
+                self._refresh_release()
+
+        return gw_execs, gw_positions, gw_acct_summary, gateway_synced, gateway_note
 
     async def sync_ledger(
         self,
@@ -391,9 +562,11 @@ class LedgerService:
         notices: list[str] = []
         flex_execs: list[LedgerExecutionRow] = []
         flex_positions: list[LedgerPositionRow] | None = None
+        flex_acct_summary: AccountSummarySnapshot | None = None
         flex_primary_label = ""
         gw_execs: list[LedgerExecutionRow] = []
         gw_positions: list[LedgerPositionRow] = []
+        gw_acct_summary: AccountSummarySnapshot | None = None
         gateway_synced = False
         gateway_note: str | None = None
 
@@ -404,7 +577,9 @@ class LedgerService:
             )
             for query_id, source in query_plan:
                 raw_bytes = await self.flex_client.fetch_statement(query_id, token=cfg.flex_token)
-                q_execs, q_positions = await self.runner(_make_flex_parser_job(raw_bytes, source))
+                q_execs, q_positions, q_acct = await self.runner(
+                    _make_flex_parser_job(raw_bytes, source)
+                )
                 queries_run.append(f"{source}:{query_id}")
                 flex_execs.extend(q_execs)
                 if source in ("FLEX_ACTIVITY_365", "FLEX_MONTHLY"):
@@ -412,44 +587,25 @@ class LedgerService:
                     flex_primary_label = "monthly" if source == "FLEX_MONTHLY" else "full"
                 elif q_positions and flex_positions is None:
                     flex_positions = list(q_positions)
+                if q_acct is not None and (
+                    flex_acct_summary is None or q_acct.updated_at >= flex_acct_summary.updated_at
+                ):
+                    flex_acct_summary = q_acct
             if not flex_primary_label and queries_run:
                 flex_primary_label = "trade_conf"
 
         if run_gateway:
-            acquired = await self._acquire_ib_lock("ledger:sync")
-            try:
-                if self.corridor_stopper is not None:
-                    stopped_lines = await self.corridor_stopper()
-                    if stopped_lines > 0:
-                        notices.append(
-                            f"Stopped {stopped_lines} active Wall Corridor subscription(s) "
-                            "before Gateway ledger sync."
-                        )
-                if self.screener_stopper is not None:
-                    screener_lines = await self.screener_stopper()
-                    if screener_lines > 0:
-                        notices.append(
-                            f"Stopped the live Best Option screener stream ({screener_lines} "
-                            "line(s)) before Gateway ledger sync."
-                        )
-                try:
-                    gw_execs, gw_positions = await fetch_gateway_ledger(
-                        self.broker_client,
-                        include_stock=cfg.gateway_include_stock,
-                        clock=self.now_fn,
-                    )
-                    gateway_synced = True
-                    gateway_note = (
-                        f"Gateway synced {len(gw_execs)} fills and {len(gw_positions)} positions."
-                    )
-                except GatewayConnectionError as exc:
-                    if not can_run_flex:
-                        raise
-                    gateway_note = f"Gateway offline ({exc}); Flex results preserved."
-                    notices.append(gateway_note)
-            finally:
-                if acquired and self._refresh_release is not None:
-                    self._refresh_release()
+            (
+                gw_execs,
+                gw_positions,
+                gw_acct_summary,
+                gateway_synced,
+                gateway_note,
+            ) = await self._sync_gateway_part(
+                include_stock=cfg.gateway_include_stock,
+                can_run_flex=can_run_flex,
+                notices=notices,
+            )
 
         # Upsert Flex first, then Gateway so Gateway fills never overwrite settled Flex rows
         # and intra-run Flex+Gateway duplicates settle cleanly without double-counting.
@@ -463,6 +619,7 @@ class LedgerService:
             mode_used = "gateway"
 
         synced_at = self._utc_now_iso()
+        chosen_acct_summary = gw_acct_summary if gw_acct_summary is not None else flex_acct_summary
 
         def _merge_and_replace_positions() -> int:
             existing_pos_df = self.repo.load_positions()
@@ -484,7 +641,11 @@ class LedgerService:
             with self._write_lock:
                 ins, upd = self.repo.upsert_executions(combined_execs)
                 op_count = _merge_and_replace_positions()
-                st = self.repo.save_sync_state(last_sync_at=synced_at, last_sync_mode=mode_used)
+                st = self._persist_sync_state_locked(
+                    last_sync_at=synced_at,
+                    last_sync_mode=mode_used,
+                    acct_summary=chosen_acct_summary,
+                )
                 self._notify_ledger_changed()
                 return ins, upd, op_count, st
 
@@ -524,14 +685,18 @@ class LedgerService:
             if is_xml:
                 file_format = "XML"
                 execs, positions = parse_flex_xml(raw_bytes, default_source="FLEX_IMPORT")
+                imported_acct_summary = parse_flex_xml_account_summary(
+                    raw_bytes, default_source="FLEX_NAV"
+                )
             else:
                 file_format = "CSV"
                 execs, positions = parse_activity_csv(raw_bytes, default_source="FLEX_IMPORT")
+                imported_acct_summary = parse_activity_csv_account_summary(raw_bytes)
         except UnicodeDecodeError as exc:
             raise InvalidRequestError("Uploaded ledger file is not valid UTF-8 text.") from exc
 
         notices: list[str] = []
-        if not execs and not positions:
+        if not execs and not positions and imported_acct_summary is None:
             notices.append(f"No OPT or STK trades/positions found in {safe_name}.")
 
         with self._write_lock:
@@ -540,9 +705,10 @@ class LedgerService:
             if positions:
                 positions_imported = self.repo.replace_positions(positions)
 
-            sync_state = self.repo.save_sync_state(
+            sync_state = self._persist_sync_state_locked(
                 last_sync_at=self._utc_now_iso(),
                 last_sync_mode=f"import:{file_format.lower()}",
+                acct_summary=imported_acct_summary,
             )
             self._notify_ledger_changed()
         total_executions = int(sync_state["total_executions"])
@@ -613,13 +779,33 @@ class LedgerService:
                         "line(s)) before live MTM refresh to stay under IBKR's 100-line market "
                         "data ceiling."
                     )
-            marks = await refresh_open_option_marks(
-                self.broker_client, pos_models, sleep=self.sleep
-            )
+            if self.portfolio_live_stopper is not None:
+                portfolio_lines = await self.portfolio_live_stopper()
+                if portfolio_lines > 0:
+                    notices.append(
+                        f"Stopped the live Portfolio Standing stream ({portfolio_lines} "
+                        "line(s)) before live MTM refresh to stay under IBKR's 100-line market "
+                        "data ceiling."
+                    )
+            prior_closes: dict[int, float] = {}
+            try:
+                marks = await refresh_open_option_marks(
+                    self.broker_client,
+                    pos_models,
+                    sleep=self.sleep,
+                    prior_closes_out=prior_closes,
+                )
+            except TypeError:
+                marks = await refresh_open_option_marks(
+                    self.broker_client,
+                    pos_models,
+                    sleep=self.sleep,
+                )
         finally:
             if acquired and self._refresh_release is not None:
                 self._refresh_release()
         self._live_marks.update(marks)
+        self._live_prior_closes.update(prior_closes)
         unquoted = len(eligible_conids) - len(marks)
         if unquoted > 0:
             notices.append(f"{unquoted} contract(s) did not return a live/delayed quote.")

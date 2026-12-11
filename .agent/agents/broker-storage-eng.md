@@ -8,7 +8,7 @@ description: >-
   0-29d Pass 2 discovery, strike striding, <=80 paged fetcher, <=90 Wall Corridor streaming,
   _stream_utils, live_legs, corridor/lines, Flex Web Service v3, opt-in ledger_sync),
   src/services/ (`AnalyzerService`, `RefreshCoordinator`, `ChainAnalyticsService`, `CorridorService`,
-  `LedgerService`, `PaperTradeService`, `WatchlistService`, `BatchRefreshService`, `LogoService`,
+  `LedgerService`, `PortfolioService`, `PortfolioLiveService`, `PaperTradeService`, `WatchlistService`, `BatchRefreshService`, `LogoService`,
   `ScreenerService`, `ScreenerLiveService`, `schemas/`), root infra (`Makefile`, `pyproject.toml`,
   `Dockerfile`, `docker-compose.yml`), and `tests/support/`. Also use for IBKR error codes,
   pacing, disconnect recovery, and cancelMktData cleanup bugs.
@@ -54,11 +54,14 @@ owns:
   - tests/unit/test_paper_trade_store.py
   - tests/unit/test_backtest_store.py
   - tests/unit/test_flex_and_ledger_storage.py
+  - tests/unit/test_portfolio_storage_and_sync.py
   - tests/unit/test_watchlist_store.py
   - tests/unit/test_logo_store_and_service.py
   - tests/unit/test_ledger_sync.py
   - tests/unit/test_analyzer_concurrency.py
   - tests/unit/test_ledger_service.py
+  - tests/unit/test_portfolio_service.py
+  - tests/unit/test_portfolio_live.py
   - tests/unit/test_paper_trades_service.py
   - tests/unit/test_backtest_service.py
   - tests/unit/test_watchlist_service.py

@@ -63,6 +63,16 @@
     height: auto;
     min-height: 760px;
   }
+  .portfolio-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .portfolio-advisor-split {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .portfolio-advisor-splitter {
+    display: none;
+  }
   .ledger-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -131,6 +141,7 @@
   .corridor-kpi-strip,
   .strategy-kpi-grid,
   .ledger-kpi-strip,
+  .portfolio-kpi-strip,
   .strategy-sim-bar,
   .backtest-config-grid,
   .backtest-wheel-controls,

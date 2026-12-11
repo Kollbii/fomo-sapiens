@@ -285,10 +285,7 @@ function buildTimelineStepHtml(step) {
 
 function buildCampaignTimelineRowHtml(camp) {
   var steps = camp.steps || [];
-  var emptyCopy =
-    camp.strategy_type === "STOCK_LOT"
-      ? "No stock execution steps in this window."
-      : "No individual option roll steps in this window.";
+  var emptyCopy = "No individual option roll steps in this window.";
   var stepsHtml = steps.length
     ? steps.map(buildTimelineStepHtml).join("")
     : '<div class="ledger-timeline-empty">' + emptyCopy + "</div>";
@@ -306,10 +303,6 @@ function buildCampaignTimelineRowHtml(camp) {
       '<span class="ledger-timeline-head-num">Fees</span>' +
       "</div>"
     : "";
-  var timelinePrefix =
-    camp.strategy_type === "STOCK_LOT"
-      ? "Stock Execution Timeline \u2022 "
-      : "Roll Chain Timeline \u2022 ";
   return (
     '<tr class="ledger-timeline-row" data-campaign-detail="' +
     escapeHtml(camp.campaign_id) +
@@ -317,7 +310,7 @@ function buildCampaignTimelineRowHtml(camp) {
     '<td colspan="9">' +
     '<div class="ledger-timeline">' +
     '<div class="ledger-timeline-title">' +
-    timelinePrefix +
+    "Roll Chain Timeline \u2022 " +
     escapeHtml(camp.underlying) +
     " \u2022 " +
     escapeHtml(formatStrategyLabel(camp.strategy_type)) +
@@ -460,7 +453,7 @@ function renderCampaignsTable(report, status) {
         : "";
 
     var campaignReplayHtml =
-      c.status === "OPEN" && c.strategy_type !== "STOCK_LOT"
+      c.status === "OPEN"
         ? ' <button type="button" class="btn btn-xs ledger-replay-btn" data-ledger-replay-campaign="' +
           escapeHtml(c.campaign_id) +
           '" data-ledger-replay-ticker="' +
@@ -479,11 +472,7 @@ function renderCampaignsTable(report, status) {
       escapeHtml(c.campaign_id) +
       '" aria-expanded="' +
       (expanded ? "true" : "false") +
-      '" aria-label="' +
-      (c.strategy_type === "STOCK_LOT"
-        ? "Toggle stock execution timeline"
-        : "Toggle roll chain timeline") +
-      '"' +
+      '" aria-label="Toggle roll chain timeline"' +
       (hasSteps ? "" : " disabled") +
       ">" +
       (expanded ? "\u25BC" : "\u25B6") +

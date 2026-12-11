@@ -45,7 +45,6 @@ from src.analytics.ledger.open_positions import (
     _compute_profit_captured_pct as _compute_profit_captured_pct,
 )
 from src.analytics.ledger.reporting import (
-    _append_standalone_stock_campaigns,
     _build_execution_views,
     _build_ledger_breakdowns,
     _build_ledger_chart_points,
@@ -275,6 +274,7 @@ def _compute_open_mtm_summary(
     campaigns_by_id: dict[str, CampaignRecord],
     campaign_open_contracts_map: dict[str, float],
     include_stock_gain: bool,
+    include_standalone_open_stocks: bool,
     live_marks: dict[int, float] | None,
     latest_opt_exec_at: dict[_OptPosKey, str],
     latest_stk_exec_at: dict[_StkPosKey, str],
@@ -287,6 +287,7 @@ def _compute_open_mtm_summary(
         campaigns_by_id=campaigns_by_id,
         campaign_open_contracts_map=campaign_open_contracts_map,
         include_stock_gain=include_stock_gain,
+        include_standalone_open_stocks=include_standalone_open_stocks,
         live_marks=live_marks,
         latest_opt_exec_at=latest_opt_exec_at,
         latest_stk_exec_at=latest_stk_exec_at,
@@ -309,6 +310,7 @@ def build_ledger_report(
     group_by: LedgerGroupBy = "campaigns",
     view: LedgerView = "realized",
     include_stock_gain: bool = False,
+    include_standalone_open_stocks: bool = False,
     roll_max_gap_hours: float = 24.0,
     live_marks: dict[int, float] | None = None,
     as_of: datetime | None = None,
@@ -366,6 +368,7 @@ def build_ledger_report(
             campaigns_by_id=campaigns_by_id,
             campaign_open_contracts_map=campaign_open_contracts_map,
             include_stock_gain=include_stock_gain,
+            include_standalone_open_stocks=include_standalone_open_stocks,
             live_marks=live_marks,
             latest_opt_exec_at=latest_opt_exec_at,
             latest_stk_exec_at=latest_stk_exec_at,
@@ -376,14 +379,9 @@ def build_ledger_report(
         return window_start is None or (window_start <= dt <= as_of_utc)
 
     stk_reals_by_camp: dict[str, list[StkRealization]] = defaultdict(list)
-    standalone_stk_by_u: dict[str, list[StkRealization]] = defaultdict(list)
     for real in all_stk_realizations:
-        if not _in_window(real.close_executed_at_dt):
-            continue
-        if real.campaign_id is not None:
+        if real.campaign_id is not None and _in_window(real.close_executed_at_dt):
             stk_reals_by_camp[real.campaign_id].append(real)
-        else:
-            standalone_stk_by_u[real.underlying].append(real)
 
     daily_pnl: dict[str, float] = defaultdict(float)
     daily_premium: dict[str, float] = defaultdict(float)
@@ -402,18 +400,6 @@ def build_ledger_report(
         daily_premium=daily_premium,
         daily_fees=daily_fees,
     )
-
-    if include_stock_gain:
-        _append_standalone_stock_campaigns(
-            window_campaigns,
-            standalone_stk_by_u=standalone_stk_by_u,
-            filtered_positions=filtered_positions,
-            open_stk_lots_all=open_stk_lots_all,
-            latest_stk_exec_at=latest_stk_exec_at,
-            in_window=_in_window,
-            daily_pnl=daily_pnl,
-            daily_fees=daily_fees,
-        )
 
     window_campaigns.sort(key=lambda c: (c.last_activity_at, c.campaign_id), reverse=True)
 

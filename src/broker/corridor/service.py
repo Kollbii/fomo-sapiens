@@ -20,6 +20,7 @@ from ib_async import Stock
 from src.broker._stream_utils import (
     generic_ticks_for_client,
     raise_if_stream_busy,
+    sleep_responsive,
 )
 from src.broker._stream_utils import (
     quote_signature as _quote_signature,
@@ -365,6 +366,15 @@ class CorridorQuoteService:
         time); the notices it returns are prepended to the first frame's notices.
         """
 
+        corridor_cfg = self.settings.corridor
+        eff_poll = (
+            float(poll_interval_sec)
+            if poll_interval_sec is not None
+            else corridor_cfg.stream_poll_interval_sec
+        )
+        if eff_poll <= 0.1 or eff_poll > 60.0:
+            raise ValueError(f"poll_interval_sec must be in (0.1, 60.0] s (got {eff_poll!r})")
+
         def _raise_if_busy() -> None:
             raise_if_stream_busy(is_busy, lambda: CorridorBusyError(CORRIDOR_BUSY_MESSAGE))
 
@@ -377,12 +387,6 @@ class CorridorQuoteService:
         with self.client.link_watch() as link_since:
             option_contracts, spot_contract = await self._prepare_contracts(selection)
 
-            corridor_cfg = self.settings.corridor
-            eff_poll = (
-                float(poll_interval_sec)
-                if poll_interval_sec is not None
-                else corridor_cfg.stream_poll_interval_sec
-            )
             session = _ActiveCorridorSession(
                 session_id=f"stream-{uuid.uuid4().hex[:8]}",
                 ib=self.client.ib,
@@ -479,6 +483,12 @@ class CorridorQuoteService:
 
                     if session.stop_event.is_set() or await is_client_disconnected(is_disconnected):
                         break
-                    await self.sleep(eff_poll)
+                    if not await sleep_responsive(
+                        eff_poll,
+                        sleep=self.sleep,
+                        is_stopped=session.stop_event.is_set,
+                        is_disconnected=is_disconnected,
+                    ):
+                        break
             finally:
                 self._cleanup_session(session)

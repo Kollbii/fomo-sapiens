@@ -16,6 +16,7 @@ const wlPicker = makeEl("div", "watchlist-picker");
 const wlToggle = makeEl("button", "watchlist-toggle");
 const wlActiveLogo = makeEl("span", "watchlist-active-logo");
 const wlActive = makeEl("span", "watchlist-active");
+const quickTickerSelect = makeEl("select", "quick-ticker-select");
 const wlCount = makeEl("span", "watchlist-count");
 const wlPanel = makeEl("div", "watchlist-panel");
 wlPanel.hidden = true;
@@ -960,6 +961,36 @@ def test_fresh_watchlist_defaults_unchecked_and_local_filter() -> None:
         assert.equal(rowFor("NVDA").hidden, false);
         assert.equal(rowFor("AVGO").hidden, true);
         assert.equal(rowFor("MSFT").hidden, true);
+
+        // Quick ticker select syncs options with watchlist and triggers chain load on change
+        assert.deepEqual(
+          quickTickerSelect.options.map((o) => o.value),
+          ["NVDA", "AVGO", "MSFT"]
+        );
+        assert.equal(quickTickerSelect.value, "NVDA");
+
+        const chainLoads = [];
+        nextFetchImpl = async (url) => {
+          chainLoads.push(String(url));
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                ticker: "AVGO",
+                snapshot_id: "AVGO_latest",
+                snapshot_ts_utc: "2026-11-12T15:30:00Z",
+                spot: 180.0,
+                contracts: [],
+                walls: null,
+                anomalies: [],
+              }),
+          };
+        };
+        quickTickerSelect.value = "AVGO";
+        quickTickerSelect.dispatchEvent({ type: "change" });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok(chainLoads.some((u) => u.includes("/api/chain/AVGO")));
 
         console.log(JSON.stringify({ ok: true }));
         """

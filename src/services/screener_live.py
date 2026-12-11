@@ -122,6 +122,13 @@ SCREENER_LIVE_STOP_MESSAGES: Final[dict[ScreenerLiveStopReason, str]] = {
     "corridor_snapshot": (
         "Live screener stopped: a Wall Corridor snapshot needs the IBKR market-data lines."
     ),
+    "portfolio_stream": (
+        "Live screener stopped: the live Portfolio Standing stream started (one live feed at a "
+        "time)."
+    ),
+    "portfolio_sync": (
+        "Live screener stopped: a Portfolio Standing sync needs the IBKR market-data lines."
+    ),
     "refresh_chain": "Live screener stopped: a chain refresh needs the IBKR market-data lines.",
     "batch_refresh": "Live screener stopped: a batch load needs the IBKR market-data lines.",
     "ledger": "Live screener stopped: a Gateway ledger request needs the IBKR market-data lines.",
@@ -231,6 +238,7 @@ class _LiveStream:
     tickers: dict[str, _TickerData]
     desired: _Allocation
     market_data_type: int
+    interval_sec: float = LIVE_LEGS_INTERVAL_SEC
     allocations: dict[int, _Allocation] = field(default_factory=dict)
     applied: _Allocation | None = None
     states: dict[str, _RowState] = field(default_factory=dict)
@@ -369,6 +377,7 @@ class ScreenerLiveService:
         is_busy: Callable[[], bool],
         busy_error: Callable[[], RefreshBusyError],
         stop_corridor: Callable[[], Awaitable[int]],
+        stop_portfolio: Callable[[], Awaitable[int]] | None = None,
         runner: BlockingRunner | None = None,
         interval_sec: float = LIVE_LEGS_INTERVAL_SEC,
     ) -> None:
@@ -381,6 +390,7 @@ class ScreenerLiveService:
         self._is_busy = is_busy
         self._busy_error = busy_error
         self._stop_corridor = stop_corridor
+        self._stop_portfolio = stop_portfolio
         self._streams: dict[str, _LiveStream] = {}
         self.last_stop: dict[str, Any] | None = None
 
@@ -404,6 +414,7 @@ class ScreenerLiveService:
         self,
         request: ScreenerLiveRequest,
         *,
+        interval_sec: float | None = None,
         is_disconnected: Callable[[], bool | Awaitable[bool]] | None = None,
         max_frames: int | None = None,
     ) -> ScreenerLiveStream:
@@ -414,6 +425,11 @@ class ScreenerLiveService:
         screener rejects, `GatewayConnectionError` / `GatewayTimeoutError` when the Gateway is
         unreachable. The returned stream subscribes lazily (see `ScreenerLiveStream`).
         """
+        eff_interval = self.interval_sec if interval_sec is None else float(interval_sec)
+        if not 1.0 <= eff_interval <= 60.0:
+            raise InvalidRequestError(
+                f"interval_sec must be between 1.0 and 60.0 s (got {eff_interval!r})"
+            )
         if max_frames is not None and max_frames < 1:
             raise InvalidRequestError("max_frames must be >= 1")
         if self._is_busy():
@@ -447,6 +463,7 @@ class ScreenerLiveService:
             tickers=tickers,
             desired=allocation,
             market_data_type=self.quotes.client.get_active_market_data_type(),
+            interval_sec=eff_interval,
             allocations={0: allocation},
         )
         # Streams that never subscribed are superseded now; subscribed ones when this one does.
@@ -570,7 +587,7 @@ class ScreenerLiveService:
         legs_stream = self.quotes.stream_live_legs(
             stream.current_spec,
             session_id=stream.stream_id,
-            interval_sec=self.interval_sec,
+            interval_sec=stream.interval_sec,
             is_disconnected=is_disconnected,
             is_busy=self._is_busy,
             on_register=lambda: self._on_register(stream),
@@ -614,12 +631,20 @@ class ScreenerLiveService:
         for other in self._streams.values():
             if other is not stream and other.stop_reason is None:
                 other.stop_reason = "superseded"  # its lines are released before ours open
-        stopped = await self._stop_corridor()
-        if stopped <= 0:
-            return []
-        return [
-            f"Stopped the live Wall Corridor stream ({stopped} line(s)): one live feed at a time."
-        ]
+        stopped_corridor = await self._stop_corridor()
+        stopped_portfolio = await self._stop_portfolio() if self._stop_portfolio is not None else 0
+        notices: list[str] = []
+        if stopped_corridor > 0:
+            notices.append(
+                f"Stopped the live Wall Corridor stream ({stopped_corridor} line(s)): "
+                "one live feed at a time."
+            )
+        if stopped_portfolio > 0:
+            notices.append(
+                f"Stopped the live Portfolio Standing stream ({stopped_portfolio} line(s)): "
+                "one live feed at a time."
+            )
+        return notices
 
     async def _live_frame(
         self, stream: _LiveStream, legs_frame: LiveLegsFrame, sequence: int

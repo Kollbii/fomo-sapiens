@@ -1083,7 +1083,7 @@ def test_corridor_link_watch_aborts_subscribe_and_stream_on_upstream_loss() -> N
 
     async def _drive_stream() -> None:
         gen = service2.stream_corridor_quotes(
-            small_sel, snapshot_id="NVDA_20261111_160000", poll_interval_sec=0.05
+            small_sel, snapshot_id="NVDA_20261111_160000", poll_interval_sec=0.25
         )
         try:
             frame1 = await anext(gen)
@@ -1097,3 +1097,47 @@ def test_corridor_link_watch_aborts_subscribe_and_stream_on_upstream_loss() -> N
         run_coro(_drive_stream())
     assert len(fake_ib2.cancelled) == len(fake_ib2.subscribed)
     assert service2.active_stream_count == 0
+
+
+def test_corridor_stream_validates_poll_interval_and_exits_60s_sleep_early() -> None:
+    df = _build_chain_df(strikes=[85.0, 90.0, 100.0, 110.0, 115.0], put_wall=90.0, call_wall=110.0)
+    sel = _select(df, target_expiry="2026-12-19", window_strikes=2, max_contracts=20)
+    fake_ib = _FakeIB()
+    client = IBKRBrokerClient(Settings(), ib_factory=lambda: fake_ib)
+    service = CorridorQuoteService(client, sleep=noop_sleep)
+
+    for bad_interval in (0.1, 60.5):
+        with pytest.raises(ValueError, match="poll_interval_sec"):
+            run_coro(
+                anext(
+                    service.stream_corridor_quotes(
+                        sel, snapshot_id="NVDA_20261111_160000", poll_interval_sec=bad_interval
+                    )
+                )
+            )
+    assert fake_ib.subscribed == []
+
+    sleeps: list[float] = []
+    fake_ib60 = _FakeIB()
+    client60 = IBKRBrokerClient(Settings(), ib_factory=lambda: fake_ib60)
+
+    async def _sleep_and_stop(sec: float) -> None:
+        sleeps.append(sec)
+        if sleeps.count(1.0) >= 2:
+            await svc60.stop_all_streams()
+
+    svc60 = CorridorQuoteService(client60, sleep=_sleep_and_stop)
+
+    async def _drive_60s() -> list[Any]:
+        frames: list[Any] = []
+        async for f in svc60.stream_corridor_quotes(
+            sel, snapshot_id="NVDA_20261111_160000", poll_interval_sec=60.0
+        ):
+            frames.append(f)
+        return frames
+
+    frames = run_coro(_drive_60s())
+    assert len(frames) == 1
+    assert sleeps.count(1.0) == 2
+    assert len(fake_ib60.cancelled) == len(fake_ib60.subscribed)
+    assert svc60.active_stream_count == 0
