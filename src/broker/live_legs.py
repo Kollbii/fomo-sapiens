@@ -65,6 +65,7 @@ from src.broker.fetcher import PAGE_PACING_PAUSE_SEC
 from src.core.config import Settings
 from src.core.exceptions import GatewayConnectionError, PacingViolationError, ScreenerLiveBusyError
 from src.core.security import TickerValidator
+from src.storage.schema import sanitize_price
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,7 @@ class LiveLegsFrame:
     quotes: Mapping[LegLineKey, CorridorQuoteRow]
     live_keys: frozenset[LegLineKey]
     notices: tuple[str, ...] = ()
+    spot_closes: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -543,10 +545,16 @@ class LiveLegQuoteService:
     ) -> LiveLegsFrame:
         ts_utc = self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         live_spots: dict[str, float] = {}
+        live_spot_closes: dict[str, float] = {}
         for symbol, (_, spot_line) in sess.spots.items():
             price = extract_spot(spot_line.ticker)
             if price is not None:
                 live_spots[symbol] = float(price)
+            close_px = sanitize_price(getattr(spot_line.ticker, "close", None)) or sanitize_price(
+                getattr(spot_line.ticker, "delayedClose", None)
+            )
+            if close_px is not None:
+                live_spot_closes[symbol] = float(close_px)
         reference = {s.symbol: s.reference_price for s in applied.spots}
         items = list(sess.options.items())
         specs = [opt for _, (opt, _) in items]
@@ -569,6 +577,7 @@ class LiveLegQuoteService:
             lines_budget=self.lines_budget,
             option_lines_budget=self.option_lines_budget,
             spots=live_spots,
+            spot_closes=live_spot_closes,
             quotes=dict(zip(keys, rows, strict=True)),
             live_keys=frozenset(k for k, ok in zip(keys, priced, strict=True) if ok),
             notices=tuple(notices),

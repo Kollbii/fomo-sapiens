@@ -19,6 +19,8 @@ export var SCREENER_PREFS_KEY = "ibkr_screener_prefs_v1";
 export var WATCHLIST_SELECTION_KEY = "ibkr_watchlist_selection_v1";
 export var BACKTEST_SPLIT_KEY = "ibkr_backtest_split_v1";
 export var PORTFOLIO_SPLIT_KEY = "ibkr_portfolio_split_v1";
+export var PORTFOLIO_DISPLAY_KEY = "ibkr_portfolio_display_v1";
+export var PORTFOLIO_DENSITY_KEY = "ibkr_portfolio_density_v1";
 export var WORKSPACE_MODE_KEY = "ibkr_workspace_mode_v1";
 export var DEFAULT_WORKSPACE_MODE = "screener";
 export var WORKSPACE_PANEL_SETS = {
@@ -157,6 +159,20 @@ export var state = {
   portfolioFilter: "ALL",
   portfolioSearchQuery: "",
   portfolioExpandedGroups: {},
+  portfolioDensity: "standard",
+  portfolioSort: { col: "mkt_value", dir: "desc" },
+  portfolioColumns: {
+    spot: true,
+    pos: true,
+    mkt_value: true,
+    day_pnl: true,
+    unrl_pnl: true,
+    net_liq_pct: false,
+    greeks: false,
+    actions: true,
+  },
+  portfolioShowBadges: true,
+  portfolioShowSources: false,
   portfolioSplitPct: 58,
   portfolioFocusUnderlying: "",
   portfolioFocusLegKey: "",
@@ -224,6 +240,7 @@ export var dom = {
   watchlistToggle: document.getElementById("watchlist-toggle"),
   watchlistActiveLogo: document.getElementById("watchlist-active-logo"),
   watchlistActive: document.getElementById("watchlist-active"),
+  quickTickerSelect: document.getElementById("quick-ticker-select"),
   watchlistCount: document.getElementById("watchlist-count"),
   watchlistPanel: document.getElementById("watchlist-panel"),
   watchlistFilterInput: document.getElementById("watchlist-filter-input"),
@@ -362,6 +379,7 @@ export var dom = {
   portfolioCollapseBtn: document.getElementById("portfolio-collapse-btn"),
   portfolioBody: document.getElementById("portfolio-advisor-body"),
   portfolioKpiNav: document.getElementById("portfolio-kpi-nav"),
+  portfolioKpiNavDay: document.getElementById("portfolio-kpi-nav-day"),
   portfolioKpiNavSub: document.getElementById("portfolio-kpi-nav-sub"),
   portfolioKpiCash: document.getElementById("portfolio-kpi-cash"),
   portfolioKpiCashSub: document.getElementById("portfolio-kpi-cash-sub"),
@@ -381,7 +399,12 @@ export var dom = {
   portfolioSplitter: document.getElementById("portfolio-advisor-splitter"),
   portfolioSearchInput: document.getElementById("portfolio-search-input"),
   portfolioFilterGroup: document.getElementById("portfolio-filter-group"),
+  portfolioDensityGroup: document.getElementById("portfolio-density-group"),
   portfolioExpandAllBtn: document.getElementById("portfolio-expand-all-btn"),
+  portfolioColumnsBtn: document.getElementById("portfolio-columns-btn"),
+  portfolioColumnsMenu: document.getElementById("portfolio-columns-menu"),
+  portfolioHoldingsTable: document.getElementById("portfolio-holdings-table"),
+  portfolioHoldingsHead: document.getElementById("portfolio-holdings-head"),
   portfolioHoldingsBody: document.getElementById("portfolio-holdings-body"),
   portfolioPromptFocusBar: document.getElementById("portfolio-prompt-focus-bar"),
   portfolioPromptFocusPill: document.getElementById("portfolio-prompt-focus-pill"),

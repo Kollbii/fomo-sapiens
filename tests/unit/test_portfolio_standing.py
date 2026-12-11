@@ -30,6 +30,7 @@ def _make_account(
     maint_margin_req: float | None = 15_000.0,
     excess_liquidity: float | None = 40_000.0,
     cushion: float | None = 0.40,
+    daily_pnl: float | None = None,
 ) -> AccountSummarySnapshot:
     return AccountSummarySnapshot(
         source="GATEWAY_LIVE",
@@ -42,6 +43,7 @@ def _make_account(
         maint_margin_req=maint_margin_req,
         excess_liquidity=excess_liquidity,
         cushion=cushion,
+        daily_pnl=daily_pnl,
         updated_at="2026-12-10T18:30:00Z",
     )
 
@@ -49,6 +51,7 @@ def _make_account(
 def _make_stk(
     underlying: str = "XYZ",
     *,
+    conid: int | None = None,
     quantity: float = 100.0,
     avg_cost: float = 130.0,
     mark_price: float | None = 145.0,
@@ -60,6 +63,7 @@ def _make_stk(
     pnl = (mv - cost_basis) if mv is not None else None
     return LedgerOpenPositionView(
         position_key=f"STK:{underlying}:{mark_source}",
+        conid=conid,
         underlying=underlying,
         asset_class="STK",
         strategy_type=strategy_type,
@@ -78,6 +82,7 @@ def _make_stk(
 def _make_opt(
     underlying: str = "XYZ",
     *,
+    conid: int | None = None,
     expiry: str = "20261224",
     strike: float = 140.0,
     right: Literal["C", "P"] = "C",
@@ -94,6 +99,7 @@ def _make_opt(
     pnl = (mv - cost_basis) if mv is not None else None
     return LedgerOpenPositionView(
         position_key=f"OPT:{underlying}:{expiry}:{strike:g}:{right}",
+        conid=conid,
         underlying=underlying,
         asset_class="OPT",
         strategy_type=strategy_type,
@@ -478,3 +484,106 @@ def test_risk_radar_concentration_sorting_and_clean_warnings() -> None:
     # Ensure no raw internal enum jargon leaked into human-readable warnings
     for jargon in ("BSM_LOCAL", "CACHED_CHAIN", "LIVE_GATEWAY", "FLEX_MARK", "CRITICAL"):
         assert jargon not in joined
+
+
+def test_daily_move_daily_pnl_and_account_source_precedence() -> None:
+    nvda_stk = _make_stk("NVDA", conid=4815, quantity=100.0, avg_cost=120.0, mark_price=150.0)
+    nvda_short_call = _make_opt(
+        "NVDA",
+        conid=700001,
+        expiry="20261218",
+        strike=145.0,
+        right="C",
+        quantity=-1.0,
+        avg_cost=6.0,
+        mark_price=4.0,
+        strategy_type="COVERED_CALL",
+        dte=35,
+    )
+    avgo_long_put = _make_opt(
+        "AVGO",
+        conid=700002,
+        expiry="20261218",
+        strike=180.0,
+        right="P",
+        quantity=2.0,
+        avg_cost=3.0,
+        mark_price=3.6,
+        strategy_type="LONG_PUT",
+        dte=35,
+    )
+    avgo_chain = CachedChainInput(
+        context=CachedChainContext(
+            underlying="AVGO",
+            spot_price=185.0,
+            prior_close=186.0,
+            snapshot_ts_utc="2026-11-12T15:30:00Z",
+        ),
+        contracts={
+            ("2026-12-18", 180.0, "P"): CachedChainContractQuote(
+                expiry="2026-12-18",
+                strike=180.0,
+                right="P",
+                mark=3.6,
+                close=3.0,
+            )
+        },
+    )
+
+    # 1. Open-position fallback daily P&L when account.daily_pnl is None
+    acct_no_day = _make_account(net_liquidation=100_000.0)
+    report_open = build_portfolio_standing(
+        [nvda_stk, nvda_short_call, avgo_long_put],
+        account=acct_no_day,
+        cached_chains={"AVGO": avgo_chain},
+        prior_closes={4815: 145.0, 700001: 5.0},
+        spot_closes={"NVDA": 145.0},
+        as_of=_AS_OF,
+    )
+    groups = {g.underlying: g for g in report_open.groups}
+    nvda = groups["NVDA"]
+    assert nvda.spot_prior_close == pytest.approx(145.0)
+    assert nvda.spot_change == pytest.approx(5.0)
+    assert nvda.spot_change_pct == pytest.approx((5.0 / 145.0) * 100.0)
+    # Stock: +100 * (150 - 145) = +500; Short call: -1 * (4 - 5) * 100 = +100 -> Total +600
+    assert nvda.total_daily_pnl == pytest.approx(600.0)
+    # Prior MV abs = 100*145 + 1*5*100 = 15,000 -> +4.0%
+    assert nvda.total_daily_pnl_pct == pytest.approx((600.0 / 15_000.0) * 100.0)
+    # Unrl: STK (+3000 on 12000) + Short Call (+200 on 600) = +3200 / 12600 = 25.3968%
+    assert nvda.total_unrealized_pnl_pct == pytest.approx((3_200.0 / 12_600.0) * 100.0)
+
+    nvda_opt_leg = next(leg for leg in nvda.legs if leg.asset_class == "OPT")
+    assert nvda_opt_leg.daily_change == pytest.approx(-1.0)
+    assert nvda_opt_leg.daily_change_pct == pytest.approx(-20.0)
+    assert nvda_opt_leg.daily_pnl == pytest.approx(100.0)
+    assert nvda_opt_leg.daily_pnl_pct == pytest.approx(20.0)
+
+    avgo = groups["AVGO"]
+    # Cached option close=3.0 -> +2 * (3.6 - 3.0) * 100 = +120 (+20%)
+    assert avgo.total_daily_pnl == pytest.approx(120.0)
+    assert avgo.total_daily_pnl_pct == pytest.approx(20.0)
+
+    assert report_open.health.daily_pnl_source == "OPEN_POSITIONS"
+    assert report_open.health.total_daily_pnl == pytest.approx(720.0)
+    # Prior-day NAV = 100,000 - 720 = 99,280
+    assert report_open.health.total_daily_pnl_pct == pytest.approx((720.0 / 99_280.0) * 100.0)
+
+    # 2. IBKR reqPnL takes precedence over open-position sum when present
+    acct_with_day = _make_account(net_liquidation=100_000.0, daily_pnl=850.0)
+    report_ibkr = build_portfolio_standing(
+        [nvda_stk, nvda_short_call, avgo_long_put],
+        account=acct_with_day,
+        cached_chains={"AVGO": avgo_chain},
+        prior_closes={4815: 145.0, 700001: 5.0},
+        spot_closes={"NVDA": 145.0},
+        as_of=_AS_OF,
+    )
+    assert report_ibkr.health.daily_pnl_source == "IBKR_PNL"
+    assert report_ibkr.health.total_daily_pnl == pytest.approx(850.0)
+    assert report_ibkr.health.total_daily_pnl_pct == pytest.approx((850.0 / 99_150.0) * 100.0)
+
+    # 3. No prior close & no account daily_pnl -> daily_pnl_source == "NONE"
+    report_none = build_portfolio_standing([nvda_stk], account=acct_no_day, as_of=_AS_OF)
+    assert report_none.health.daily_pnl_source == "NONE"
+    assert report_none.health.total_daily_pnl is None
+    assert report_none.health.total_daily_pnl_pct is None

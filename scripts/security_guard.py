@@ -15,10 +15,10 @@ ROOT = Path(__file__).resolve().parent.parent
 EXEMPT: frozenset[str] = frozenset({"src/core/security.py"})
 
 # Strict scoped allow-list: ONLY `src/broker/ledger_sync.py` may reference read-only async
-# execution/position/account-summary queries; sync variants and all other APIs stay blocked.
+# execution/position/account-summary/PnL queries; sync variants and all other APIs stay blocked.
 SCOPED_ALLOWLIST: dict[str, frozenset[str]] = {
     "src/broker/ledger_sync.py": frozenset(
-        {"reqExecutionsAsync", "reqPositionsAsync", "accountSummaryAsync"}
+        {"reqExecutionsAsync", "reqPositionsAsync", "accountSummaryAsync", "reqPnL", "cancelPnL"}
     ),
 }
 

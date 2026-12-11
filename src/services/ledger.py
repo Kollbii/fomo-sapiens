@@ -223,6 +223,7 @@ class LedgerService:
         self._refresh_owner_getter = refresh_owner_getter
         self._on_ledger_changed = on_ledger_changed
         self._live_marks: dict[int, float] = {}
+        self._live_prior_closes: dict[int, float] = {}
         self._write_lock = threading.RLock()
         self._compiled_lock = threading.RLock()
         self._compiled_cache_key: (
@@ -432,6 +433,7 @@ class LedgerService:
             group_by="campaigns",
             view="open_mtm",
             include_stock_gain=True,
+            include_standalone_open_stocks=True,
             roll_max_gap_hours=self.settings.ledger.roll_max_gap_hours,
             live_marks=dict(self._live_marks) if self._live_marks else None,
             as_of=as_of,
@@ -785,13 +787,25 @@ class LedgerService:
                         "line(s)) before live MTM refresh to stay under IBKR's 100-line market "
                         "data ceiling."
                     )
-            marks = await refresh_open_option_marks(
-                self.broker_client, pos_models, sleep=self.sleep
-            )
+            prior_closes: dict[int, float] = {}
+            try:
+                marks = await refresh_open_option_marks(
+                    self.broker_client,
+                    pos_models,
+                    sleep=self.sleep,
+                    prior_closes_out=prior_closes,
+                )
+            except TypeError:
+                marks = await refresh_open_option_marks(
+                    self.broker_client,
+                    pos_models,
+                    sleep=self.sleep,
+                )
         finally:
             if acquired and self._refresh_release is not None:
                 self._refresh_release()
         self._live_marks.update(marks)
+        self._live_prior_closes.update(prior_closes)
         unquoted = len(eligible_conids) - len(marks)
         if unquoted > 0:
             notices.append(f"{unquoted} contract(s) did not return a live/delayed quote.")

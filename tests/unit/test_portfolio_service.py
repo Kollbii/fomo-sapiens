@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -471,3 +472,56 @@ def test_ledger_service_sync_and_import_account_summary_precedence(tmp_path: Pat
     gw_empty_acct = run_coro(svc_gw.sync_ledger(mode="full", include_gateway=True))
     assert gw_empty_acct.gateway_synced is True
     assert any("no monetary fields" in n for n in gw_empty_acct.notices)
+
+
+def test_portfolio_sync_persists_daily_pnl_and_prior_close_for_standing(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, gateway_enabled=True)
+
+    class _PnlMarkIB(FakeLedgerIB):
+        def reqPnL(self, acct: str, model: str = "") -> Any:  # noqa: N802
+            return SimpleNamespace(dailyPnL=450.0, unrealizedPnL=2000.0, realizedPnL=0.0)
+
+        def cancelPnL(self, acct: str, model: str = "") -> None:  # noqa: N802
+            return None
+
+        def reqMktData(self, contract: Any, *_args: Any, **_kwargs: Any) -> Any:  # noqa: N802
+            return SimpleNamespace(bid=149.8, ask=150.2, last=150.0, close=146.0)
+
+        def cancelMktData(self, contract: Any) -> None:  # noqa: N802
+            return None
+
+    live_ib = _PnlMarkIB(offline=False)
+    stk_c = Contract(secType="STK", conId=4815, symbol="NVDA", currency="USD")
+    live_ib.positions_result = [
+        Position(account="U1234567", contract=stk_c, position=100.0, avgCost=130.0)
+    ]
+    live_ib.account_summary_result = [
+        AccountValue("U1234567", "NetLiquidation", "125000", "USD", ""),
+        AccountValue("U1234567", "TotalCashValue", "30000", "USD", ""),
+    ]
+
+    analyzer = AnalyzerService(
+        settings=settings,
+        repo=CSVRepository(settings.storage, root=tmp_path),
+        broker_client=IBKRBrokerClient(settings, ib_factory=lambda: live_ib),
+        runner=inline_to_thread,
+    )
+    analyzer.portfolio.now_fn = lambda: datetime(2026, 11, 12, 16, 0, 0, tzinfo=UTC)
+    analyzer.portfolio.sleep = noop_sleep
+    sync_res = run_coro(analyzer.portfolio.sync_account_standing(refresh_marks=True))
+    assert sync_res.account_synced is True
+    assert sync_res.marks_refreshed == 1
+    assert sync_res.report.account is not None
+    assert sync_res.report.account.daily_pnl == pytest.approx(450.0)
+    assert sync_res.report.health.total_daily_pnl == pytest.approx(450.0)
+    assert sync_res.report.health.daily_pnl_source == "IBKR_PNL"
+
+    nvda = sync_res.report.groups[0]
+    assert nvda.spot_prior_close == pytest.approx(146.0)
+    assert nvda.spot_change == pytest.approx(4.0)
+    assert nvda.total_daily_pnl == pytest.approx(400.0)
+
+    # Cached get_portfolio_standing retains _live_prior_closes & persisted daily_pnl
+    standing_res = analyzer.portfolio.get_portfolio_standing()
+    assert standing_res.report.health.total_daily_pnl == pytest.approx(450.0)
+    assert standing_res.report.groups[0].total_daily_pnl == pytest.approx(400.0)

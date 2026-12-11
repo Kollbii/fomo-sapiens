@@ -77,6 +77,9 @@ function extractReportMetricsMap(report) {
   if (health.total_unrealized_pnl !== null && health.total_unrealized_pnl !== undefined) {
     out["kpi:unrealized_pnl"] = Number(health.total_unrealized_pnl);
   }
+  if (health.total_daily_pnl !== null && health.total_daily_pnl !== undefined) {
+    out["kpi:daily_pnl"] = Number(health.total_daily_pnl);
+  }
   var groups = Array.isArray(report.groups) ? report.groups : [];
   for (var i = 0; i < groups.length; i++) {
     var g = groups[i];

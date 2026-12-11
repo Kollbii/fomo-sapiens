@@ -562,6 +562,9 @@ class AccountSummarySnapshot(BaseModel):
     reg_t_margin: float | None = None
     sma: float | None = None
     leverage: float | None = None
+    daily_pnl: float | None = None
+    unrealized_pnl: float | None = None
+    realized_pnl: float | None = None
     day_trades_remaining: int | None = None
     updated_at: str
 
@@ -598,6 +601,9 @@ class AccountSummarySnapshot(BaseModel):
         "reg_t_margin",
         "sma",
         "leverage",
+        "daily_pnl",
+        "unrealized_pnl",
+        "realized_pnl",
         mode="before",
     )
     @classmethod

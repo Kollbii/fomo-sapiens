@@ -76,6 +76,8 @@ def test_security_guard_scoped_allowlist_only_for_ledger_sync(tmp_path: Path) ->
         "await broker.ib.reqExecutionsAsync(filt)\n"
         "await broker.ib.reqPositionsAsync()\n"
         "await broker.ib.accountSummaryAsync()\n"
+        "broker.ib.reqPnL('U123', '')\n"
+        "broker.ib.cancelPnL('U123', '')\n"
         "getattr(broker.ib, 'reqExecutionsAsync')\n",
         encoding="utf-8",
     )
@@ -87,11 +89,12 @@ def test_security_guard_scoped_allowlist_only_for_ledger_sync(tmp_path: Path) ->
         "await ib.reqExecutionsAsync(filt)\n"
         "await ib.reqPositionsAsync()\n"
         "await ib.accountSummaryAsync()\n"
+        "ib.reqPnL('U123', '')\n"
         "getattr(ib, 'reqExecutionsAsync')\n",
         encoding="utf-8",
     )
     hits_other = security_guard.scan(tmp_path / "src", root=tmp_path)
-    assert len(hits_other) == 4
+    assert len(hits_other) == 5
 
     # Even inside ledger_sync.py, sync variants, order APIs, account APIs, sleep, pandas fail
     other_file.unlink()

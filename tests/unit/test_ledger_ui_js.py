@@ -824,6 +824,82 @@ def test_ledger_chart_reattaches_after_purge_and_table_sort_retains_focus() -> N
         assert.equal(refocused, true);
         assert.equal(document.activeElement, postBtn);
 
+        // 5. Open-roll Realized P&L context note + tooltip for open rolled campaigns
+        const { loadLedger } = await import(modUrl("ledger.js"));
+        nextFetchImpl = async () => ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              status: { flex_configured: true, execution_count: 4, position_count: 1 },
+              report: {
+                window: "1M",
+                ticker: "ALL",
+                group_by: "campaigns",
+                view: "realized",
+                include_stock_gain: false,
+                available_tickers: ["NVDA", "AVGO"],
+                kpis: {
+                  realized_pnl_ex_fee: -1000,
+                  stock_pnl_ex_fee: 0,
+                  total_pnl_ex_fee: -1000,
+                  fees: 5.0,
+                  net_premium_ex_fee: 900,
+                  win_rate_pct: 100.0,
+                  closed_count: 1,
+                  open_count: 1,
+                  roll_count: 1,
+                  max_drawdown_ex_fee: -1200,
+                },
+                campaigns: [
+                  {
+                    campaign_id: "NVDA-OPEN",
+                    underlying: "NVDA",
+                    strategy_type: "SHORT_PUT",
+                    status: "OPEN",
+                    opened_at: "2026-11-10T12:00:00Z",
+                    last_activity_at: "2026-11-12T12:00:00Z",
+                    roll_count: 1,
+                    initial_summary: "Dec24 $155P",
+                    current_summary: "Feb19 $150P",
+                    net_premium_ex_fee: 535,
+                    realized_pnl_ex_fee: -1200,
+                    stock_realized_pnl_ex_fee: 0,
+                    fees: 2.0,
+                    steps: [],
+                  },
+                  {
+                    campaign_id: "AVGO-CLOSED",
+                    underlying: "AVGO",
+                    strategy_type: "BULL_PUT_SPREAD",
+                    status: "CLOSED",
+                    opened_at: "2026-11-05T12:00:00Z",
+                    last_activity_at: "2026-11-09T12:00:00Z",
+                    roll_count: 0,
+                    initial_summary: "Nov20 $170/$165P",
+                    current_summary: "Nov20 $170/$165P",
+                    net_premium_ex_fee: 200,
+                    realized_pnl_ex_fee: 200,
+                    stock_realized_pnl_ex_fee: 0,
+                    fees: 3.0,
+                    steps: [],
+                  },
+                ],
+                chart_points: [],
+                breakdowns: [],
+                executions: [],
+                open_positions: [],
+              },
+            }),
+        });
+        await loadLedger();
+        assert.ok(dom.ledgerKpiStrip.innerHTML.includes("Open rolls: -$1200.00"));
+        assert.ok(
+          dom.ledgerKpiStrip.innerHTML.includes(
+            "still-open rolled campaign; replacement open credits stay unrealized until closed."
+          )
+        );
+
         console.log(JSON.stringify({ ok: true }));
         """
     )

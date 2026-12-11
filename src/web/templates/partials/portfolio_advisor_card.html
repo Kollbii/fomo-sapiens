@@ -70,6 +70,7 @@
       <div class="ledger-kpi-card portfolio-kpi-card">
         <span class="ledger-kpi-label">Net Liquidation</span>
         <strong id="portfolio-kpi-nav" class="ledger-kpi-value">&mdash;</strong>
+        <span id="portfolio-kpi-nav-day" class="portfolio-kpi-day">Day P&amp;L: &mdash;</span>
         <span id="portfolio-kpi-nav-sub" class="ledger-kpi-sub">Sync account to populate</span>
       </div>
       <div class="ledger-kpi-card portfolio-kpi-card">
@@ -133,6 +134,11 @@
             <button type="button" class="ledger-seg-btn" data-portfolio-filter="ITM_RISK" aria-pressed="false">ITM Risk</button>
             <button type="button" class="ledger-seg-btn" data-portfolio-filter="NEAR_DTE" aria-pressed="false">Near DTE</button>
           </div>
+          <div id="portfolio-density-group" class="ledger-seg-group" role="group" aria-label="Holdings row density" title="Adjust table row density">
+            <button type="button" class="ledger-seg-btn" data-portfolio-density="compact" aria-pressed="false">Compact</button>
+            <button type="button" class="ledger-seg-btn active" data-portfolio-density="standard" aria-pressed="true">Std</button>
+            <button type="button" class="ledger-seg-btn" data-portfolio-density="comfortable" aria-pressed="false">Comfy</button>
+          </div>
           <button
             id="portfolio-expand-all-btn"
             type="button"
@@ -141,26 +147,41 @@
           >
             Expand All
           </button>
+          <div class="portfolio-columns-wrap">
+            <button
+              type="button"
+              id="portfolio-columns-btn"
+              class="btn btn-xs portfolio-columns-btn"
+              aria-expanded="false"
+              aria-controls="portfolio-columns-menu"
+              title="Customize visible columns and row details"
+            ><span aria-hidden="true">&#9638;</span><span>Columns</span></button>
+            <div
+              id="portfolio-columns-menu"
+              class="portfolio-columns-menu"
+              role="group"
+              aria-label="Portfolio holdings display settings"
+              hidden
+            ></div>
+          </div>
         </div>
 
         <div class="portfolio-table-wrap">
-          <table id="portfolio-holdings-table" class="portfolio-holdings-table">
+          <table id="portfolio-holdings-table" class="portfolio-holdings-table" data-density="standard">
             <thead id="portfolio-holdings-head">
               <tr>
-                <th class="text-left">Underlying</th>
-                <th class="num">Spot</th>
-                <th class="num">Shares</th>
-                <th class="num">Opt Net</th>
-                <th class="num">Mkt Value</th>
-                <th class="num">Net Liq %</th>
-                <th class="num">Unrl P&amp;L</th>
-                <th class="num">Net &Delta; / &Theta;</th>
-                <th class="text-left">Actions</th>
+                <th class="text-left" data-col-key="underlying">Underlying</th>
+                <th class="num" data-col-key="spot">Last / Day</th>
+                <th class="num" data-col-key="pos">Pos</th>
+                <th class="num" data-col-key="mkt_value">Mkt Value</th>
+                <th class="num" data-col-key="day_pnl">Day P&amp;L</th>
+                <th class="num" data-col-key="unrl_pnl">Unrl P&amp;L</th>
+                <th class="text-left" data-col-key="actions">Actions</th>
               </tr>
             </thead>
             <tbody id="portfolio-holdings-body">
               <tr>
-                <td colspan="9" class="portfolio-table-empty">Loading account standing...</td>
+                <td colspan="7" class="portfolio-table-empty">Loading account standing...</td>
               </tr>
             </tbody>
           </table>

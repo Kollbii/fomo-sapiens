@@ -1,7 +1,21 @@
 /* IBKR Options Analyzer dashboard — Account Standing & AI Portfolio Advisor orchestration. */
 
-import { PORTFOLIO_SPLIT_KEY, dom, state } from "./state.js";
-import { extractApiErrorMessage, showBanner } from "./helpers.js";
+import {
+  PORTFOLIO_DENSITY_KEY,
+  PORTFOLIO_DISPLAY_KEY,
+  PORTFOLIO_SPLIT_KEY,
+  dom,
+  state,
+} from "./state.js";
+import {
+  escapeHtml,
+  extractApiErrorMessage,
+  readJsonPref,
+  readPref,
+  showBanner,
+  writeJsonPref,
+  writePref,
+} from "./helpers.js";
 import { ensurePanelVisible, registerPanelLifecycle } from "./panels.js";
 import { apiJson, fetchStatus } from "./api_client.js";
 import { loadChain } from "./network.js";
@@ -15,6 +29,8 @@ import {
   estimatePromptTokens,
 } from "./portfolio_advisor_prompt.js";
 import {
+  PORTFOLIO_COLUMN_DEFS,
+  PORTFOLIO_DISPLAY_PRESETS,
   renderPortfolioHoldingsTable,
   renderPortfolioKpis,
   renderPortfolioRiskRadar,
@@ -129,6 +145,127 @@ function syncExpandAllButtonUI() {
       return Boolean(state.portfolioExpandedGroups[g.underlying]);
     });
   dom.portfolioExpandAllBtn.textContent = allExpanded ? "Collapse All" : "Expand All";
+}
+
+function normalizeDensity(raw) {
+  var val = String(raw || "").trim().toLowerCase();
+  if (val === "compact" || val === "standard" || val === "comfortable") return val;
+  return "standard";
+}
+
+function loadPortfolioDisplayPrefs() {
+  state.portfolioDensity = normalizeDensity(readPref(PORTFOLIO_DENSITY_KEY, "standard"));
+  var saved = readJsonPref(PORTFOLIO_DISPLAY_KEY, null);
+  var baseCols = Object.assign({}, PORTFOLIO_DISPLAY_PRESETS.ibkr_clean.columns);
+  if (saved && typeof saved === "object") {
+    if (saved.columns && typeof saved.columns === "object") {
+      Object.keys(baseCols).forEach(function (k) {
+        if (typeof saved.columns[k] === "boolean") {
+          baseCols[k] = saved.columns[k];
+        }
+      });
+    }
+    if (typeof saved.showBadges === "boolean") {
+      state.portfolioShowBadges = saved.showBadges;
+    }
+    if (typeof saved.showSources === "boolean") {
+      state.portfolioShowSources = saved.showSources;
+    }
+  }
+  state.portfolioColumns = baseCols;
+}
+
+function savePortfolioDisplayPrefs() {
+  writePref(PORTFOLIO_DENSITY_KEY, state.portfolioDensity);
+  writeJsonPref(PORTFOLIO_DISPLAY_KEY, {
+    columns: state.portfolioColumns,
+    showBadges: Boolean(state.portfolioShowBadges),
+    showSources: Boolean(state.portfolioShowSources),
+  });
+}
+
+function syncDensityButtonsUI() {
+  if (dom.portfolioHoldingsTable) {
+    dom.portfolioHoldingsTable.setAttribute("data-density", state.portfolioDensity || "standard");
+  }
+  if (!dom.portfolioDensityGroup) return;
+  var btns = dom.portfolioDensityGroup.querySelectorAll("[data-portfolio-density]");
+  for (var i = 0; i < btns.length; i++) {
+    var btn = btns[i];
+    var match = btn.getAttribute("data-portfolio-density") === state.portfolioDensity;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-pressed", match ? "true" : "false");
+  }
+}
+
+function renderPortfolioColumnsMenu() {
+  if (!dom.portfolioColumnsMenu) return;
+  var cols = state.portfolioColumns || {};
+  var html =
+    '<div class="portfolio-columns-presets">' +
+    '<button type="button" class="btn btn-xs" data-portfolio-preset="ibkr_clean">IBKR Clean</button>' +
+    '<button type="button" class="btn btn-xs" data-portfolio-preset="full_quant">Full Quant</button>' +
+    "</div>" +
+    '<div class="portfolio-columns-section">' +
+    '<span class="portfolio-columns-section-label">Columns</span>';
+  for (var i = 0; i < PORTFOLIO_COLUMN_DEFS.length; i++) {
+    var def = PORTFOLIO_COLUMN_DEFS[i];
+    if (def.locked) continue;
+    var checked = cols[def.key] !== false ? " checked" : "";
+    html +=
+      '<label class="portfolio-columns-item">' +
+      '<input type="checkbox" data-portfolio-col-toggle="' +
+      escapeHtml(def.key) +
+      '"' +
+      checked +
+      " />" +
+      "<span>" +
+      escapeHtml(def.label) +
+      "</span>" +
+      "</label>";
+  }
+  html +=
+    "</div>" +
+    '<div class="portfolio-columns-section">' +
+    '<span class="portfolio-columns-section-label">Row Details</span>' +
+    '<label class="portfolio-columns-item">' +
+    '<input type="checkbox" data-portfolio-detail-toggle="badges"' +
+    (state.portfolioShowBadges ? " checked" : "") +
+    " />" +
+    "<span>Risk Badges (ITM, \u226414d)</span>" +
+    "</label>" +
+    '<label class="portfolio-columns-item">' +
+    '<input type="checkbox" data-portfolio-detail-toggle="sources"' +
+    (state.portfolioShowSources ? " checked" : "") +
+    " />" +
+    "<span>Source &amp; Chain Labels</span>" +
+    "</label>" +
+    "</div>";
+  dom.portfolioColumnsMenu.innerHTML = html;
+}
+
+function setColumnsMenuOpen(open) {
+  if (!dom.portfolioColumnsMenu || !dom.portfolioColumnsBtn) return;
+  dom.portfolioColumnsMenu.hidden = !open;
+  dom.portfolioColumnsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    renderPortfolioColumnsMenu();
+  }
+}
+
+function rerenderPortfolioTableOnly() {
+  if (state.portfolioData && state.portfolioData.report) {
+    renderPortfolioHoldingsTable(
+      state.portfolioData.report,
+      Boolean(state.portfolioData.gateway_sync_enabled),
+      {
+        tickDirections: state.portfolioTickDirections,
+        overflowKeys: state.portfolioOverflowKeys,
+      }
+    );
+  } else {
+    renderPortfolioHoldingsTable(null, false);
+  }
 }
 
 function updatePromptStats(text) {
@@ -436,12 +573,107 @@ function bindPortfolioEvents() {
       if (nextFilter === state.portfolioFilter) return;
       state.portfolioFilter = nextFilter;
       syncFilterButtonsUI();
-      if (state.portfolioData && state.portfolioData.report) {
-        renderPortfolioHoldingsTable(
-          state.portfolioData.report,
-          Boolean(state.portfolioData.gateway_sync_enabled)
-        );
+      rerenderPortfolioTableOnly();
+    });
+  }
+
+  if (dom.portfolioDensityGroup) {
+    dom.portfolioDensityGroup.addEventListener("click", function (ev) {
+      var btn =
+        ev.target && ev.target.closest ? ev.target.closest("[data-portfolio-density]") : null;
+      if (!btn) return;
+      var nextDensity = normalizeDensity(btn.getAttribute("data-portfolio-density"));
+      if (nextDensity === state.portfolioDensity) return;
+      state.portfolioDensity = nextDensity;
+      savePortfolioDisplayPrefs();
+      syncDensityButtonsUI();
+      rerenderPortfolioTableOnly();
+    });
+  }
+
+  if (dom.portfolioColumnsBtn && dom.portfolioColumnsMenu) {
+    dom.portfolioColumnsBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      setColumnsMenuOpen(Boolean(dom.portfolioColumnsMenu.hidden));
+    });
+    dom.portfolioColumnsMenu.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var presetBtn =
+        ev.target && ev.target.closest ? ev.target.closest("[data-portfolio-preset]") : null;
+      if (presetBtn) {
+        var presetKey = presetBtn.getAttribute("data-portfolio-preset");
+        var preset = PORTFOLIO_DISPLAY_PRESETS[presetKey];
+        if (preset) {
+          state.portfolioColumns = Object.assign({}, preset.columns);
+          state.portfolioShowBadges = Boolean(preset.showBadges);
+          state.portfolioShowSources = Boolean(preset.showSources);
+          savePortfolioDisplayPrefs();
+          renderPortfolioColumnsMenu();
+          rerenderPortfolioTableOnly();
+        }
       }
+    });
+    dom.portfolioColumnsMenu.addEventListener("change", function (ev) {
+      var target = ev.target;
+      if (!target || !target.getAttribute) return;
+      var colKey = target.getAttribute("data-portfolio-col-toggle");
+      if (colKey) {
+        state.portfolioColumns = Object.assign({}, state.portfolioColumns || {});
+        state.portfolioColumns[colKey] = Boolean(target.checked);
+        savePortfolioDisplayPrefs();
+        rerenderPortfolioTableOnly();
+        return;
+      }
+      var detailKey = target.getAttribute("data-portfolio-detail-toggle");
+      if (detailKey === "badges") {
+        state.portfolioShowBadges = Boolean(target.checked);
+        savePortfolioDisplayPrefs();
+        rerenderPortfolioTableOnly();
+      } else if (detailKey === "sources") {
+        state.portfolioShowSources = Boolean(target.checked);
+        savePortfolioDisplayPrefs();
+        rerenderPortfolioTableOnly();
+      }
+    });
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("click", function (ev) {
+        if (dom.portfolioColumnsMenu.hidden) return;
+        if (
+          dom.portfolioColumnsMenu.contains &&
+          (dom.portfolioColumnsMenu.contains(ev.target) ||
+            (dom.portfolioColumnsBtn.contains && dom.portfolioColumnsBtn.contains(ev.target)))
+        ) {
+          return;
+        }
+        setColumnsMenuOpen(false);
+      });
+      document.addEventListener("keydown", function (ev) {
+        if (ev && ev.key === "Escape" && !dom.portfolioColumnsMenu.hidden) {
+          setColumnsMenuOpen(false);
+          if (typeof dom.portfolioColumnsBtn.focus === "function") {
+            dom.portfolioColumnsBtn.focus();
+          }
+        }
+      });
+    }
+  }
+
+  if (dom.portfolioHoldingsHead) {
+    dom.portfolioHoldingsHead.addEventListener("click", function (ev) {
+      var sortBtn =
+        ev.target && ev.target.closest ? ev.target.closest("[data-portfolio-sort]") : null;
+      if (!sortBtn) return;
+      var sortKey = sortBtn.getAttribute("data-portfolio-sort");
+      if (!sortKey) return;
+      var cur = state.portfolioSort || { col: "mkt_value", dir: "desc" };
+      var nextDir;
+      if (cur.col === sortKey) {
+        nextDir = cur.dir === "asc" ? "desc" : "asc";
+      } else {
+        nextDir = sortKey === "underlying" ? "asc" : "desc";
+      }
+      state.portfolioSort = { col: sortKey, dir: nextDir };
+      rerenderPortfolioTableOnly();
     });
   }
 
@@ -673,7 +905,10 @@ registerPanelLifecycle("portfolio_advisor", {
 });
 
 export function initPortfolioAdvisor() {
+  loadPortfolioDisplayPrefs();
   portfolioSplitCtrl.init();
+  syncDensityButtonsUI();
+  renderPortfolioColumnsMenu();
   syncFilterButtonsUI();
   syncFocusBarUI();
   syncScenarioChipsUI();

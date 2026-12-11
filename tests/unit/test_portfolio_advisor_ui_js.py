@@ -502,3 +502,175 @@ def test_portfolio_live_stream_ticks_dirty_prompt_and_pause_resume() -> None:
         """
     )
     assert result["ok"] is True
+
+
+def test_portfolio_ibkr_clean_table_density_columns_and_sorting() -> None:
+    result = _run_node(
+        """
+        makeEl("div", "alert-banner").hidden = true;
+        const card = makeEl(
+          "article",
+          "portfolio-advisor-card",
+          "panel-card panel-card--portfolio"
+        );
+        card.setAttribute("data-panel-id", "portfolio_advisor");
+        makeEl("div", "portfolio-advisor-body");
+        makeEl("strong", "portfolio-kpi-nav");
+        const kpiNavDay = makeEl("span", "portfolio-kpi-nav-day");
+        makeEl("span", "portfolio-kpi-nav-sub");
+
+        const densityGroup = makeEl("div", "portfolio-density-group");
+        const btnCompact = makeEl("button", "", "ledger-seg-btn");
+        btnCompact.setAttribute("data-portfolio-density", "compact");
+        const btnStandard = makeEl("button", "", "ledger-seg-btn active");
+        btnStandard.setAttribute("data-portfolio-density", "standard");
+        const btnComfy = makeEl("button", "", "ledger-seg-btn");
+        btnComfy.setAttribute("data-portfolio-density", "comfortable");
+        densityGroup.appendChild(btnCompact);
+        densityGroup.appendChild(btnStandard);
+        densityGroup.appendChild(btnComfy);
+
+        const colBtn = makeEl("button", "portfolio-columns-btn");
+        const colMenu = makeEl("div", "portfolio-columns-menu");
+        colMenu.hidden = true;
+        const tableEl = makeEl("table", "portfolio-holdings-table");
+        const theadEl = makeEl("thead", "portfolio-holdings-head");
+        const tbodyEl = makeEl("tbody", "portfolio-holdings-body");
+
+        const enriched = JSON.parse(JSON.stringify(sampleReport));
+        enriched.health.total_daily_pnl = 620.0;
+        enriched.health.total_daily_pnl_pct = 0.31;
+        enriched.health.daily_pnl_source = "IBKR_PNL";
+        enriched.groups[0].spot_change = -1.5;
+        enriched.groups[0].spot_change_pct = -0.81;
+        enriched.groups[0].total_daily_pnl = -150.0;
+        enriched.groups[0].total_daily_pnl_pct = -0.81;
+        enriched.groups[0].total_unrealized_pnl_pct = 4.65;
+        enriched.groups[0].legs[0].daily_change = -1.5;
+        enriched.groups[0].legs[0].daily_change_pct = -0.81;
+        enriched.groups[0].legs[0].daily_pnl = -150.0;
+        enriched.groups[0].legs[0].daily_pnl_pct = -0.81;
+
+        enriched.groups[1].spot_change = 3.2;
+        enriched.groups[1].spot_change_pct = 2.34;
+        enriched.groups[1].total_daily_pnl = 410.0;
+        enriched.groups[1].total_daily_pnl_pct = 3.19;
+        enriched.groups[1].total_unrealized_pnl_pct = 13.10;
+        enriched.groups[1].legs[0].daily_change = 3.2;
+        enriched.groups[1].legs[0].daily_change_pct = 2.34;
+        enriched.groups[1].legs[0].daily_pnl = 320.0;
+        enriched.groups[1].legs[0].daily_pnl_pct = 2.34;
+        enriched.groups[1].legs[1].daily_change = -0.9;
+        enriched.groups[1].legs[1].daily_change_pct = -10.71;
+        enriched.groups[1].legs[1].daily_pnl = 90.0;
+        enriched.groups[1].legs[1].daily_pnl_pct = 10.71;
+
+        nextFetchImpl = async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ report: enriched, gateway_sync_enabled: true }),
+        });
+
+        const { state } = await import(modUrl("state.js"));
+        const panelsMod = await import(modUrl("panels.js"));
+        const advMod = await import(modUrl("portfolio_advisor.js"));
+
+        panelsMod.applyWorkspaceMode("portfolio", { persist: false, skipRender: true });
+        advMod.initPortfolioAdvisor();
+        await new Promise((r) => setTimeout(r, 20));
+
+        // 1. Net Liquidation card displays Day P&L & source tooltip + tone class
+        assert.ok(kpiNavDay.textContent.includes("+$620.00"));
+        assert.ok(kpiNavDay.textContent.includes("+0.31%"));
+        assert.equal(kpiNavDay.classList.contains("portfolio-num-pos"), true);
+        assert.ok(kpiNavDay.title.includes("IBKR Gateway"));
+
+        // 2. IBKR Clean default: 7 columns, no Net Liq %, no Net Delta/Theta, no OPEN_STK noise
+        assert.ok(theadEl.innerHTML.includes('data-col-key="day_pnl"'));
+        assert.ok(theadEl.innerHTML.includes('data-col-key="unrl_pnl"'));
+        assert.ok(!theadEl.innerHTML.includes('data-col-key="net_liq_pct"'));
+        assert.ok(!theadEl.innerHTML.includes('data-col-key="greeks"'));
+        assert.ok(!tbodyEl.innerHTML.includes("OPEN_STK"));
+        assert.ok(tbodyEl.innerHTML.includes("+$410.00"));
+        assert.ok(tbodyEl.innerHTML.includes("+3.19%"));
+        assert.ok(tbodyEl.innerHTML.includes("+$1,650.00"));
+        assert.ok(tbodyEl.innerHTML.includes("+13.10%"));
+
+        // 3. Expand NVDA -> leg rows include Day P&L & Unrl P&L dual cells
+        state.portfolioExpandedGroups.NVDA = true;
+        btnCompact.dispatchEvent({ type: "click" });
+        assert.equal(state.portfolioDensity, "compact");
+        assert.equal(tableEl.getAttribute("data-density"), "compact");
+        assert.equal(window.localStorage.getItem("ibkr_portfolio_density_v1"), "compact");
+        assert.ok(tbodyEl.innerHTML.includes("+$90.00"));
+        assert.ok(tbodyEl.innerHTML.includes("+10.71%"));
+
+        // 4. Open Columns popover, switch to Full Quant, and verify persisted column visibility
+        colBtn.dispatchEvent({ type: "click" });
+        assert.equal(colMenu.hidden, false);
+        assert.ok(colMenu.innerHTML.includes('data-portfolio-preset="full_quant"'));
+        colMenu.dispatchEvent({
+          type: "click",
+          target: {
+            closest(sel) {
+              return sel === "[data-portfolio-preset]"
+                ? { getAttribute: () => "full_quant" }
+                : null;
+            },
+          },
+        });
+        assert.ok(theadEl.innerHTML.includes('data-col-key="net_liq_pct"'));
+        assert.ok(theadEl.innerHTML.includes('data-col-key="greeks"'));
+        assert.ok(tbodyEl.innerHTML.includes("CACHED_CHAIN"));
+        const savedDisplay = JSON.parse(window.localStorage.getItem("ibkr_portfolio_display_v1"));
+        assert.equal(savedDisplay.columns.greeks, true);
+        assert.equal(savedDisplay.showSources, true);
+
+        // Toggle Net Liq % off via checkbox
+        colMenu.dispatchEvent({
+          type: "change",
+          target: {
+            checked: false,
+            getAttribute(name) {
+              return name === "data-portfolio-col-toggle" ? "net_liq_pct" : null;
+            },
+          },
+        });
+        assert.ok(!theadEl.innerHTML.includes('data-col-key="net_liq_pct"'));
+
+        // 5. Click-to-sort header by day_pnl (desc puts NVDA first, asc puts AVGO first)
+        theadEl.dispatchEvent({
+          type: "click",
+          target: {
+            closest(sel) {
+              return sel === "[data-portfolio-sort]"
+                ? { getAttribute: () => "day_pnl" }
+                : null;
+            },
+          },
+        });
+        assert.equal(state.portfolioSort.col, "day_pnl");
+        assert.equal(state.portfolioSort.dir, "desc");
+        const idxNvdaDesc = tbodyEl.innerHTML.indexOf('data-portfolio-group-row="NVDA"');
+        const idxAvgoDesc = tbodyEl.innerHTML.indexOf('data-portfolio-group-row="AVGO"');
+        assert.ok(idxNvdaDesc !== -1 && idxAvgoDesc !== -1 && idxNvdaDesc < idxAvgoDesc);
+
+        theadEl.dispatchEvent({
+          type: "click",
+          target: {
+            closest(sel) {
+              return sel === "[data-portfolio-sort]"
+                ? { getAttribute: () => "day_pnl" }
+                : null;
+            },
+          },
+        });
+        assert.equal(state.portfolioSort.dir, "asc");
+        const idxNvdaAsc = tbodyEl.innerHTML.indexOf('data-portfolio-group-row="NVDA"');
+        const idxAvgoAsc = tbodyEl.innerHTML.indexOf('data-portfolio-group-row="AVGO"');
+        assert.ok(idxAvgoAsc < idxNvdaAsc);
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert result["ok"] is True

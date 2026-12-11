@@ -99,7 +99,7 @@ class StkRealization:
     event_code: LedgerEventCode
     campaign_id: str | None = None
     open_price: float = 0.0
-    open_event_code: LedgerEventCode = "TRADE"
+    open_event_code: LedgerEventCode | Literal["PRE_LEDGER"] = "TRADE"
     open_ib_order_id: str | None = None
     open_campaign_id: str | None = None
 

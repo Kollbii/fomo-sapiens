@@ -704,3 +704,56 @@ def test_portfolio_live_three_way_mutual_exclusion_and_cleanup(tmp_path: Path) -
     assert stopped_all.portfolio_lines == 2
     run_coro(p_stream5.aclose())
     _assert_all_released(analyzer, ib)
+
+
+def test_portfolio_live_propagates_prior_closes_and_throttles_req_pnl(tmp_path: Path) -> None:
+    analyzer, ib = _make_analyzer(tmp_path, gateway_enabled=True)
+    pnl_calls: list[str] = []
+
+    def _req_pnl(acct: str, _model: str = "") -> Any:
+        pnl_calls.append(acct)
+        return SimpleNamespace(dailyPnL=510.0, unrealizedPnL=2000.0, realizedPnL=100.0)
+
+    def _cancel_pnl(_acct: str, _model: str = "") -> None:
+        return None
+
+    ib.reqPnL = _req_pnl  # type: ignore[attr-defined]
+    ib.cancelPnL = _cancel_pnl  # type: ignore[attr-defined]
+    ib.account_summary_result = [
+        AccountValue("U1234567", "NetLiquidation", "105000", "USD", ""),
+        AccountValue("U1234567", "TotalCashValue", "50000", "USD", ""),
+    ]
+    ib.set_spot("NVDA", 104.0)
+    analyzer.ledger.repo.replace_positions(
+        [
+            LedgerPositionRow(
+                conid=4815,
+                symbol="NVDA",
+                underlying="NVDA",
+                asset_class="STK",
+                position=50.0,
+                avg_cost=95.0,
+                source="GATEWAY_LIVE",
+                updated_at="2026-11-12T15:30:00Z",
+            )
+        ]
+    )
+    stream = run_coro(analyzer.portfolio_live.open_live_stream(interval_sec=3.0, max_frames=2))
+    f1 = run_coro(anext(stream))
+    assert f1.report is not None
+    assert f1.report.groups[0].spot_prior_close == pytest.approx(103.5)
+    assert f1.report.groups[0].spot_change == pytest.approx(0.5)
+    assert f1.report.groups[0].total_daily_pnl == pytest.approx(25.0)
+    assert f1.report.health.total_daily_pnl == pytest.approx(510.0)
+    assert f1.report.health.daily_pnl_source == "IBKR_PNL"
+    assert "kpi:daily_pnl" in f1.changed_keys
+    assert len(pnl_calls) == 1
+
+    # Second tick inside 10s throttle reuses cached reqPnL without calling reqPnL again
+    f2 = run_coro(anext(stream))
+    assert f2.report is not None
+    assert f2.report.health.total_daily_pnl == pytest.approx(510.0)
+    assert f2.report.health.daily_pnl_source == "IBKR_PNL"
+    assert len(pnl_calls) == 1
+    run_coro(stream.aclose())
+    _assert_all_released(analyzer, ib)

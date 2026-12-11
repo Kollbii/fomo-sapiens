@@ -125,6 +125,8 @@ class _PortfolioStream:
     started: bool = False
     closed: bool = False
     prev_sigs: dict[str, Any] = field(default_factory=dict)
+    last_pnl_fetch_at: datetime | None = None
+    cached_pnl: tuple[float | None, float | None, float | None] = (None, None, None)
 
     def is_stopped(self) -> bool:
         return self.stop_reason is not None
@@ -211,6 +213,8 @@ def _compute_changed_keys(prev_sigs: dict[str, Any], report: PortfolioStandingRe
         current["kpi:cushion"] = round(report.health.cushion_pct, 2)
     if report.health.total_unrealized_pnl is not None:
         current["kpi:unrealized_pnl"] = round(report.health.total_unrealized_pnl, 2)
+    if report.health.total_daily_pnl is not None:
+        current["kpi:daily_pnl"] = round(report.health.total_daily_pnl, 2)
 
     changed = [key for key, sig in current.items() if prev_sigs.get(key) != sig]
     prev_sigs.clear()
@@ -588,10 +592,21 @@ class PortfolioLiveService:
         self,
         stream: _PortfolioStream,
         legs_frame: LiveLegsFrame,
-    ) -> tuple[list[LedgerOpenPositionView], dict[str, CachedChainInput]]:
+    ) -> tuple[
+        list[LedgerOpenPositionView],
+        dict[str, CachedChainInput],
+        dict[int, float],
+        dict[str, float],
+    ]:
         alloc = stream.allocation
         live_marks_by_key: dict[LegLineKey, float] = {}
         live_quotes_by_key: dict[LegLineKey, CorridorQuoteRow] = {}
+        live_prior_closes: dict[int, float] = dict(self.portfolio.ledger._live_prior_closes)
+        live_spot_closes: dict[str, float] = {
+            sym: float(close_px)
+            for sym, close_px in legs_frame.spot_closes.items()
+            if math.isfinite(close_px) and close_px > 0.0
+        }
         for key in legs_frame.live_keys:
             q_row = legs_frame.quotes[key]
             live_quotes_by_key[key] = q_row
@@ -601,10 +616,20 @@ class PortfolioLiveService:
                 conid = q_row.option_conid or alloc.conid_by_opt_key.get(key, 0)
                 if conid > 0:
                     self.portfolio.ledger._live_marks[conid] = mark
+        for key, q_row in legs_frame.quotes.items():
+            if q_row.close is not None and math.isfinite(q_row.close) and q_row.close > 0.0:
+                conid = q_row.option_conid or alloc.conid_by_opt_key.get(key, 0)
+                if conid > 0:
+                    live_prior_closes[conid] = float(q_row.close)
+                    self.portfolio.ledger._live_prior_closes[conid] = float(q_row.close)
 
         overlaid_positions: list[LedgerOpenPositionView] = []
         for pos in alloc.open_positions:
             if pos.asset_class == "STK":
+                spot_close = live_spot_closes.get(pos.underlying)
+                if spot_close is not None and pos.conid is not None and pos.conid > 0:
+                    live_prior_closes[pos.conid] = spot_close
+                    self.portfolio.ledger._live_prior_closes[pos.conid] = spot_close
                 live_spot = legs_frame.spots.get(pos.underlying)
                 if live_spot is not None and live_spot > 0.0:
                     if pos.conid is not None and pos.conid > 0:
@@ -650,12 +675,18 @@ class PortfolioLiveService:
         for sym, spot_px in legs_frame.spots.items():
             if spot_px <= 0.0:
                 continue
+            spot_close = live_spot_closes.get(sym)
             if sym in overlaid_chains:
                 existing = overlaid_chains[sym]
                 overlaid_chains[sym] = CachedChainInput(
                     context=existing.context.model_copy(
                         update={
                             "spot_price": float(spot_px),
+                            "prior_close": (
+                                spot_close
+                                if spot_close is not None
+                                else existing.context.prior_close
+                            ),
                             "snapshot_ts_utc": legs_frame.updated_ts_utc,
                         }
                     ),
@@ -666,6 +697,7 @@ class PortfolioLiveService:
                     context=CachedChainContext(
                         underlying=sym,
                         spot_price=float(spot_px),
+                        prior_close=spot_close,
                         snapshot_ts_utc=legs_frame.updated_ts_utc,
                     ),
                     contracts={},
@@ -691,6 +723,7 @@ class PortfolioLiveService:
                 bid=q_row.bid,
                 ask=q_row.ask,
                 mark=_quote_mark(q_row),
+                close=q_row.close,
                 iv=q_row.iv,
                 delta=q_row.delta,
                 gamma=q_row.gamma,
@@ -700,10 +733,10 @@ class PortfolioLiveService:
                 volume=q_row.volume,
             )
 
-        return overlaid_positions, overlaid_chains
+        return overlaid_positions, overlaid_chains, live_prior_closes, live_spot_closes
 
     async def _resolve_tick_account(
-        self, *, sequence: int, notices: list[str]
+        self, stream: _PortfolioStream, *, sequence: int, notices: list[str]
     ) -> tuple[AccountSummarySnapshot | None, bool]:
         if not self.settings.ledger.gateway_sync_enabled:
             if sequence == 1:
@@ -714,11 +747,42 @@ class PortfolioLiveService:
             account = await self.runner(self.portfolio.ledger.repo.load_account_summary)
             return account, False
 
+        now = self.clock()
+        include_daily_pnl = (
+            stream.last_pnl_fetch_at is None
+            or (now - stream.last_pnl_fetch_at).total_seconds() >= 10.0
+        )
         try:
             acct = await fetch_gateway_account_summary(
-                self.portfolio.broker_client, clock=self.clock
+                self.portfolio.broker_client,
+                clock=self.clock,
+                include_daily_pnl=include_daily_pnl,
+                sleep=self.quotes.sleep,
             )
             if acct is not None:
+                if include_daily_pnl:
+                    stream.last_pnl_fetch_at = now
+                    if (
+                        acct.daily_pnl is not None
+                        or acct.unrealized_pnl is not None
+                        or acct.realized_pnl is not None
+                    ):
+                        stream.cached_pnl = (
+                            acct.daily_pnl,
+                            acct.unrealized_pnl,
+                            acct.realized_pnl,
+                        )
+                    else:
+                        stream.cached_pnl = (None, None, None)
+                elif acct.daily_pnl is None and stream.cached_pnl != (None, None, None):
+                    c_daily, c_unrl, c_real = stream.cached_pnl
+                    acct = acct.model_copy(
+                        update={
+                            "daily_pnl": c_daily,
+                            "unrealized_pnl": c_unrl,
+                            "realized_pnl": c_real,
+                        }
+                    )
                 return acct, True
             if sequence == 1:
                 notices.append(
@@ -748,8 +812,12 @@ class PortfolioLiveService:
         if sequence == 1:
             notices.extend(stream.allocation.notices)
 
-        overlaid_positions, overlaid_chains = self._overlay_memory(stream, legs_frame)
-        account, account_live = await self._resolve_tick_account(sequence=sequence, notices=notices)
+        overlaid_positions, overlaid_chains, live_prior_closes, live_spot_closes = (
+            self._overlay_memory(stream, legs_frame)
+        )
+        account, account_live = await self._resolve_tick_account(
+            stream, sequence=sequence, notices=notices
+        )
 
         rfr = self.settings.analytics.risk_free_rate
         report = await self.runner(
@@ -757,6 +825,8 @@ class PortfolioLiveService:
                 overlaid_positions,
                 account=account,
                 cached_chains=overlaid_chains,
+                prior_closes=live_prior_closes,
+                spot_closes=live_spot_closes,
                 risk_free_rate=rfr,
                 as_of=self.clock(),
             )

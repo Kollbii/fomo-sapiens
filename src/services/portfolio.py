@@ -23,7 +23,7 @@ from src.broker.ledger_sync import (
     MAX_MARK_CONTRACTS,
     fetch_gateway_account_summary,
     fetch_gateway_positions,
-    refresh_open_option_marks,
+    refresh_open_position_quotes,
 )
 from src.core.config import Settings, get_settings
 from src.core.exceptions import (
@@ -145,6 +145,7 @@ def _build_cached_chain_input(
             bid=_finite_float(row.get("bid")),
             ask=_finite_float(row.get("ask")),
             mark=_resolve_contract_mark(row),
+            close=_finite_float(row.get("close")),
             iv=_finite_float(row.get("iv")),
             delta=_finite_float(row.get("delta")),
             gamma=_finite_float(row.get("gamma")),
@@ -231,6 +232,7 @@ class PortfolioService:
             open_report.open_positions,
             account=account,
             cached_chains=cached,
+            prior_closes=dict(self.ledger._live_prior_closes),
             risk_free_rate=self.settings.analytics.risk_free_rate,
             as_of=self.now_fn(),
         )
@@ -288,7 +290,12 @@ class PortfolioService:
                         "line(s)) before portfolio standing sync."
                     )
 
-            acct = await fetch_gateway_account_summary(self.broker_client, clock=self.now_fn)
+            acct = await fetch_gateway_account_summary(
+                self.broker_client,
+                clock=self.now_fn,
+                include_daily_pnl=True,
+                sleep=self.sleep,
+            )
             if acct is None:
                 notices.append(
                     "Gateway account summary returned no monetary fields; "
@@ -316,11 +323,14 @@ class PortfolioService:
                 }
                 if len(eligible_conids) > MAX_MARK_CONTRACTS:
                     notices.append(f"Capped live MTM refresh to {MAX_MARK_CONTRACTS} contracts.")
-                marks = await refresh_open_option_marks(
+                quotes = await refresh_open_position_quotes(
                     self.broker_client, final_positions, sleep=self.sleep
                 )
-                self.ledger._live_marks.update(marks)
-                marks_refreshed = len(marks)
+                for conid, (mark, prior_close) in quotes.items():
+                    self.ledger._live_marks[conid] = mark
+                    if prior_close is not None:
+                        self.ledger._live_prior_closes[conid] = prior_close
+                marks_refreshed = len(quotes)
         finally:
             if acquired and self._refresh_release is not None:
                 self._refresh_release()

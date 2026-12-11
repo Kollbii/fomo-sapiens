@@ -266,7 +266,13 @@ def test_open_position_view_populates_conid_and_opened_at() -> None:
     )
 
     rep = build_ledger_report(
-        execs, pos, window="ALL", view="open_mtm", include_stock_gain=True, as_of=AS_OF
+        execs,
+        pos,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
     )
     by_key = {p.position_key: p for p in rep.open_positions}
 
@@ -442,7 +448,7 @@ def test_closed_positions_not_resurrected_by_stale_flex_while_newer_gateway_kept
     )
     pos = _pos_df(
         [
-            # Stale FLEX_* rows (even with recent updated_at) must NOT resurrect closed contracts
+            # Stale FLEX_* rows (updated_at <= closing exec) must NOT resurrect closed contracts
             {
                 "conid": 710001,
                 "underlying": "NVDA",
@@ -454,7 +460,7 @@ def test_closed_positions_not_resurrected_by_stale_flex_while_newer_gateway_kept
                 "avg_cost": 3.00,
                 "mark_price": 2.00,
                 "source": "FLEX_ACTIVITY_365",
-                "updated_at": _ts(0),
+                "updated_at": _ts(3),
             },
             {
                 "conid": 4815747,
@@ -464,7 +470,7 @@ def test_closed_positions_not_resurrected_by_stale_flex_while_newer_gateway_kept
                 "avg_cost": 120.0,
                 "mark_price": 135.0,
                 "source": "FLEX_ACTIVITY_365",
-                "updated_at": _ts(0),
+                "updated_at": _ts(3),
             },
             # Stale GATEWAY_LIVE rows with updated_at <= latest_exec_at must NOT resurrect
             {
@@ -518,7 +524,13 @@ def test_closed_positions_not_resurrected_by_stale_flex_while_newer_gateway_kept
     )
 
     rep_with_stk = build_ledger_report(
-        execs, pos, window="ALL", view="open_mtm", include_stock_gain=True, as_of=AS_OF
+        execs,
+        pos,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
     )
     by_key = {p.position_key: p for p in rep_with_stk.open_positions}
     assert set(by_key) == {"OPT:AVGO:20261218:170:P", "STK:AVGO"}
@@ -754,7 +766,13 @@ def test_gateway_snapshot_suppresses_absent_older_lots_and_reconciles_resized_po
     )
 
     rep = build_ledger_report(
-        execs, pos, window="ALL", view="open_mtm", include_stock_gain=True, as_of=AS_OF
+        execs,
+        pos,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
     )
     by_key = {p.position_key: p for p in rep.open_positions}
 
@@ -948,7 +966,13 @@ def test_stale_gateway_snapshot_does_not_revert_later_partial_close() -> None:
     )
 
     rep = build_ledger_report(
-        execs, pos, window="ALL", view="open_mtm", include_stock_gain=True, as_of=AS_OF
+        execs,
+        pos,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
     )
     by_key = {p.position_key: p for p in rep.open_positions}
 
@@ -1066,6 +1090,7 @@ def test_open_position_dte_and_profit_captured_lot_and_unmatched() -> None:
         window="ALL",
         view="open_mtm",
         include_stock_gain=True,
+        include_standalone_open_stocks=True,
         live_marks={9001: 1.60, 9002: 2.50, 9003: 110.0},
         as_of=AS_OF,
     )
@@ -1090,3 +1115,200 @@ def test_open_position_dte_and_profit_captured_lot_and_unmatched() -> None:
     orcl_stk = by_key["STK:ORCL"]
     assert orcl_stk.dte is None
     assert orcl_stk.profit_captured_pct == -5.0
+
+
+def test_flex_snapshot_reconciliation_and_option_linked_open_stock_scope() -> None:
+    """Newer FLEX_* snapshots reconcile FIFO + pre-ledger; Open MTM filters standalone stocks."""
+    execs = _exec_df(
+        [
+            # CRDO: bought/sold 5 shs (FIFO net=0), yet 30 pre-ledger shs remain in FLEX snapshot
+            {
+                "exec_id": "flex-crdo-buy",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 5.0,
+                "price": 120.0,
+                "open_close": "O",
+                "executed_at": _ts(10),
+            },
+            {
+                "exec_id": "flex-crdo-sell",
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "side": "SLD",
+                "quantity": 5.0,
+                "price": 140.0,
+                "open_close": "C",
+                "executed_at": _ts(5),
+            },
+            # AVGO: FIFO bought 20 shs @ $150, newer FLEX snapshot shows 50 shs @ $142 avg
+            {
+                "exec_id": "flex-avgo-buy",
+                "underlying": "AVGO",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 20.0,
+                "price": 150.0,
+                "open_close": "O",
+                "executed_at": _ts(8),
+            },
+            # PLTR: Covered Call (-1C) + 100 pre-ledger shares in FLEX snapshot
+            {
+                "exec_id": "flex-pltr-cc",
+                "underlying": "PLTR",
+                "expiry": "20261218",
+                "strike": 55.0,
+                "right": "C",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 2.50,
+                "open_close": "O",
+                "executed_at": _ts(6),
+            },
+            # MSFT: Short put assigned 100 shs (option-linked open stock lot)
+            {
+                "exec_id": "flex-msft-sp",
+                "underlying": "MSFT",
+                "expiry": "20261106",
+                "strike": 400.0,
+                "right": "P",
+                "side": "SLD",
+                "quantity": 1.0,
+                "price": 4.00,
+                "open_close": "O",
+                "executed_at": _ts(20),
+            },
+            {
+                "exec_id": "flex-msft-sp-asg",
+                "underlying": "MSFT",
+                "expiry": "20261106",
+                "strike": 400.0,
+                "right": "P",
+                "side": "BOT",
+                "quantity": 1.0,
+                "price": 0.0,
+                "open_close": "C",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(7),
+            },
+            {
+                "exec_id": "flex-msft-stk-asg",
+                "underlying": "MSFT",
+                "asset_class": "STK",
+                "side": "BOT",
+                "quantity": 100.0,
+                "price": 400.0,
+                "open_close": "O",
+                "event_code": "ASSIGNED",
+                "executed_at": _ts(7),
+            },
+        ]
+    )
+    pos = _pos_df(
+        [
+            {
+                "conid": 541265127,
+                "underlying": "CRDO",
+                "asset_class": "STK",
+                "position": 30.0,
+                "avg_cost": 110.0,
+                "mark_price": 150.0,
+                "source": "FLEX_ACTIVITY_365",
+                "updated_at": _ts(1),
+            },
+            {
+                "conid": 313130367,
+                "underlying": "AVGO",
+                "asset_class": "STK",
+                "position": 50.0,
+                "avg_cost": 142.0,
+                "mark_price": 170.0,
+                "source": "FLEX_ACTIVITY_365",
+                "updated_at": _ts(1),
+            },
+            {
+                "conid": 459209963,
+                "underlying": "PLTR",
+                "asset_class": "STK",
+                "position": 100.0,
+                "avg_cost": 35.0,
+                "mark_price": 50.0,
+                "source": "FLEX_ACTIVITY_365",
+                "updated_at": _ts(1),
+            },
+            {
+                "conid": 272093,
+                "underlying": "MSFT",
+                "asset_class": "STK",
+                "position": 100.0,
+                "avg_cost": 400.0,
+                "mark_price": 410.0,
+                "source": "FLEX_ACTIVITY_365",
+                "updated_at": _ts(1),
+            },
+            # Position-only Covered Call (no executions for TSLA) still links 100 shs to CC
+            {
+                "conid": 76792991,
+                "underlying": "TSLA",
+                "asset_class": "STK",
+                "position": 100.0,
+                "avg_cost": 250.0,
+                "mark_price": 260.0,
+                "source": "FLEX_ACTIVITY_365",
+                "updated_at": _ts(1),
+            },
+            {
+                "conid": 76792992,
+                "underlying": "TSLA",
+                "asset_class": "OPT",
+                "expiry": "20261218",
+                "strike": 270.0,
+                "right": "C",
+                "position": -1.0,
+                "avg_cost": 8.0,
+                "mark_price": 6.5,
+                "source": "FLEX_ACTIVITY_365",
+                "updated_at": _ts(1),
+            },
+        ]
+    )
+
+    # Full Account Standing scope sees all 5 stocks + PLTR/TSLA CC options
+    rep_full = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=True,
+        as_of=AS_OF,
+    )
+    by_full = {p.position_key: p for p in rep_full.open_positions}
+    assert by_full["STK:CRDO"].quantity == pytest.approx(30.0)
+    assert by_full["STK:CRDO"].avg_cost_price == pytest.approx(110.0)
+    assert by_full["STK:CRDO"].strategy_type == "STOCK_LOT"
+    assert by_full["STK:AVGO"].quantity == pytest.approx(50.0)
+    assert by_full["STK:AVGO"].avg_cost_price == pytest.approx(142.0)
+    assert by_full["STK:PLTR"].strategy_type == "COVERED_CALL"
+    assert by_full["STK:MSFT"].strategy_type == "SHORT_PUT"
+    assert by_full["STK:TSLA"].strategy_type == "COVERED_CALL"
+
+    # Trade Ledger Open MTM scope includes ONLY option-linked stocks (PLTR CC, MSFT asg, TSLA CC)
+    rep_ledger = build_ledger_report(
+        execs,
+        pos,
+        window="ALL",
+        view="open_mtm",
+        include_stock_gain=True,
+        include_standalone_open_stocks=False,
+        as_of=AS_OF,
+    )
+    by_ledger = {p.position_key: p for p in rep_ledger.open_positions}
+    assert set(by_ledger) == {
+        "OPT:PLTR:20261218:55:C",
+        "STK:PLTR",
+        "STK:MSFT",
+        "OPT:TSLA:20261218:270:C",
+        "STK:TSLA",
+    }

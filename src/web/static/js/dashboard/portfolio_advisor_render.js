@@ -7,14 +7,75 @@ import {
   fmtPct,
   fmtPlainMoney,
   formatStrikeShort,
+  signedMoney,
 } from "./helpers.js";
 import {
-  fmtSignedMoney,
   fmtSignedQty,
   formatCompactExpiry,
   formatShortUtc,
   formatStrategyLabel,
 } from "./ledger_chart.js";
+
+export var PORTFOLIO_COLUMN_DEFS = [
+  { key: "underlying", label: "Underlying", align: "left", sortKey: "underlying", locked: true },
+  { key: "spot", label: "Last / Day", align: "num", sortKey: "spot", locked: false },
+  { key: "pos", label: "Pos", align: "num", sortKey: null, locked: false },
+  { key: "mkt_value", label: "Mkt Value", align: "num", sortKey: "mkt_value", locked: false },
+  { key: "day_pnl", label: "Day P&L", align: "num", sortKey: "day_pnl", locked: false },
+  { key: "unrl_pnl", label: "Unrl P&L", align: "num", sortKey: "unrl_pnl", locked: false },
+  { key: "net_liq_pct", label: "Net Liq %", align: "num", sortKey: "net_liq_pct", locked: false },
+  { key: "greeks", label: "Net \u0394 / \u0398", align: "num", sortKey: null, locked: false },
+  { key: "actions", label: "Actions", align: "left", sortKey: null, locked: false },
+];
+
+export var PORTFOLIO_DISPLAY_PRESETS = {
+  ibkr_clean: {
+    label: "IBKR Clean",
+    columns: {
+      spot: true,
+      pos: true,
+      mkt_value: true,
+      day_pnl: true,
+      unrl_pnl: true,
+      net_liq_pct: false,
+      greeks: false,
+      actions: true,
+    },
+    showBadges: true,
+    showSources: false,
+  },
+  full_quant: {
+    label: "Full Quant",
+    columns: {
+      spot: true,
+      pos: true,
+      mkt_value: true,
+      day_pnl: true,
+      unrl_pnl: true,
+      net_liq_pct: true,
+      greeks: true,
+      actions: true,
+    },
+    showBadges: true,
+    showSources: true,
+  },
+};
+
+function fmtSignedDollar(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    return "\u2014";
+  }
+  var n = Number(val);
+  if (Math.abs(n) <= 1e-6) return "$0.00";
+  return signedMoney(n);
+}
+
+function fmtSignedPct(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    return "\u2014";
+  }
+  return fmtPct(Number(val), true);
+}
 
 function numToneClass(val) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "";
@@ -22,6 +83,22 @@ function numToneClass(val) {
   if (n > 1e-6) return "portfolio-num-pos";
   if (n < -1e-6) return "portfolio-num-neg";
   return "";
+}
+
+function subToneClass(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "";
+  var n = Number(val);
+  if (n > 1e-6) return " portfolio-val-pos";
+  if (n < -1e-6) return " portfolio-val-neg";
+  return "";
+}
+
+function visiblePortfolioColumns() {
+  var cols = state.portfolioColumns || {};
+  return PORTFOLIO_COLUMN_DEFS.filter(function (col) {
+    if (col.locked) return true;
+    return cols[col.key] !== false;
+  });
 }
 
 function formatCompactMoney(val) {
@@ -79,6 +156,28 @@ export function renderPortfolioKpis(report, tickDirections) {
   if (dom.portfolioKpiNav) {
     dom.portfolioKpiNav.textContent = acct ? fmtPlainMoney(acct.net_liquidation) : "\u2014";
     applyElementTickClass(dom.portfolioKpiNav, ticks["kpi:nav"]);
+  }
+  if (dom.portfolioKpiNavDay) {
+    var dayPnl = health.total_daily_pnl;
+    var dayPct = health.total_daily_pnl_pct;
+    var dayTone = numToneClass(dayPnl);
+    dom.portfolioKpiNavDay.classList.remove("portfolio-num-pos", "portfolio-num-neg");
+    if (dayTone) dom.portfolioKpiNavDay.classList.add(dayTone);
+    if (dayPnl !== null && dayPnl !== undefined && !Number.isNaN(Number(dayPnl))) {
+      var dayPctTxt =
+        dayPct !== null && dayPct !== undefined && !Number.isNaN(Number(dayPct))
+          ? " (" + fmtSignedPct(dayPct) + ")"
+          : "";
+      dom.portfolioKpiNavDay.textContent = "Day: " + fmtSignedDollar(dayPnl) + dayPctTxt;
+      dom.portfolioKpiNavDay.title =
+        health.daily_pnl_source === "IBKR_PNL"
+          ? "Whole-account Daily P&L from IBKR Gateway (includes intraday activity)"
+          : "Open-position Daily P&L computed from prior session close";
+    } else {
+      dom.portfolioKpiNavDay.textContent = "Day: \u2014";
+      dom.portfolioKpiNavDay.title = "Sync or refresh marks with prior close to compute Daily P&L";
+    }
+    applyElementTickClass(dom.portfolioKpiNavDay, ticks["kpi:daily_pnl"]);
   }
   if (dom.portfolioKpiNavSub) {
     dom.portfolioKpiNavSub.textContent = acct
@@ -194,7 +293,7 @@ export function renderPortfolioKpis(report, tickDirections) {
     var tStr =
       health.portfolio_net_theta_daily !== null &&
       health.portfolio_net_theta_daily !== undefined
-        ? fmtSignedMoney(health.portfolio_net_theta_daily)
+        ? fmtSignedDollar(health.portfolio_net_theta_daily)
         : "\u2014";
     dom.portfolioKpiExposureSub.textContent =
       "Net \u0394$: " + dStr + " \u2022 \u0398/d: " + tStr;
@@ -324,12 +423,158 @@ export function filterPortfolioGroups(groups) {
   });
 }
 
-function renderLegRowHtml(leg, tickDirections, isOverflow) {
+function sortValForGroup(g, colKey) {
+  if (colKey === "underlying") return String(g.underlying || "");
+  if (colKey === "spot") {
+    return g.spot_change_pct !== null && g.spot_change_pct !== undefined
+      ? Number(g.spot_change_pct)
+      : g.spot_price !== null && g.spot_price !== undefined
+        ? Number(g.spot_price)
+        : null;
+  }
+  if (colKey === "mkt_value") {
+    return g.total_market_value !== null && g.total_market_value !== undefined
+      ? Number(g.total_market_value)
+      : null;
+  }
+  if (colKey === "day_pnl") {
+    return g.total_daily_pnl !== null && g.total_daily_pnl !== undefined
+      ? Number(g.total_daily_pnl)
+      : null;
+  }
+  if (colKey === "unrl_pnl") {
+    return g.total_unrealized_pnl !== null && g.total_unrealized_pnl !== undefined
+      ? Number(g.total_unrealized_pnl)
+      : null;
+  }
+  if (colKey === "net_liq_pct") {
+    return g.net_liq_pct !== null && g.net_liq_pct !== undefined ? Number(g.net_liq_pct) : null;
+  }
+  return null;
+}
+
+export function sortPortfolioGroups(groups) {
+  var list = Array.isArray(groups) ? groups.slice() : [];
+  var sortState = state.portfolioSort || { col: "mkt_value", dir: "desc" };
+  var col = sortState.col || "mkt_value";
+  var dir = sortState.dir === "asc" ? 1 : -1;
+  return list.sort(function (a, b) {
+    var va = sortValForGroup(a, col);
+    var vb = sortValForGroup(b, col);
+    if (typeof va === "string" || typeof vb === "string") {
+      return dir * String(va || "").localeCompare(String(vb || ""));
+    }
+    var aMiss = va === null || va === undefined || Number.isNaN(va);
+    var bMiss = vb === null || vb === undefined || Number.isNaN(vb);
+    if (aMiss && bMiss) {
+      return String(a.underlying || "").localeCompare(String(b.underlying || ""));
+    }
+    if (aMiss) return 1;
+    if (bMiss) return -1;
+    if (va === vb) {
+      return String(a.underlying || "").localeCompare(String(b.underlying || ""));
+    }
+    return dir * (va - vb);
+  });
+}
+
+export function renderPortfolioHoldingsHeader() {
+  if (!dom.portfolioHoldingsHead) return;
+  var cols = visiblePortfolioColumns();
+  var sortState = state.portfolioSort || { col: "mkt_value", dir: "desc" };
+  var ths = cols.map(function (col) {
+    var cls = col.align === "left" ? "text-left" : "num";
+    if (!col.sortKey) {
+      return '<th class="' + cls + '" data-col-key="' + escapeHtml(col.key) + '">' + escapeHtml(col.label) + "</th>";
+    }
+    var isSorted = sortState.col === col.sortKey;
+    var ariaSort = isSorted ? (sortState.dir === "asc" ? "ascending" : "descending") : "none";
+    var ind = isSorted ? (sortState.dir === "asc" ? "\u25B2" : "\u25BC") : "\u21C5";
+    return (
+      '<th class="' +
+      cls +
+      '" data-col-key="' +
+      escapeHtml(col.key) +
+      '" aria-sort="' +
+      ariaSort +
+      '">' +
+      '<button type="button" class="portfolio-sort-btn" data-portfolio-sort="' +
+      escapeHtml(col.sortKey) +
+      '">' +
+      "<span>" +
+      escapeHtml(col.label) +
+      "</span>" +
+      '<span class="portfolio-sort-ind" aria-hidden="true">' +
+      ind +
+      "</span>" +
+      "</button>" +
+      "</th>"
+    );
+  });
+  dom.portfolioHoldingsHead.innerHTML = "<tr>" + ths.join("") + "</tr>";
+}
+
+function renderDualMoneyPctCell(dollarVal, pctVal, extraCls) {
+  var tone = numToneClass(dollarVal);
+  var subTone = subToneClass(pctVal !== null && pctVal !== undefined ? pctVal : dollarVal);
+  var primaryStr = fmtSignedDollar(dollarVal);
+  var subStr = pctVal !== null && pctVal !== undefined ? fmtSignedPct(pctVal) : "";
+  var tdCls = "num" + (tone ? " " + tone : "") + (extraCls || "");
+  return (
+    '<td class="' +
+    tdCls +
+    '">' +
+    '<div class="portfolio-cell-stack">' +
+    '<span class="portfolio-cell-primary">' +
+    escapeHtml(primaryStr) +
+    "</span>" +
+    (subStr
+      ? '<span class="portfolio-cell-sub' + subTone + '">' + escapeHtml(subStr) + "</span>"
+      : "") +
+    "</div>" +
+    "</td>"
+  );
+}
+
+function renderDualSpotCell(price, chg, chgPct, sourceLabel, extraCls) {
+  var priceStr =
+    price !== null && price !== undefined ? fmtPlainMoney(price) : "\u2014";
+  var hasChg = chg !== null && chg !== undefined && !Number.isNaN(Number(chg));
+  var hasPct = chgPct !== null && chgPct !== undefined && !Number.isNaN(Number(chgPct));
+  var chgStr = "";
+  if (hasChg && hasPct) {
+    chgStr = fmtSignedDollar(chg) + " (" + fmtSignedPct(chgPct) + ")";
+  } else if (hasPct) {
+    chgStr = fmtSignedPct(chgPct);
+  } else if (hasChg) {
+    chgStr = fmtSignedDollar(chg);
+  }
+  var chgTone = subToneClass(hasChg ? chg : chgPct);
+  return (
+    '<td class="num' +
+    (extraCls || "") +
+    '">' +
+    '<div class="portfolio-cell-stack">' +
+    '<span class="portfolio-cell-primary">' +
+    escapeHtml(priceStr) +
+    "</span>" +
+    (chgStr
+      ? '<span class="portfolio-cell-sub' + chgTone + '">' + escapeHtml(chgStr) + "</span>"
+      : "") +
+    (state.portfolioShowSources && sourceLabel
+      ? '<span class="portfolio-cell-sub">' + escapeHtml(sourceLabel) + "</span>"
+      : "") +
+    "</div>" +
+    "</td>"
+  );
+}
+
+function renderLegRowHtml(leg, cols, tickDirections, isOverflow) {
   var isOpt = leg.asset_class === "OPT";
   var isFocused = state.portfolioFocusLegKey && state.portfolioFocusLegKey === leg.position_key;
   var legTickCls = tickCellClass(tickDirections, "leg:" + leg.position_key);
   var dteText =
-    isOpt && leg.dte !== null && leg.dte !== undefined ? String(leg.dte) + "d" : "\u2014";
+    isOpt && leg.dte !== null && leg.dte !== undefined ? String(leg.dte) + "d" : "STK";
   var dteCls =
     isOpt && leg.dte !== null && leg.dte !== undefined
       ? leg.dte <= 7
@@ -340,7 +585,7 @@ function renderLegRowHtml(leg, tickDirections, isOverflow) {
       : "";
 
   var monPill = "";
-  if (isOpt && leg.moneyness) {
+  if (state.portfolioShowBadges && isOpt && leg.moneyness) {
     var monMod =
       leg.moneyness === "ITM"
         ? "portfolio-pill--itm"
@@ -383,86 +628,120 @@ function renderLegRowHtml(leg, tickDirections, isOverflow) {
     ? "\u0394 " +
       fmtNum(leg.position_delta_shares, 1) +
       " / \u0398 " +
-      fmtSignedMoney(leg.position_theta_daily)
+      fmtSignedDollar(leg.position_theta_daily)
     : "\u0394 " + fmtSignedQty(leg.quantity);
 
+  var cells = [];
+  for (var i = 0; i < cols.length; i++) {
+    var key = cols[i].key;
+    if (key === "underlying") {
+      cells.push(
+        '<td class="text-left portfolio-leg-indent">' +
+          "<strong>" +
+          escapeHtml(leg.symbol) +
+          "</strong> " +
+          monPill +
+          (state.portfolioShowSources && isOverflow
+            ? ' <span class="portfolio-pill">CACHED</span>'
+            : "") +
+          '<span class="portfolio-subnote">' +
+          escapeHtml(descLine + " \u2022 " + valBreakdown) +
+          "</span>" +
+          "</td>"
+      );
+    } else if (key === "spot") {
+      cells.push(
+        renderDualSpotCell(
+          leg.mark_price,
+          leg.daily_change,
+          leg.daily_change_pct,
+          leg.mark_source || "NONE",
+          legTickCls
+        )
+      );
+    } else if (key === "pos") {
+      cells.push(
+        '<td class="num ' +
+          numToneClass(leg.quantity) +
+          '">' +
+          '<div class="portfolio-cell-stack">' +
+          '<span class="portfolio-cell-primary">' +
+          escapeHtml(fmtSignedQty(leg.quantity)) +
+          "</span>" +
+          '<span class="portfolio-cell-sub ' +
+          dteCls +
+          '">' +
+          escapeHtml(dteText) +
+          "</span>" +
+          "</div>" +
+          "</td>"
+      );
+    } else if (key === "mkt_value") {
+      cells.push(
+        '<td class="num">' +
+          escapeHtml(
+            leg.market_value !== null && leg.market_value !== undefined
+              ? fmtPlainMoney(leg.market_value)
+              : "\u2014"
+          ) +
+          "</td>"
+      );
+    } else if (key === "day_pnl") {
+      cells.push(renderDualMoneyPctCell(leg.daily_pnl, leg.daily_pnl_pct, legTickCls));
+    } else if (key === "unrl_pnl") {
+      cells.push(
+        renderDualMoneyPctCell(leg.unrealized_pnl_ex_fee, leg.unrealized_pnl_pct, legTickCls)
+      );
+    } else if (key === "net_liq_pct") {
+      cells.push(
+        '<td class="num">' +
+          escapeHtml(
+            leg.net_liq_pct !== null && leg.net_liq_pct !== undefined
+              ? fmtNum(leg.net_liq_pct, 1) + "%"
+              : "\u2014"
+          ) +
+          "</td>"
+      );
+    } else if (key === "greeks") {
+      cells.push(
+        '<td class="num">' +
+          escapeHtml(greekTxt) +
+          (state.portfolioShowSources
+            ? '<span class="portfolio-subnote">' +
+              escapeHtml(leg.greeks_source || "NONE") +
+              "</span>"
+            : "") +
+          "</td>"
+      );
+    } else if (key === "actions") {
+      cells.push(
+        '<td class="text-left">' +
+          '<div class="portfolio-row-actions">' +
+          '<button type="button" class="btn btn-xs" data-portfolio-ask-underlying="' +
+          escapeHtml(leg.underlying) +
+          '" data-portfolio-ask-leg="' +
+          escapeHtml(leg.position_key) +
+          '">Ask AI</button>' +
+          "</div>" +
+          "</td>"
+      );
+    }
+  }
+
   return (
-    '<tr class="portfolio-leg-row' +
-    (isFocused ? " is-focused" : "") +
-    '">' +
-    '<td class="text-left portfolio-leg-indent">' +
-    "<strong>" +
-    escapeHtml(leg.symbol) +
-    "</strong> " +
-    monPill +
-    (isOverflow ? ' <span class="portfolio-pill">CACHED</span>' : "") +
-    '<span class="portfolio-subnote">' +
-    escapeHtml(descLine + " \u2022 " + valBreakdown) +
-    "</span>" +
-    "</td>" +
-    '<td class="num' +
-    legTickCls +
-    '">' +
-    escapeHtml(
-      leg.mark_price !== null && leg.mark_price !== undefined
-        ? fmtPlainMoney(leg.mark_price)
-        : "\u2014"
-    ) +
-    '<span class="portfolio-subnote">' +
-    escapeHtml(leg.mark_source || "NONE") +
-    "</span>" +
-    "</td>" +
-    '<td class="num ' +
-    numToneClass(leg.quantity) +
-    '">' +
-    escapeHtml(fmtSignedQty(leg.quantity)) +
-    "</td>" +
-    '<td class="num ' +
-    dteCls +
-    '">' +
-    escapeHtml(dteText) +
-    "</td>" +
-    '<td class="num">' +
-    escapeHtml(
-      leg.market_value !== null && leg.market_value !== undefined
-        ? fmtPlainMoney(leg.market_value)
-        : "\u2014"
-    ) +
-    "</td>" +
-    '<td class="num">' +
-    escapeHtml(
-      leg.net_liq_pct !== null && leg.net_liq_pct !== undefined
-        ? fmtNum(leg.net_liq_pct, 1) + "%"
-        : "\u2014"
-    ) +
-    "</td>" +
-    '<td class="num ' +
-    numToneClass(leg.unrealized_pnl_ex_fee) +
-    legTickCls +
-    '">' +
-    escapeHtml(fmtSignedMoney(leg.unrealized_pnl_ex_fee)) +
-    "</td>" +
-    '<td class="num">' +
-    escapeHtml(greekTxt) +
-    '<span class="portfolio-subnote">' +
-    escapeHtml(leg.greeks_source || "NONE") +
-    "</span>" +
-    "</td>" +
-    '<td class="text-left">' +
-    '<div class="portfolio-row-actions">' +
-    '<button type="button" class="btn btn-xs" data-portfolio-ask-underlying="' +
-    escapeHtml(leg.underlying) +
-    '" data-portfolio-ask-leg="' +
-    escapeHtml(leg.position_key) +
-    '">Ask AI</button>' +
-    "</div>" +
-    "</td>" +
-    "</tr>"
+    '<tr class="portfolio-leg-row' + (isFocused ? " is-focused" : "") + '">' + cells.join("") + "</tr>"
   );
 }
 
 export function renderPortfolioHoldingsTable(report, gatewayEnabled, options) {
+  if (dom.portfolioHoldingsTable) {
+    dom.portfolioHoldingsTable.setAttribute("data-density", state.portfolioDensity || "standard");
+  }
+  renderPortfolioHoldingsHeader();
   if (!dom.portfolioHoldingsBody) return;
+
+  var cols = visiblePortfolioColumns();
+  var colSpan = Math.max(1, cols.length);
   var opts = options || {};
   var tickDirections = opts.tickDirections || state.portfolioTickDirections || {};
   var overflowList = opts.overflowKeys || state.portfolioOverflowKeys || [];
@@ -478,17 +757,23 @@ export function renderPortfolioHoldingsTable(report, gatewayEnabled, options) {
 
   if (!report || !Array.isArray(report.groups) || !report.groups.length) {
     var hint = gatewayEnabled
-      ? "No open positions found. Click <strong>Sync Account & Positions</strong> or import a Flex XML/CSV in Trade Ledger."
+      ? "No open positions found. Click <strong>Sync Account &amp; Positions</strong> or import a Flex XML/CSV in Trade Ledger."
       : "No open positions cached. Import a Flex XML/CSV in Trade Ledger or enable <code>ENABLE_GATEWAY_LEDGER_SYNC=true</code> to sync live standing.";
     dom.portfolioHoldingsBody.innerHTML =
-      '<tr><td colspan="9" class="portfolio-table-empty">' + hint + "</td></tr>";
+      '<tr><td colspan="' +
+      colSpan +
+      '" class="portfolio-table-empty">' +
+      hint +
+      "</td></tr>";
     return;
   }
 
-  var visible = filterPortfolioGroups(report.groups);
+  var visible = sortPortfolioGroups(filterPortfolioGroups(report.groups));
   if (!visible.length) {
     dom.portfolioHoldingsBody.innerHTML =
-      '<tr><td colspan="9" class="portfolio-table-empty">No open holdings match the active search or filter.</td></tr>';
+      '<tr><td colspan="' +
+      colSpan +
+      '" class="portfolio-table-empty">No open holdings match the active search or filter.</td></tr>';
     return;
   }
 
@@ -501,13 +786,15 @@ export function renderPortfolioHoldingsTable(report, gatewayEnabled, options) {
       state.portfolioFocusUnderlying === String(g.underlying || "").toUpperCase();
 
     var tagsHtml = "";
-    if (g.has_itm_short_option) {
-      tagsHtml += '<span class="portfolio-pill portfolio-pill--itm">ITM Short</span>';
+    if (state.portfolioShowBadges) {
+      if (g.has_itm_short_option) {
+        tagsHtml += '<span class="portfolio-pill portfolio-pill--itm">ITM</span>';
+      }
+      if (g.has_near_dte_option) {
+        tagsHtml += '<span class="portfolio-pill portfolio-pill--warn">\u226414d</span>';
+      }
     }
-    if (g.has_near_dte_option) {
-      tagsHtml += '<span class="portfolio-pill portfolio-pill--warn">\u226414d</span>';
-    }
-    if (g.has_cached_chain) {
+    if (state.portfolioShowSources && g.has_cached_chain) {
       tagsHtml += '<span class="portfolio-pill portfolio-pill--chain">Chain</span>';
     }
 
@@ -517,8 +804,143 @@ export function renderPortfolioHoldingsTable(report, gatewayEnabled, options) {
         : "\u0394 \u2014";
     var thetaTxt =
       g.net_theta_daily !== null && g.net_theta_daily !== undefined
-        ? "\u0398 " + fmtSignedMoney(g.net_theta_daily)
+        ? "\u0398 " + fmtSignedDollar(g.net_theta_daily)
         : "\u0398 \u2014";
+
+    var hasShs = Math.abs(Number(g.stock_shares || 0)) > 1e-6;
+    var hasOpt = Math.abs(Number(g.option_contracts_net || 0)) > 1e-6;
+    var spotTick = tickCellClass(tickDirections, "spot:" + g.underlying);
+
+    var rowCells = [];
+    for (var c = 0; c < cols.length; c++) {
+      var colKey = cols[c].key;
+      if (colKey === "underlying") {
+        rowCells.push(
+          '<td class="text-left">' +
+            '<div class="portfolio-ticker-cell">' +
+            '<button type="button" class="portfolio-expand-btn" data-portfolio-group-toggle="' +
+            escapeHtml(g.underlying) +
+            '" aria-expanded="' +
+            (expanded ? "true" : "false") +
+            '" aria-label="Toggle ' +
+            escapeHtml(g.underlying) +
+            ' legs">' +
+            (expanded ? "\u25BE" : "\u25B8") +
+            "</button>" +
+            "<strong>" +
+            escapeHtml(g.underlying) +
+            "</strong>" +
+            (tagsHtml ? '<div class="portfolio-tag-row">' + tagsHtml + "</div>" : "") +
+            "</div>" +
+            '<span class="portfolio-subnote">' +
+            escapeHtml(
+              (g.legs ? g.legs.length : 0) +
+                " leg(s)" +
+                (g.nearest_dte !== null && g.nearest_dte !== undefined
+                  ? " \u2022 " + g.nearest_dte + "d"
+                  : "")
+            ) +
+            "</span>" +
+            "</td>"
+        );
+      } else if (colKey === "spot") {
+        rowCells.push(
+          renderDualSpotCell(
+            g.spot_price,
+            g.spot_change,
+            g.spot_change_pct,
+            g.spot_source || "NONE",
+            spotTick
+          )
+        );
+      } else if (colKey === "pos") {
+        var posPrimary = hasShs
+          ? fmtSignedQty(g.stock_shares) + " shs"
+          : hasOpt
+            ? fmtSignedQty(g.option_contracts_net) + " opt"
+            : "\u2014";
+        var posSub = hasShs && hasOpt ? fmtSignedQty(g.option_contracts_net) + " opt" : "";
+        var posTone = numToneClass(hasShs ? g.stock_shares : g.option_contracts_net);
+        rowCells.push(
+          '<td class="num ' +
+            posTone +
+            '">' +
+            '<div class="portfolio-cell-stack">' +
+            '<span class="portfolio-cell-primary">' +
+            escapeHtml(posPrimary) +
+            "</span>" +
+            (posSub
+              ? '<span class="portfolio-cell-sub' +
+                subToneClass(g.option_contracts_net) +
+                '">' +
+                escapeHtml(posSub) +
+                "</span>"
+              : "") +
+            "</div>" +
+            "</td>"
+        );
+      } else if (colKey === "mkt_value") {
+        rowCells.push(
+          '<td class="num' +
+            spotTick +
+            '">' +
+            escapeHtml(
+              g.total_market_value !== null && g.total_market_value !== undefined
+                ? fmtPlainMoney(g.total_market_value)
+                : "\u2014"
+            ) +
+            "</td>"
+        );
+      } else if (colKey === "day_pnl") {
+        rowCells.push(renderDualMoneyPctCell(g.total_daily_pnl, g.total_daily_pnl_pct, spotTick));
+      } else if (colKey === "unrl_pnl") {
+        rowCells.push(
+          renderDualMoneyPctCell(g.total_unrealized_pnl, g.total_unrealized_pnl_pct, spotTick)
+        );
+      } else if (colKey === "net_liq_pct") {
+        rowCells.push(
+          '<td class="num' +
+            spotTick +
+            '">' +
+            escapeHtml(
+              g.net_liq_pct !== null && g.net_liq_pct !== undefined
+                ? fmtNum(g.net_liq_pct, 1) + "%"
+                : "\u2014"
+            ) +
+            "</td>"
+        );
+      } else if (colKey === "greeks") {
+        rowCells.push(
+          '<td class="num' +
+            spotTick +
+            '">' +
+            '<div class="portfolio-cell-stack">' +
+            '<span class="portfolio-cell-primary">' +
+            escapeHtml(deltaTxt) +
+            "</span>" +
+            '<span class="portfolio-cell-sub">' +
+            escapeHtml(thetaTxt) +
+            "</span>" +
+            "</div>" +
+            "</td>"
+        );
+      } else if (colKey === "actions") {
+        rowCells.push(
+          '<td class="text-left">' +
+            '<div class="portfolio-row-actions">' +
+            '<button type="button" class="btn btn-xs" data-portfolio-ask-underlying="' +
+            escapeHtml(g.underlying) +
+            '">Ask AI</button>' +
+            '<button type="button" class="btn btn-xs" data-portfolio-desk-ticker="' +
+            escapeHtml(g.underlying) +
+            '" title="Open ' +
+            escapeHtml(g.underlying) +
+            ' in Ticker Desk">Desk</button>' +
+            "</div>" +
+            "</td>"
+        );
+      }
+    }
 
     html +=
       '<tr class="portfolio-group-row' +
@@ -527,111 +949,18 @@ export function renderPortfolioHoldingsTable(report, gatewayEnabled, options) {
       '" data-portfolio-group-row="' +
       escapeHtml(g.underlying) +
       '">' +
-      '<td class="text-left">' +
-      '<div class="portfolio-ticker-cell">' +
-      '<button type="button" class="portfolio-expand-btn" data-portfolio-group-toggle="' +
-      escapeHtml(g.underlying) +
-      '" aria-expanded="' +
-      (expanded ? "true" : "false") +
-      '" aria-label="Toggle ' +
-      escapeHtml(g.underlying) +
-      ' legs">' +
-      (expanded ? "\u25BE" : "\u25B8") +
-      "</button>" +
-      "<strong>" +
-      escapeHtml(g.underlying) +
-      "</strong>" +
-      '<div class="portfolio-tag-row">' +
-      tagsHtml +
-      "</div>" +
-      "</div>" +
-      '<span class="portfolio-subnote">' +
-      escapeHtml(
-        (g.legs ? g.legs.length : 0) +
-          " leg(s)" +
-          (g.nearest_dte !== null && g.nearest_dte !== undefined
-            ? " \u2022 Nearest " + g.nearest_dte + "d"
-            : "")
-      ) +
-      "</span>" +
-      "</td>" +
-      '<td class="num' +
-      tickCellClass(tickDirections, "spot:" + g.underlying) +
-      '">' +
-      escapeHtml(
-        g.spot_price !== null && g.spot_price !== undefined
-          ? fmtPlainMoney(g.spot_price)
-          : "\u2014"
-      ) +
-      '<span class="portfolio-subnote">' +
-      escapeHtml(g.spot_source || "NONE") +
-      "</span>" +
-      "</td>" +
-      '<td class="num ' +
-      numToneClass(g.stock_shares) +
-      '">' +
-      escapeHtml(
-        Math.abs(Number(g.stock_shares || 0)) > 1e-6 ? fmtSignedQty(g.stock_shares) : "\u2014"
-      ) +
-      "</td>" +
-      '<td class="num ' +
-      numToneClass(g.option_contracts_net) +
-      '">' +
-      escapeHtml(
-        Math.abs(Number(g.option_contracts_net || 0)) > 1e-6
-          ? fmtSignedQty(g.option_contracts_net)
-          : "\u2014"
-      ) +
-      "</td>" +
-      '<td class="num' +
-      tickCellClass(tickDirections, "spot:" + g.underlying) +
-      '">' +
-      escapeHtml(
-        g.total_market_value !== null && g.total_market_value !== undefined
-          ? fmtPlainMoney(g.total_market_value)
-          : "\u2014"
-      ) +
-      "</td>" +
-      '<td class="num' +
-      tickCellClass(tickDirections, "spot:" + g.underlying) +
-      '">' +
-      escapeHtml(
-        g.net_liq_pct !== null && g.net_liq_pct !== undefined
-          ? fmtNum(g.net_liq_pct, 1) + "%"
-          : "\u2014"
-      ) +
-      "</td>" +
-      '<td class="num ' +
-      numToneClass(g.total_unrealized_pnl) +
-      '">' +
-      escapeHtml(fmtSignedMoney(g.total_unrealized_pnl)) +
-      "</td>" +
-      '<td class="num' +
-      tickCellClass(tickDirections, "spot:" + g.underlying) +
-      '">' +
-      escapeHtml(deltaTxt) +
-      '<span class="portfolio-subnote">' +
-      escapeHtml(thetaTxt) +
-      "</span>" +
-      "</td>" +
-      '<td class="text-left">' +
-      '<div class="portfolio-row-actions">' +
-      '<button type="button" class="btn btn-xs" data-portfolio-ask-underlying="' +
-      escapeHtml(g.underlying) +
-      '">Ask AI</button>' +
-      '<button type="button" class="btn btn-xs" data-portfolio-desk-ticker="' +
-      escapeHtml(g.underlying) +
-      '" title="Open ' +
-      escapeHtml(g.underlying) +
-      ' in Ticker Desk">Desk</button>' +
-      "</div>" +
-      "</td>" +
+      rowCells.join("") +
       "</tr>";
 
     if (expanded && Array.isArray(g.legs)) {
       for (var j = 0; j < g.legs.length; j++) {
         var legItem = g.legs[j];
-        html += renderLegRowHtml(legItem, tickDirections, Boolean(overflowSet[legItem.position_key]));
+        html += renderLegRowHtml(
+          legItem,
+          cols,
+          tickDirections,
+          Boolean(overflowSet[legItem.position_key])
+        );
       }
     }
   }

@@ -12,7 +12,7 @@ from src.analytics.ledger.classifier import (
     NormalizedPosition,
     classify_option_legs,
 )
-from src.analytics.ledger.extract import _EPS, _finite_float
+from src.analytics.ledger.extract import _EPS, _finite_float, _parse_utc_dt
 from src.analytics.ledger.models import LedgerOpenPositionView, LedgerStrategyType, MarkSource
 from src.analytics.ledger.rolls import CampaignRecord, OptLot, StkLot
 from src.core.time_utils import opt_str as _opt_str
@@ -32,7 +32,40 @@ def _stk_pos_key(underlying: str) -> _StkPosKey:
     return (underlying, "STK", None, None, None)
 
 
-def _reconcile_gateway_position(
+def _ts_ge(a: str, b: str) -> bool:
+    if not a:
+        return False
+    if not b:
+        return True
+    try:
+        return _parse_utc_dt(a) >= _parse_utc_dt(b)
+    except ValueError:
+        return a >= b
+
+
+def _ts_gt(a: str, b: str) -> bool:
+    if not a:
+        return False
+    if not b:
+        return True
+    try:
+        return _parse_utc_dt(a) > _parse_utc_dt(b)
+    except ValueError:
+        return a > b
+
+
+def _ts_lt(a: str, b: str) -> bool:
+    if not b:
+        return False
+    if not a:
+        return True
+    try:
+        return _parse_utc_dt(a) < _parse_utc_dt(b)
+    except ValueError:
+        return a < b
+
+
+def _reconcile_position_snapshot(
     *,
     pos_row: NormalizedPosition | None,
     latest_lot_at: str,
@@ -42,25 +75,34 @@ def _reconcile_gateway_position(
     fees: float,
     multiplier: int,
 ) -> tuple[float, float, float, float]:
-    """Reconcile FIFO lot quantity/cost basis against a newer `GATEWAY_LIVE` snapshot."""
+    """Reconcile FIFO lot quantity/cost basis against a broker position snapshot."""
     if (
         pos_row is None
-        or pos_row.source != "GATEWAY_LIVE"
-        or pos_row.updated_at < latest_lot_at
+        or not pos_row.updated_at
+        or not _ts_ge(pos_row.updated_at, latest_lot_at)
         or abs(pos_row.position - net_qty) <= _EPS
     ):
         return net_qty, cost_basis, avg_cost_price, fees
-    if pos_row.position * net_qty > 0 and abs(pos_row.position) <= abs(net_qty):
+    reconciled_qty = pos_row.position
+    same_dir_scale_down = pos_row.position * net_qty > 0 and abs(pos_row.position) <= abs(net_qty)
+    if same_dir_scale_down and pos_row.avg_cost <= _EPS:
         scale = pos_row.position / net_qty
         reconciled_cost = cost_basis * scale
         reconciled_fees = fees * scale
-        reconciled_qty = pos_row.position
         reconciled_avg = (
             abs(reconciled_cost) / (abs(reconciled_qty) * multiplier) if multiplier > 0 else 0.0
         )
         return reconciled_qty, reconciled_cost, reconciled_avg, reconciled_fees
-    reconciled_qty = pos_row.position
-    reconciled_avg = pos_row.avg_cost if pos_row.avg_cost > 0 else avg_cost_price
+    if pos_row.avg_cost > _EPS:
+        reconciled_avg = pos_row.avg_cost
+        reconciled_cost = reconciled_qty * reconciled_avg * multiplier
+        reconciled_fees = (
+            fees * min(1.0, abs(pos_row.position / net_qty))
+            if pos_row.position * net_qty > 0 and abs(net_qty) > _EPS
+            else fees
+        )
+        return reconciled_qty, reconciled_cost, reconciled_avg, reconciled_fees
+    reconciled_avg = avg_cost_price
     reconciled_cost = reconciled_qty * reconciled_avg * multiplier
     return reconciled_qty, reconciled_cost, reconciled_avg, fees
 
@@ -69,10 +111,10 @@ def _should_skip_unmatched_position(
     pos_row: NormalizedPosition,
     latest_exec_ts: str | None,
 ) -> bool:
-    """Skip unmatched position rows already seen in executions unless a newer Gateway row exists."""
-    if latest_exec_ts is None:
+    """Skip unmatched position rows already seen in executions unless a newer snapshot exists."""
+    if not latest_exec_ts:
         return False
-    return not (pos_row.source == "GATEWAY_LIVE" and pos_row.updated_at > latest_exec_ts)
+    return not (bool(pos_row.updated_at) and _ts_gt(pos_row.updated_at, latest_exec_ts))
 
 
 def _resolve_mark(
@@ -151,7 +193,11 @@ def _append_open_opt_lot_views(
             latest_lot_opened_at,
             latest_opt_exec_at.get(key, "") if latest_opt_exec_at else "",
         )
-        if pos_row is None and gw_opt_snapshot_ts and latest_opt_activity_at < gw_opt_snapshot_ts:
+        if (
+            pos_row is None
+            and gw_opt_snapshot_ts
+            and _ts_lt(latest_opt_activity_at, gw_opt_snapshot_ts)
+        ):
             continue
         first = lots[0]
         mult = first.multiplier
@@ -166,7 +212,7 @@ def _append_open_opt_lot_views(
         avg_cost_price = abs(cost_basis) / (abs(net_qty) * mult) if mult > 0 else 0.0
         fees = sum(lot.open_fee_remaining for lot in lots)
         raw_net_qty = net_qty
-        net_qty, cost_basis, avg_cost_price, fees = _reconcile_gateway_position(
+        net_qty, cost_basis, avg_cost_price, fees = _reconcile_position_snapshot(
             pos_row=pos_row,
             latest_lot_at=latest_opt_activity_at,
             net_qty=net_qty,
@@ -327,7 +373,9 @@ def _append_open_stk_views(
     *,
     open_stk_lots_all: Sequence[StkLot],
     pos_stk_map: Mapping[_StkPosKey, NormalizedPosition],
-    active_cc_by_underlying: Mapping[str, str],
+    campaigns_by_id: Mapping[str, CampaignRecord],
+    active_cc_by_underlying: Mapping[str, str | None],
+    include_standalone_open_stocks: bool,
     gw_stk_snapshot_ts: str,
     live_marks: dict[int, float] | None,
     latest_stk_exec_at: Mapping[_StkPosKey, str] | None,
@@ -351,7 +399,11 @@ def _append_open_stk_views(
             latest_stk_lot_at,
             latest_stk_exec_at.get(stk_key, "") if latest_stk_exec_at else "",
         )
-        if pos_row is None and gw_stk_snapshot_ts and latest_stk_activity_at < gw_stk_snapshot_ts:
+        if (
+            pos_row is None
+            and gw_stk_snapshot_ts
+            and _ts_lt(latest_stk_activity_at, gw_stk_snapshot_ts)
+        ):
             continue
         conid = (pos_row.conid if pos_row is not None else None) or next(
             (sl.conid for sl in stk_lots if sl.conid is not None), None
@@ -363,7 +415,7 @@ def _append_open_stk_views(
         )
         avg_cost_price = abs(cost_basis) / abs(net_shares)
         fees = sum(sl.open_fee_remaining for sl in stk_lots)
-        net_shares, cost_basis, avg_cost_price, fees = _reconcile_gateway_position(
+        net_shares, cost_basis, avg_cost_price, fees = _reconcile_position_snapshot(
             pos_row=pos_row,
             latest_lot_at=latest_stk_activity_at,
             net_qty=net_shares,
@@ -372,10 +424,32 @@ def _append_open_stk_views(
             fees=fees,
             multiplier=1,
         )
+        has_active_cc = first_stk.underlying in active_cc_by_underlying
         cc_cid = active_cc_by_underlying.get(first_stk.underlying)
-        stk_strategy: LedgerStrategyType = (
-            "COVERED_CALL" if (cc_cid is not None and net_shares >= 100.0 - _EPS) else "STOCK_LOT"
+        assigned_cids = sorted(
+            {sl.assigned_campaign_id for sl in stk_lots if sl.assigned_campaign_id}
         )
+        has_assigned_lot = bool(assigned_cids) or any(
+            sl.open_event_code in ("ASSIGNED", "EXERCISED") for sl in stk_lots
+        )
+        if has_active_cc and net_shares >= 100.0 - _EPS:
+            stk_strategy: LedgerStrategyType = "COVERED_CALL"
+            stk_cid: str | None = cc_cid
+            is_option_linked = True
+        elif has_assigned_lot:
+            stk_cid = assigned_cids[0] if assigned_cids else None
+            stk_strategy = (
+                campaigns_by_id[stk_cid].strategy_type
+                if (stk_cid and stk_cid in campaigns_by_id)
+                else "STOCK_LOT"
+            )
+            is_option_linked = True
+        else:
+            stk_strategy = "STOCK_LOT"
+            stk_cid = None
+            is_option_linked = False
+        if not include_standalone_open_stocks and not is_option_linked:
+            continue
         mark_price, mark_source = _resolve_mark(conid, pos_row, live_marks)
         market_value = (net_shares * mark_price) if mark_price is not None else None
         unrealized = (market_value - cost_basis) if market_value is not None else None
@@ -398,7 +472,7 @@ def _append_open_stk_views(
                 market_value=market_value,
                 unrealized_pnl_ex_fee=unrealized,
                 fees=fees,
-                campaign_id=cc_cid if stk_strategy == "COVERED_CALL" else None,
+                campaign_id=stk_cid,
                 conid=conid,
                 opened_at=min(sl.executed_at for sl in stk_lots),
                 dte=None,
@@ -415,12 +489,12 @@ def _append_open_stk_views(
             pos_row, latest_stk_exec_at.get(stk_key) if latest_stk_exec_at else None
         ):
             continue
+        has_active_cc = pos_row.underlying in active_cc_by_underlying
         cc_cid = active_cc_by_underlying.get(pos_row.underlying)
-        pos_stk_strategy: LedgerStrategyType = (
-            "COVERED_CALL"
-            if (cc_cid is not None and pos_row.position >= 100.0 - _EPS)
-            else "STOCK_LOT"
-        )
+        is_option_linked = has_active_cc and pos_row.position >= 100.0 - _EPS
+        if not include_standalone_open_stocks and not is_option_linked:
+            continue
+        pos_stk_strategy: LedgerStrategyType = "COVERED_CALL" if is_option_linked else "STOCK_LOT"
         cost_basis = pos_row.position * pos_row.avg_cost * pos_row.multiplier
         mark_price, mark_source = _resolve_mark(pos_row.conid, pos_row, live_marks)
         market_value = (
@@ -464,6 +538,7 @@ def _build_open_positions(
     campaigns_by_id: dict[str, CampaignRecord],
     campaign_open_contracts_map: dict[str, float],
     include_stock_gain: bool,
+    include_standalone_open_stocks: bool = False,
     live_marks: dict[int, float] | None,
     latest_opt_exec_at: dict[_OptPosKey, str] | None = None,
     latest_stk_exec_at: dict[_StkPosKey, str] | None = None,
@@ -497,7 +572,7 @@ def _build_open_positions(
         default="",
     )
 
-    active_cc_by_underlying: dict[str, str] = {}
+    active_cc_by_underlying: dict[str, str | None] = {}
     for camp in campaigns_by_id.values():
         if (
             camp.strategy_type == "COVERED_CALL"
@@ -530,12 +605,21 @@ def _build_open_positions(
         latest_opt_exec_at=latest_opt_exec_at,
         as_of_date=resolved_as_of_date,
     )
+    for opt_view in open_views:
+        if (
+            opt_view.asset_class == "OPT"
+            and opt_view.strategy_type == "COVERED_CALL"
+            and opt_view.underlying not in active_cc_by_underlying
+        ):
+            active_cc_by_underlying[opt_view.underlying] = opt_view.campaign_id
     if include_stock_gain:
         _append_open_stk_views(
             open_views,
             open_stk_lots_all=open_stk_lots_all,
             pos_stk_map=pos_stk_map,
+            campaigns_by_id=campaigns_by_id,
             active_cc_by_underlying=active_cc_by_underlying,
+            include_standalone_open_stocks=include_standalone_open_stocks,
             gw_stk_snapshot_ts=gw_stk_snapshot_ts,
             live_marks=live_marks,
             latest_stk_exec_at=latest_stk_exec_at,

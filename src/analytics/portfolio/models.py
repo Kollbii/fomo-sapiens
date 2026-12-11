@@ -13,6 +13,7 @@ SpotSourceKind = Literal["OPEN_STK", "CACHED_CHAIN", "NONE"]
 GreeksSourceKind = Literal["CACHED_CHAIN", "BSM_LOCAL", "NONE"]
 MoneynessKind = Literal["ITM", "ATM", "OTM"]
 CushionTier = Literal["HEALTHY", "WATCH", "CRITICAL", "UNKNOWN"]
+DailyPnlSource = Literal["IBKR_PNL", "OPEN_POSITIONS", "NONE"]
 
 
 class CachedChainContractQuote(BaseModel):
@@ -26,6 +27,7 @@ class CachedChainContractQuote(BaseModel):
     bid: float | None = None
     ask: float | None = None
     mark: float | None = None
+    close: float | None = None
     iv: float | None = None
     delta: float | None = None
     gamma: float | None = None
@@ -42,6 +44,7 @@ class CachedChainContext(BaseModel):
 
     underlying: str
     spot_price: float | None = None
+    prior_close: float | None = None
     snapshot_ts_utc: str | None = None
     market_date: str | None = None
     atm_iv: float | None = None
@@ -96,6 +99,11 @@ class PortfolioLegView(BaseModel):
     avg_cost_price: float
     mark_price: float | None = None
     mark_source: MarkSource
+    prior_close: float | None = None
+    daily_change: float | None = None
+    daily_change_pct: float | None = None
+    daily_pnl: float | None = None
+    daily_pnl_pct: float | None = None
     cost_basis_ex_fee: float
     market_value: float | None = None
     unrealized_pnl_ex_fee: float | None = None
@@ -126,6 +134,9 @@ class PortfolioUnderlyingGroup(BaseModel):
     spot_price: float | None = None
     spot_source: SpotSourceKind = "NONE"
     spot_as_of: str | None = None
+    spot_prior_close: float | None = None
+    spot_change: float | None = None
+    spot_change_pct: float | None = None
     stock_shares: float = 0.0
     stock_avg_cost: float | None = None
     stock_market_value: float | None = None
@@ -139,6 +150,9 @@ class PortfolioUnderlyingGroup(BaseModel):
     option_unrealized_pnl: float | None = None
     total_market_value: float | None = None
     total_unrealized_pnl: float | None = None
+    total_unrealized_pnl_pct: float | None = None
+    total_daily_pnl: float | None = None
+    total_daily_pnl_pct: float | None = None
     net_liq_pct: float | None = None
     net_delta_shares: float | None = None
     net_theta_daily: float | None = None
@@ -164,6 +178,10 @@ class AccountHealthMetrics(BaseModel):
     total_stock_mv: float = 0.0
     total_option_mv: float = 0.0
     total_unrealized_pnl: float | None = None
+    total_unrealized_pnl_pct: float | None = None
+    total_daily_pnl: float | None = None
+    total_daily_pnl_pct: float | None = None
+    daily_pnl_source: DailyPnlSource = "NONE"
     portfolio_net_delta_dollars: float | None = None
     portfolio_net_theta_daily: float | None = None
     itm_short_count: int = 0

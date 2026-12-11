@@ -851,3 +851,16 @@ def test_live_legs_stock_only_and_responsive_sleep_on_60s_interval() -> None:
         run_coro(
             anext(svc.stream_live_legs(_Source(stock_only), session_id="s-bad", interval_sec=61.0))
         )
+
+    # Stock close / delayedClose populates spot_closes on LiveLegsFrame
+    ib.ticker_factory = lambda contract, ticks: (
+        SimpleNamespace(contract=contract, last=182.0, bid=181.8, ask=182.2, delayedClose=180.0)
+        if getattr(contract, "symbol", "") == "AVGO"
+        else SimpleNamespace(contract=contract, last=104.5, bid=104.4, ask=104.6, close=101.0)
+    )
+    gen_close = svc.stream_live_legs(_Source(stock_only), session_id="s-closes", max_frames=1)
+    close_frame = run_coro(anext(gen_close))
+    assert close_frame.spots == {"NVDA": 104.5, "AVGO": 182.0}
+    assert close_frame.spot_closes == {"NVDA": 101.0, "AVGO": 180.0}
+    run_coro(gen_close.aclose())
+    _assert_all_released(svc, ib)

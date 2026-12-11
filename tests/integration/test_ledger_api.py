@@ -199,7 +199,7 @@ def test_ledger_html_surface_and_offline_empty_state(
                 assert r_html.status_code == 200
                 html = r_html.text
 
-                assert 'href="/static/css/ledger.css?v=20261210b"' in html
+                assert 'href="/static/css/ledger.css?v=20261211c"' in html
                 assert 'data-workspace-tab="portfolio"' in html
                 assert 'id="trade-ledger-card"' in html
                 assert 'data-panel-id="trade_ledger"' in html
@@ -376,7 +376,7 @@ def test_ledger_import_and_dashboard_queries(
             assert len(nvda_campaigns[0]["steps"]) >= 3
             assert nvda_campaigns[0]["fees"] > 0
 
-            # 4. Include stock gain toggle increases total_pnl_ex_fee via NVDA stock gain
+            # 4. Option-linked toggle scopes Executions without creating STOCK_LOT campaigns
             r_with_stk = await client.get(
                 "/api/ledger?window=ALL&ticker=NVDA&include_stock_gain=true"
             )
@@ -384,11 +384,14 @@ def test_ledger_import_and_dashboard_queries(
                 "/api/ledger?window=ALL&ticker=NVDA&include_stock_gain=false"
             )
             assert r_with_stk.status_code == 200
-            k_with = r_with_stk.json()["report"]["kpis"]
+            r_with_rep = r_with_stk.json()["report"]
+            k_with = r_with_rep["kpis"]
             k_no = r_no_stk.json()["report"]["kpis"]
-            assert k_with["stock_pnl_ex_fee"] == pytest.approx(1200.0)
+            # Standalone NVDA stock sale after BTC does not emit STOCK_LOT or skew option KPIs
+            assert all(c["strategy_type"] != "STOCK_LOT" for c in r_with_rep["campaigns"])
+            assert k_with["stock_pnl_ex_fee"] == pytest.approx(0.0)
             assert k_no["stock_pnl_ex_fee"] == pytest.approx(0.0)
-            assert k_with["total_pnl_ex_fee"] > k_no["total_pnl_ex_fee"]
+            assert k_with["total_pnl_ex_fee"] == pytest.approx(k_no["total_pnl_ex_fee"])
 
             # 5. Breakdowns (strategy, ticker), Executions, and Open MTM view
             r_strat = await client.get("/api/ledger?window=ALL&group_by=strategy")

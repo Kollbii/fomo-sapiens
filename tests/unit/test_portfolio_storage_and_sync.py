@@ -6,6 +6,7 @@ import json
 import math
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,12 +21,13 @@ from src.broker.flex import (
 from src.broker.ledger_sync import (
     fetch_gateway_account_summary,
     fetch_gateway_positions,
+    refresh_open_position_quotes,
 )
 from src.core.config import IBKRSettings, LedgerSettings, Settings
 from src.core.exceptions import ConfigurationError, StorageSchemaError
 from src.storage.ledger_repository import LedgerRepository, LedgerSyncState
-from src.storage.ledger_schema import AccountSummarySnapshot
-from tests.support.aio import run_coro
+from src.storage.ledger_schema import AccountSummarySnapshot, LedgerPositionRow
+from tests.support.aio import noop_sleep, run_coro
 from tests.support.ib_fakes import FakeLedgerIB
 
 
@@ -509,3 +511,96 @@ def test_parse_activity_csv_account_summary() -> None:
     # NUL byte raises StorageSchemaError
     with pytest.raises(StorageSchemaError, match="NUL byte"):
         parse_activity_csv_account_summary(b"Statement,Header,Field Name\x00\n")
+
+
+def test_gateway_daily_pnl_cleanup_and_quote_prior_close() -> None:
+    snap = AccountSummarySnapshot(
+        source="GATEWAY_LIVE",
+        daily_pnl="-245.50",
+        unrealized_pnl=1.7976931348623157e308,  # IBKR double sentinel -> None
+        realized_pnl="120.25",
+        updated_at="2026-11-12T15:30:00Z",
+    )
+    assert snap.daily_pnl == pytest.approx(-245.50)
+    assert snap.unrealized_pnl is None
+    assert snap.realized_pnl == pytest.approx(120.25)
+
+    class _FakePnlIB(_FakeAccountIB):
+        def __init__(self, *, fail_cancel_noop: bool = False) -> None:
+            super().__init__()
+            self.pnl_sub: list[tuple[str, str]] = []
+            self.pnl_cancel: list[tuple[str, str]] = []
+            self.raise_on_req = fail_cancel_noop
+
+        def reqPnL(self, account: str, modelCode: str = "") -> Any:  # noqa: N802, N803
+            if self.raise_on_req:
+                raise RuntimeError("boom U9999")
+            self.pnl_sub.append((account, modelCode))
+            return SimpleNamespace(
+                dailyPnL=315.40 if account == "U1234567" else -15.40,
+                unrealizedPnL=1000.0,
+                realizedPnL=200.0 if account == "U1234567" else float("nan"),
+            )
+
+        def cancelPnL(self, account: str, modelCode: str = "") -> None:  # noqa: N802, N803
+            self.pnl_cancel.append((account, modelCode))
+
+        def reqMktData(self, contract: Any, *_args: Any, **_kwargs: Any) -> Any:  # noqa: N802
+            return SimpleNamespace(bid=104.0, ask=106.0, last=105.0, close=101.25)
+
+        def cancelMktData(self, contract: Any) -> None:  # noqa: N802
+            self.cancelled.append(contract)
+
+    ib = _FakePnlIB()
+    ib.account_summary_result = [
+        AccountValue("U1234567", "NetLiquidation", "100000", "USD", ""),
+        AccountValue("DU888888", "NetLiquidation", "50000", "USD", ""),
+    ]
+    ts = datetime(2026, 11, 12, 15, 30, 0, tzinfo=UTC)
+    broker = IBKRBrokerClient(_settings(enabled=True), ib_factory=lambda: ib)
+    summary = run_coro(fetch_gateway_account_summary(broker, clock=lambda: ts, sleep=noop_sleep))
+    assert summary is not None
+    assert summary.daily_pnl == pytest.approx(300.0)
+    assert summary.unrealized_pnl == pytest.approx(2000.0)
+    assert summary.realized_pnl == pytest.approx(200.0)
+    assert set(ib.pnl_sub) == {("U1234567", ""), ("DU888888", "")}
+    assert set(ib.pnl_cancel) == {("U1234567", ""), ("DU888888", "")}
+    for acct_id in ("U1234567", "DU888888"):
+        assert acct_id not in summary.model_dump_json()
+
+    # Polling/reqPnL error still keeps accountSummary intact with daily_pnl=None
+    ib_err = _FakePnlIB(fail_cancel_noop=True)
+    ib_err.account_summary_result = [
+        AccountValue("U1234567", "NetLiquidation", "100000", "USD", "")
+    ]
+    err_summary = run_coro(
+        fetch_gateway_account_summary(
+            IBKRBrokerClient(_settings(enabled=True), ib_factory=lambda: ib_err),
+            clock=lambda: ts,
+            sleep=noop_sleep,
+        )
+    )
+    assert err_summary is not None
+    assert err_summary.daily_pnl is None
+
+    # refresh_open_position_quotes returns (mark, prior_close)
+    quotes = run_coro(
+        refresh_open_position_quotes(
+            broker,
+            [
+                LedgerPositionRow(
+                    conid=4815,
+                    symbol="NVDA",
+                    underlying="NVDA",
+                    asset_class="STK",
+                    position=100.0,
+                    avg_cost=95.0,
+                    source="GATEWAY_LIVE",
+                    updated_at="2026-11-12T15:30:00Z",
+                )
+            ],
+            sleep=noop_sleep,
+        )
+    )
+    assert quotes == {4815: (105.0, 101.25)}
+    assert len(ib.cancelled) == 1

@@ -27,6 +27,7 @@ from src.analytics.portfolio.models import (
     CachedChainContractQuote,
     CachedChainInput,
     CushionTier,
+    DailyPnlSource,
     GreeksSourceKind,
     MoneynessKind,
     PortfolioLegView,
@@ -164,12 +165,34 @@ def _compute_moneyness_and_intrinsic(
     return moneyness, signed_itm_pct, intrinsic, extrinsic, extrinsic_total
 
 
+def _compute_daily_leg_metrics(
+    *,
+    mark_price: float | None,
+    prior_close: float | None,
+    quantity: float,
+    multiplier: int,
+) -> tuple[float | None, float | None, float | None, float | None, float | None]:
+    if not _is_finite_pos(prior_close):
+        return None, None, None, None, None
+    pclose = float(prior_close)
+    if mark_price is None or not math.isfinite(mark_price):
+        return pclose, None, None, None, None
+    daily_change = float(mark_price) - pclose
+    daily_change_pct = (daily_change / pclose) * 100.0
+    daily_pnl = float(quantity) * daily_change * int(multiplier)
+    prior_mv_abs = abs(float(quantity) * pclose * int(multiplier))
+    daily_pnl_pct = (daily_pnl / prior_mv_abs) * 100.0 if prior_mv_abs > _EPS else None
+    return pclose, daily_change, daily_change_pct, daily_pnl, daily_pnl_pct
+
+
 def _build_initial_leg(
     pos: LedgerOpenPositionView,
     *,
     spot: float | None,
     net_liq: float | None,
     cached: CachedChainInput | None,
+    prior_closes: Mapping[int, float] | None = None,
+    spot_closes: Mapping[str, float] | None = None,
 ) -> tuple[PortfolioLegView, bool]:
     """Construct a `PortfolioLegView` and flag whether it needs BSM fallback Greeks."""
     mult = _infer_multiplier(pos)
@@ -200,6 +223,39 @@ def _build_initial_leg(
         else None
     )
 
+    quote = (
+        _lookup_cached_quote(cached, pos.expiry, pos.strike, pos.right)
+        if pos.asset_class == "OPT"
+        else None
+    )
+    raw_prior_close: float | None = None
+    if prior_closes is not None and pos.conid is not None and pos.conid > 0:
+        cand = prior_closes.get(pos.conid)
+        if _is_finite_pos(cand):
+            raw_prior_close = float(cand)
+    if raw_prior_close is None and pos.asset_class == "STK":
+        if spot_closes is not None:
+            sc = spot_closes.get(pos.underlying)
+            if _is_finite_pos(sc):
+                raw_prior_close = float(sc)
+        if (
+            raw_prior_close is None
+            and cached is not None
+            and _is_finite_pos(cached.context.prior_close)
+        ):
+            raw_prior_close = float(cached.context.prior_close)
+    elif raw_prior_close is None and quote is not None and _is_finite_pos(quote.close):
+        raw_prior_close = float(quote.close)
+
+    prior_close, daily_change, daily_change_pct, daily_pnl, daily_pnl_pct = (
+        _compute_daily_leg_metrics(
+            mark_price=mark_price,
+            prior_close=raw_prior_close,
+            quantity=pos.quantity,
+            multiplier=mult,
+        )
+    )
+
     if pos.asset_class == "STK":
         leg = PortfolioLegView(
             position_key=pos.position_key,
@@ -219,6 +275,11 @@ def _build_initial_leg(
             avg_cost_price=pos.avg_cost_price,
             mark_price=mark_price,
             mark_source=pos.mark_source,
+            prior_close=prior_close,
+            daily_change=daily_change,
+            daily_change_pct=daily_change_pct,
+            daily_pnl=daily_pnl,
+            daily_pnl_pct=daily_pnl_pct,
             cost_basis_ex_fee=pos.cost_basis_ex_fee,
             market_value=market_value,
             unrealized_pnl_ex_fee=unrealized_pnl,
@@ -250,7 +311,6 @@ def _build_initial_leg(
     greeks_source: GreeksSourceKind = "NONE"
     needs_bsm = False
 
-    quote = _lookup_cached_quote(cached, pos.expiry, pos.strike, pos.right)
     if quote is not None and quote.delta is not None and math.isfinite(quote.delta):
         iv = _finite_or_none(quote.iv)
         delta = float(quote.delta)
@@ -288,6 +348,11 @@ def _build_initial_leg(
         avg_cost_price=pos.avg_cost_price,
         mark_price=mark_price,
         mark_source=pos.mark_source,
+        prior_close=prior_close,
+        daily_change=daily_change,
+        daily_change_pct=daily_change_pct,
+        daily_pnl=daily_pnl,
+        daily_pnl_pct=daily_pnl_pct,
         cost_basis_ex_fee=pos.cost_basis_ex_fee,
         market_value=market_value,
         unrealized_pnl_ex_fee=unrealized_pnl,
@@ -459,6 +524,7 @@ def _build_underlying_group(
     spot_price: float | None,
     spot_source: SpotSourceKind,
     spot_as_of: str | None,
+    spot_prior_close: float | None,
     cached: CachedChainInput | None,
     net_liq: float | None,
 ) -> PortfolioUnderlyingGroup:
@@ -507,6 +573,48 @@ def _build_underlying_group(
 
     total_mv = _sum_optional([stock_mv, option_mv])
     total_pnl = _sum_optional([stock_pnl, option_pnl])
+    total_cost_basis_abs = sum(
+        abs(leg.cost_basis_ex_fee) for leg in sorted_legs if leg.unrealized_pnl_ex_fee is not None
+    )
+    total_unrealized_pnl_pct = (
+        (total_pnl / total_cost_basis_abs) * 100.0
+        if total_pnl is not None and total_cost_basis_abs > _EPS
+        else None
+    )
+
+    total_daily_pnl = _sum_optional([leg.daily_pnl for leg in sorted_legs])
+    total_prior_mv_abs = sum(
+        abs(leg.quantity * leg.prior_close * leg.multiplier)
+        for leg in sorted_legs
+        if leg.daily_pnl is not None and leg.prior_close is not None and leg.prior_close > 0.0
+    )
+    total_daily_pnl_pct = (
+        (total_daily_pnl / total_prior_mv_abs) * 100.0
+        if total_daily_pnl is not None and total_prior_mv_abs > _EPS
+        else None
+    )
+
+    resolved_spot_prior = spot_prior_close if _is_finite_pos(spot_prior_close) else None
+    if resolved_spot_prior is None:
+        for stk_leg in stk_legs:
+            if _is_finite_pos(stk_leg.prior_close):
+                resolved_spot_prior = float(stk_leg.prior_close)
+                break
+    if (
+        resolved_spot_prior is None
+        and cached is not None
+        and _is_finite_pos(cached.context.prior_close)
+    ):
+        resolved_spot_prior = float(cached.context.prior_close)
+
+    if _is_finite_pos(spot_price) and _is_finite_pos(resolved_spot_prior):
+        spot_change_val = float(spot_price) - float(resolved_spot_prior)
+        spot_change: float | None = spot_change_val
+        spot_change_pct: float | None = (spot_change_val / float(resolved_spot_prior)) * 100.0
+    else:
+        spot_change = None
+        spot_change_pct = None
+
     net_liq_pct = (
         (abs(total_mv) / net_liq) * 100.0
         if total_mv is not None and net_liq is not None and net_liq > 0.0
@@ -530,6 +638,9 @@ def _build_underlying_group(
         spot_price=spot_price,
         spot_source=spot_source,
         spot_as_of=spot_as_of,
+        spot_prior_close=resolved_spot_prior,
+        spot_change=spot_change,
+        spot_change_pct=spot_change_pct,
         stock_shares=stock_shares,
         stock_avg_cost=stock_avg_cost,
         stock_market_value=stock_mv,
@@ -543,6 +654,9 @@ def _build_underlying_group(
         option_unrealized_pnl=option_pnl,
         total_market_value=total_mv,
         total_unrealized_pnl=total_pnl,
+        total_unrealized_pnl_pct=total_unrealized_pnl_pct,
+        total_daily_pnl=total_daily_pnl,
+        total_daily_pnl_pct=total_daily_pnl_pct,
         net_liq_pct=net_liq_pct,
         net_delta_shares=net_delta_shares,
         net_theta_daily=net_theta_daily,
@@ -602,6 +716,44 @@ def _compute_health_metrics(
         g.option_market_value for g in groups if g.option_market_value is not None
     )
     total_unrealized_pnl = _sum_optional([g.total_unrealized_pnl for g in groups])
+    acct_cost_basis_abs = sum(
+        abs(leg.cost_basis_ex_fee)
+        for g in groups
+        for leg in g.legs
+        if leg.unrealized_pnl_ex_fee is not None
+    )
+    total_unrealized_pnl_pct = (
+        (total_unrealized_pnl / acct_cost_basis_abs) * 100.0
+        if total_unrealized_pnl is not None and acct_cost_basis_abs > _EPS
+        else None
+    )
+
+    open_daily_pnl = _sum_optional([g.total_daily_pnl for g in groups])
+    if account is not None and account.daily_pnl is not None and math.isfinite(account.daily_pnl):
+        total_daily_pnl: float | None = float(account.daily_pnl)
+        daily_pnl_source: DailyPnlSource = "IBKR_PNL"
+    elif open_daily_pnl is not None:
+        total_daily_pnl = open_daily_pnl
+        daily_pnl_source = "OPEN_POSITIONS"
+    else:
+        total_daily_pnl = None
+        daily_pnl_source = "NONE"
+
+    total_daily_pnl_pct: float | None = None
+    if total_daily_pnl is not None:
+        if net_liq is not None and (net_liq - total_daily_pnl) > _EPS:
+            total_daily_pnl_pct = (total_daily_pnl / (net_liq - total_daily_pnl)) * 100.0
+        else:
+            acct_prior_mv_abs = sum(
+                abs(leg.quantity * leg.prior_close * leg.multiplier)
+                for g in groups
+                for leg in g.legs
+                if leg.daily_pnl is not None
+                and leg.prior_close is not None
+                and leg.prior_close > 0.0
+            )
+            if acct_prior_mv_abs > _EPS:
+                total_daily_pnl_pct = (total_daily_pnl / acct_prior_mv_abs) * 100.0
 
     delta_dollars_parts = [
         g.net_delta_shares * g.spot_price
@@ -642,6 +794,10 @@ def _compute_health_metrics(
         total_stock_mv=total_stock_mv,
         total_option_mv=total_option_mv,
         total_unrealized_pnl=total_unrealized_pnl,
+        total_unrealized_pnl_pct=total_unrealized_pnl_pct,
+        total_daily_pnl=total_daily_pnl,
+        total_daily_pnl_pct=total_daily_pnl_pct,
+        daily_pnl_source=daily_pnl_source,
         portfolio_net_delta_dollars=portfolio_net_delta_dollars,
         portfolio_net_theta_daily=portfolio_net_theta_daily,
         itm_short_count=itm_short_count,
@@ -723,12 +879,15 @@ def build_portfolio_standing(
     *,
     account: AccountSummarySnapshot | None = None,
     cached_chains: Mapping[str, CachedChainInput] | None = None,
+    prior_closes: Mapping[int, float] | None = None,
+    spot_closes: Mapping[str, float] | None = None,
     risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
     as_of: datetime | None = None,
 ) -> PortfolioStandingReport:
     """Build a pure portfolio standing report from open ledger positions and cached chains."""
     as_of_utc = utc_now_iso(as_of)
     chains_map: Mapping[str, CachedChainInput] = cached_chains or {}
+    spot_closes_map: Mapping[str, float] = spot_closes or {}
 
     net_liq: float | None = (
         float(account.net_liquidation)
@@ -757,6 +916,8 @@ def build_portfolio_standing(
                 spot=spot_price,
                 net_liq=net_liq,
                 cached=cached,
+                prior_closes=prior_closes,
+                spot_closes=spot_closes_map,
             )
             leg_idx = len(legs_by_underlying[underlying])
             legs_by_underlying[underlying].append(leg)
@@ -791,6 +952,7 @@ def build_portfolio_standing(
                 spot_price=spot_price,
                 spot_source=spot_source,
                 spot_as_of=spot_as_of,
+                spot_prior_close=spot_closes_map.get(underlying),
                 cached=chains_map.get(underlying),
                 net_liq=net_liq,
             )

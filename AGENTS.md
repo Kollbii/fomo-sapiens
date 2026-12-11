@@ -95,7 +95,7 @@ All workflows are standardized through `Makefile` and `docker compose`:
 5. **NEVER** overwrite historical CSV snapshots in `data/snapshots/`. Every manual refresh must create a new timestamped CSV (Mode 1 Archive) and atomically update `data/latest/{TICKER}_latest.csv`.
 6. **NEVER** finish a coding task without updating `AGENTS.md` and the affected files in `docs/`.
 
-> **Scoped Gateway Ledger Exception:** Opt-in read-only Trade Ledger & Portfolio Standing sync (`ENABLE_GATEWAY_LEDGER_SYNC=true`) permits strictly `reqExecutionsAsync`, `reqPositionsAsync`, and `accountSummaryAsync` inside `src/broker/ledger_sync.py` only (`SCOPED_ALLOWLIST` in `scripts/security_guard.py`), dropping/stripping account IDs completely; all order/mutation methods and all other account/sync-position calls remain globally blocked (`docs/SECURITY_AND_SAFETY.md` §1, §4).
+> **Scoped Gateway Ledger Exception:** Opt-in read-only Trade Ledger & Portfolio Standing sync (`ENABLE_GATEWAY_LEDGER_SYNC=true`) permits strictly `reqExecutionsAsync`, `reqPositionsAsync`, `accountSummaryAsync`, `reqPnL`, and `cancelPnL` inside `src/broker/ledger_sync.py` only (`SCOPED_ALLOWLIST` in `scripts/security_guard.py`), dropping/stripping account IDs completely and cancelling PnL subscriptions in `finally:`; all order/mutation methods and all other account/sync-position calls remain globally blocked (`docs/SECURITY_AND_SAFETY.md` §1, §4).
 
 ---
 
