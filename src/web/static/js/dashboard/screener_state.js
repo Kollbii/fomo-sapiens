@@ -36,12 +36,14 @@ export var AUTO_RESUME_REASONS = {
   ledger: "Trade Ledger operation",
   ledger_sync: "Trade Ledger sync",
   ledger_mtm: "Trade Ledger MTM refresh",
+  portfolio_sync: "Portfolio standing sync",
   corridor_snapshot: "Wall Corridor snapshot",
 };
 
 export var STOP_NOTICES = {
   superseded: "Live screener stopped: a newer screener stream replaced it.",
   corridor_stream: "Live screener stopped: Wall Corridor stream started.",
+  portfolio_stream: "Live screener stopped: Portfolio Live stream started.",
   shutdown: "Live screener stopped: server shutting down.",
 };
 

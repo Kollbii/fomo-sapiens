@@ -28,6 +28,7 @@ LedgerSource = Literal[
     "FLEX_IMPORT",
     "GATEWAY_LIVE",
 ]
+AccountSummarySource = Literal["GATEWAY_LIVE", "FLEX_NAV", "ACTIVITY_CSV"]
 
 FLEX_SOURCES: frozenset[str] = frozenset(
     {"FLEX_ACTIVITY_365", "FLEX_MONTHLY", "FLEX_TRADE_CONF", "FLEX_IMPORT"}
@@ -531,6 +532,103 @@ class LedgerPositionRow(BaseModel):
             if self.expiry is not None or self.strike is not None or self.right is not None:
                 raise ValueError("STK position row must not specify expiry, strike, or right")
         return self
+
+
+class AccountSummarySnapshot(BaseModel):
+    """Sanitized account standing snapshot persisted in `account_summary.json` (no account IDs)."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    source: AccountSummarySource
+    currency: str = Field(default="USD", min_length=1, max_length=10)
+    account_type: str | None = None
+    account_count: int = Field(default=1, ge=1)
+    net_liquidation: float | None = None
+    total_cash_value: float | None = None
+    settled_cash: float | None = None
+    accrued_cash: float | None = None
+    buying_power: float | None = None
+    equity_with_loan: float | None = None
+    gross_position_value: float | None = None
+    init_margin_req: float | None = None
+    maint_margin_req: float | None = None
+    available_funds: float | None = None
+    excess_liquidity: float | None = None
+    cushion: float | None = None
+    look_ahead_init_margin: float | None = None
+    look_ahead_maint_margin: float | None = None
+    look_ahead_excess_liquidity: float | None = None
+    reg_t_equity: float | None = None
+    reg_t_margin: float | None = None
+    sma: float | None = None
+    leverage: float | None = None
+    day_trades_remaining: int | None = None
+    updated_at: str
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _currency(cls, value: Any) -> str:
+        if value is None:
+            return "USD"
+        text = str(value).strip().upper()
+        return text or "USD"
+
+    @field_validator("account_type", mode="before")
+    @classmethod
+    def _account_type(cls, value: Any) -> str | None:
+        return opt_str(value)
+
+    @field_validator(
+        "net_liquidation",
+        "total_cash_value",
+        "settled_cash",
+        "accrued_cash",
+        "buying_power",
+        "equity_with_loan",
+        "gross_position_value",
+        "init_margin_req",
+        "maint_margin_req",
+        "available_funds",
+        "excess_liquidity",
+        "cushion",
+        "look_ahead_init_margin",
+        "look_ahead_maint_margin",
+        "look_ahead_excess_liquidity",
+        "reg_t_equity",
+        "reg_t_margin",
+        "sma",
+        "leverage",
+        mode="before",
+    )
+    @classmethod
+    def _opt_signed_float(cls, value: Any) -> float | None:
+        return sanitize_signed_float(value)
+
+    @field_validator("day_trades_remaining", mode="before")
+    @classmethod
+    def _day_trades_remaining(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("boolean is not a valid integer")
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped or stripped in {"--", "N/A", "NA", "null", "None"}:
+                return None
+            num = int(float(stripped))
+        else:
+            num_f = float(value)
+            if _is_nan_or_inf(num_f):
+                return None
+            num = int(num_f)
+        if num < 0 or num >= INT_SENTINEL:
+            return None
+        return num
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def _updated_at(cls, value: Any) -> str:
+        return normalize_utc_timestamp(value)
 
 
 LEDGER_EXECUTION_COLUMNS: tuple[str, ...] = tuple(LedgerExecutionRow.model_fields)

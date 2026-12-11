@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -18,6 +18,7 @@ from src.core.exceptions import (
     InvalidRequestError,
     OptionChainFetchError,
     PacingViolationError,
+    PortfolioLiveBusyError,
     ScreenerLiveBusyError,
 )
 from src.services.analyzer import AnalyzerService
@@ -41,6 +42,10 @@ from src.services.schemas import (
     LedgerSyncResponse,
     LedgerView,
     LedgerWindow,
+    PortfolioLiveStopResponse,
+    PortfolioStandingResponse,
+    PortfolioSyncRequest,
+    PortfolioSyncResponse,
     RefreshRequest,
     ScreenerLiveReallocateRequest,
     ScreenerLiveReallocateResponse,
@@ -57,10 +62,12 @@ from src.services.schemas import (
     WatchlistTickerRequest,
 )
 from src.web._stream_helpers import (
+    SSE_HEARTBEAT_INTERVAL_SEC,
     build_sse_response,
     format_sse_error,
     format_sse_event,
     in_thread,
+    iter_with_sse_heartbeats,
 )
 
 _in_thread = in_thread
@@ -291,6 +298,7 @@ async def api_corridor_stream(
     max_contracts: int = Query(default=88, ge=1, le=90),
     priority_legs: str | None = Query(default=None),
     max_frames: int | None = Query(default=None, ge=1, le=200),
+    interval_sec: Annotated[float | None, Query(ge=1.0, le=60.0)] = None,
     svc: AnalyzerService = Depends(get_web_service),
 ) -> StreamingResponse:
     gen = await svc.open_corridor_stream(
@@ -300,6 +308,7 @@ async def api_corridor_stream(
         window_strikes=window_strikes,
         max_contracts=max_contracts,
         priority_legs=_parse_priority_legs_query(priority_legs),
+        poll_interval_sec=interval_sec,
         is_disconnected=request.is_disconnected,
         max_frames=max_frames,
     )
@@ -327,7 +336,9 @@ async def api_corridor_stream(
         finally:
             await gen.aclose()
 
-    return build_sse_response(_event_stream())
+    return build_sse_response(
+        iter_with_sse_heartbeats(_event_stream(), heartbeat_sec=SSE_HEARTBEAT_INTERVAL_SEC)
+    )
 
 
 @router.post("/screener/run", response_model=ScreenerRunResponse)
@@ -370,11 +381,13 @@ async def api_screener_stream(
     request: Request,
     q: str = Query(),
     max_frames: int | None = Query(default=None, ge=1, le=200),
+    interval_sec: Annotated[float | None, Query(ge=1.0, le=60.0)] = None,
     svc: AnalyzerService = Depends(get_web_service),
 ) -> StreamingResponse:
     live_request = _parse_screener_live_query(q)
     stream = await svc.screener_live.open_live_stream(
         live_request,
+        interval_sec=interval_sec,
         is_disconnected=request.is_disconnected,
         max_frames=max_frames,
     )
@@ -413,7 +426,9 @@ async def api_screener_stream(
         finally:
             await stream.aclose()
 
-    return build_sse_response(_event_stream())
+    return build_sse_response(
+        iter_with_sse_heartbeats(_event_stream(), heartbeat_sec=SSE_HEARTBEAT_INTERVAL_SEC)
+    )
 
 
 @router.post("/screener/stream/reallocate", response_model=ScreenerLiveReallocateResponse)
@@ -483,3 +498,80 @@ async def api_ledger_mtm(
     svc: AnalyzerService = Depends(get_web_service),
 ) -> LedgerMTMRefreshResponse:
     return await svc.refresh_open_ledger_mtm()
+
+
+@router.get("/portfolio", response_model=PortfolioStandingResponse)
+async def api_portfolio(
+    svc: AnalyzerService = Depends(get_web_service),
+) -> PortfolioStandingResponse:
+    return await _in_thread(svc.portfolio.get_portfolio_standing)
+
+
+@router.post("/portfolio/sync", response_model=PortfolioSyncResponse)
+async def api_portfolio_sync(
+    payload: PortfolioSyncRequest = Body(default_factory=PortfolioSyncRequest),
+    svc: AnalyzerService = Depends(get_web_service),
+) -> PortfolioSyncResponse:
+    return await svc.portfolio.sync_account_standing(refresh_marks=payload.refresh_marks)
+
+
+@router.get("/portfolio/stream")
+async def api_portfolio_stream(
+    request: Request,
+    interval_sec: Annotated[float, Query(ge=1.0, le=60.0)] = 3.0,
+    max_frames: Annotated[int | None, Query(ge=1, le=200)] = None,
+    svc: AnalyzerService = Depends(get_web_service),
+) -> StreamingResponse:
+    stream = await svc.portfolio_live.open_live_stream(
+        interval_sec=interval_sec,
+        is_disconnected=request.is_disconnected,
+        max_frames=max_frames,
+    )
+
+    async def _event_stream() -> AsyncIterator[str]:
+        try:
+            yield format_sse_event(
+                "open",
+                {
+                    "stream_id": stream.stream_id,
+                    "lines_budget": svc.portfolio_live.lines_budget,
+                    "option_lines_budget": svc.portfolio_live.option_lines_budget,
+                    "interval_sec": interval_sec,
+                },
+            )
+            async for frame in stream:
+                if frame.stopped:
+                    yield format_sse_event("stopped", frame.model_dump())
+                    break
+                yield format_sse_event("frame", frame.model_dump())
+        except GatewayTimeoutError as exc:
+            safe = describe_error(exc, ibkr=svc.settings.ibkr)
+            yield format_sse_error(safe.code, 503, safe.message)
+        except GatewayConnectionError as exc:
+            safe = describe_error(exc, ibkr=svc.settings.ibkr)
+            yield format_sse_error("GATEWAY_OFFLINE", 503, safe.message)
+        except PortfolioLiveBusyError as exc:
+            safe = describe_error(exc, ibkr=svc.settings.ibkr)
+            yield format_sse_error(safe.code, 409, safe.message)
+        except (OptionChainFetchError, PacingViolationError) as exc:
+            yield format_sse_error("PORTFOLIO_STREAM_ERROR", 502, describe_error(exc).message)
+        except InvalidRequestError as exc:
+            yield format_sse_error("INVALID_REQUEST", 422, describe_error(exc).message)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("live portfolio stream failed unexpectedly")
+            yield format_sse_error(GENERIC_ERROR_CODE, 500, GENERIC_ERROR_MESSAGE)
+        finally:
+            await stream.aclose()
+
+    return build_sse_response(
+        iter_with_sse_heartbeats(_event_stream(), heartbeat_sec=SSE_HEARTBEAT_INTERVAL_SEC)
+    )
+
+
+@router.post("/portfolio/stop", response_model=PortfolioLiveStopResponse)
+async def api_portfolio_stop(
+    svc: AnalyzerService = Depends(get_web_service),
+) -> PortfolioLiveStopResponse:
+    return await svc.portfolio_live.stop_live_streams(reason="manual_stop")

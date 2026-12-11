@@ -27,7 +27,7 @@ import {
   apiJson,
   fetchStatus,
 } from "./api_client.js";
-import { loadUiSettings } from "./settings_store.js";
+import { loadUiSettings, normalizeLiveStreamInterval } from "./settings_store.js";
 import { openSseConnection } from "./sse_client.js";
 import {
   buildCorridorLegLookup,
@@ -812,6 +812,11 @@ export async function startCorridorStream() {
     showBanner("warn", "Load or refresh an option snapshot before enabling Live Streaming.");
     return;
   }
+  if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(
+      new CustomEvent("ibkr:live-feed-starting", { detail: { source: "corridor" } })
+    );
+  }
   if (state.corridorStreamSyncTimer) {
     clearTimeout(state.corridorStreamSyncTimer);
     state.corridorStreamSyncTimer = null;
@@ -857,6 +862,7 @@ export async function startCorridorStream() {
   params.set("max_contracts", String(maxContracts));
   var legParam = corridorPriorityLegsParam();
   if (legParam) params.set("priority_legs", legParam);
+  params.set("interval_sec", String(normalizeLiveStreamInterval(state.liveStreamIntervalSec)));
 
   var url = "/api/corridor/stream/" + encodeURIComponent(state.ticker) + "?" + params.toString();
   var conn = openSseConnection(url, {
@@ -920,6 +926,18 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   document.addEventListener("ibkr:status-updated", function () {
     syncCorridorDefaultsFromStatus();
     syncCorridorGatewayState();
+  });
+  document.addEventListener("ibkr:live-feed-starting", function (ev) {
+    var detail = ev && ev.detail;
+    if (!detail || detail.source === "corridor") return;
+    if (state.corridorStreaming || state.corridorStreamSource) {
+      stopCorridorStream({ silent: true, skipRemoteStop: true });
+    }
+  });
+  document.addEventListener("ibkr:live-interval-changed", function () {
+    if (state.corridorStreaming) {
+      startCorridorStream();
+    }
   });
 }
 

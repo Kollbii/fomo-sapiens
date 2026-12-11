@@ -119,10 +119,12 @@ class FakeLedgerIB:
         self.market_data_types: list[int] = []
         self.exec_filters: list[Any] = []
         self.positions_calls = 0
+        self.account_summary_calls = 0
         self.fills_opt: list[Any] = []
         self.fills_stk: list[Any] = []
         self.fills_other: list[Any] = []
         self.positions_result: list[Any] = []
+        self.account_summary_result: list[Any] = []
         self.quote_by_conid: dict[int, tuple[float, float, float, float]] = {}
         self.subscribed: list[tuple[Any, str, bool, bool]] = []
         self.cancelled: list[Any] = []
@@ -156,6 +158,10 @@ class FakeLedgerIB:
     async def reqPositionsAsync(self) -> list[Any]:  # noqa: N802
         self.positions_calls += 1
         return list(self.positions_result)
+
+    async def accountSummaryAsync(self, account: str = "") -> list[Any]:  # noqa: N802
+        self.account_summary_calls += 1
+        return list(self.account_summary_result)
 
     def reqMktData(  # noqa: N802
         self,

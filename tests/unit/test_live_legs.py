@@ -45,6 +45,7 @@ from src.core.exceptions import (
     GatewayConnectionError,
     GatewayTimeoutError,
     PacingViolationError,
+    PortfolioLiveBusyError,
     ScreenerLiveBusyError,
 )
 from src.services.corridor import make_bsm_greeks_fallback
@@ -789,3 +790,64 @@ def test_live_legs_replaces_none_slot_in_qualify_response() -> None:
     ]
     assert len(frame.quotes) == 2
     _assert_all_released(svc, ib)
+
+
+def test_live_legs_stock_only_and_responsive_sleep_on_60s_interval() -> None:
+    svc, ib = _service()
+    stock_only = LiveLegsSpec(0, (), (_spot("NVDA", conid=4815), _spot("AVGO", conid=4816)))
+    gen = svc.stream_live_legs(
+        _Source(stock_only),
+        session_id="s-stk-only",
+        busy_exc_factory=lambda: PortfolioLiveBusyError("portfolio busy"),
+    )
+    frame = run_coro(anext(gen))
+    assert frame.lines_used == 2
+    assert frame.quotes == {}
+    assert frame.live_keys == frozenset()
+    assert frame.spots == {"NVDA": 100.0, "AVGO": 100.0}
+    run_coro(gen.aclose())
+    _assert_all_released(svc, ib)
+
+    # Custom busy_exc_factory raises PortfolioLiveBusyError with zero lines opened
+    with pytest.raises(PortfolioLiveBusyError, match="portfolio busy"):
+        run_coro(
+            anext(
+                svc.stream_live_legs(
+                    _Source(stock_only),
+                    session_id="s-busy",
+                    is_busy=lambda: True,
+                    busy_exc_factory=lambda: PortfolioLiveBusyError("portfolio busy"),
+                )
+            )
+        )
+    assert svc.active_stream_count == 0
+
+    # Responsive sleep on 60s interval aborts early on stop_session after 2 slices
+    sleeps: list[float] = []
+
+    async def _sleep_60(sec: float) -> None:
+        sleeps.append(sec)
+        if sleeps.count(1.0) >= 2:
+            svc60.stop_session("s-60s")
+
+    svc60, ib60 = _service(sleep=_sleep_60)
+    spec60 = LiveLegsSpec(0, (_opt("NVDA", 100.0),), (_spot("NVDA"),))
+
+    async def _run_60s() -> list[LiveLegsFrame]:
+        out: list[LiveLegsFrame] = []
+        async for f in svc60.stream_live_legs(
+            _Source(spec60), session_id="s-60s", interval_sec=60.0
+        ):
+            out.append(f)
+        return out
+
+    frames = run_coro(_run_60s())
+    assert len(frames) == 1
+    assert sleeps.count(1.0) == 2
+    _assert_all_released(svc60, ib60)
+
+    # Invalid interval_sec > 60.0 raises ValueError before connecting
+    with pytest.raises(ValueError, match=r"60\.0"):
+        run_coro(
+            anext(svc.stream_live_legs(_Source(stock_only), session_id="s-bad", interval_sec=61.0))
+        )

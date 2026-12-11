@@ -55,6 +55,14 @@ class ScreenerLiveBusyError(OptionChainFetchError):
     """
 
 
+class PortfolioLiveBusyError(OptionChainFetchError):
+    """Raised when the live portfolio stream would subscribe while `refresh_lock` is held.
+
+    Sibling of `ScreenerLiveBusyError` / `CorridorBusyError`; raised at subscribe time by
+    `LiveLegQuoteService.stream_live_legs(..., is_busy)` with zero market-data lines opened.
+    """
+
+
 class PacingViolationError(AnalyzerError):
     """Raised when IBKR pacing / market-data line limits would be violated."""
 

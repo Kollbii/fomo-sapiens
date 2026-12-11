@@ -27,6 +27,7 @@ import {
   syncPullScopeSummary,
 } from "./helpers.js";
 import { apiJson, fetchStatus } from "./api_client.js";
+import { normalizeLiveStreamInterval } from "./settings_store.js";
 import { openSseConnection } from "./sse_client.js";
 import { stopCorridorStream, syncCorridorWithStrategy } from "./corridor.js";
 import { ensurePanelVisible } from "./panels.js";
@@ -49,12 +50,21 @@ export function updateLiveBadge() {
   badge.hidden = false;
   badge.className = "badge badge--muted";
   var info = S.liveInfo;
+  var intervalSec = normalizeLiveStreamInterval(state.liveStreamIntervalSec);
   if (!cardVisible()) {
     badge.textContent = "LIVE PAUSED (HIDDEN)";
   } else if (S.es && info && info.linesBudget) {
     badge.className = "badge badge--live";
     badge.textContent =
-      "LIVE " + info.linesUsed + "/" + info.linesBudget + " lines (options ≤ " + info.optionBudget + ")";
+      "LIVE " +
+      info.linesUsed +
+      "/" +
+      info.linesBudget +
+      " lines \u2022 " +
+      intervalSec +
+      "s (options \u2264 " +
+      info.optionBudget +
+      ")";
   } else if (S.es) {
     badge.className = "badge badge--amber";
     badge.textContent = "LIVE CONNECTING…";
@@ -124,12 +134,22 @@ export function openLive() {
     updateLiveBadge();
     return;
   }
+  if (typeof document !== "undefined" && typeof document.dispatchEvent === "function") {
+    document.dispatchEvent(
+      new CustomEvent("ibkr:live-feed-starting", { detail: { source: "screener" } })
+    );
+  }
   if (state.corridorStreaming || state.corridorStreamSource) {
     stopCorridorStream({ silent: true, skipRemoteStop: true });
     showBanner("info", "Wall Corridor stream stopped: Best Option live screener started.", BANNER_META);
   }
   var req = Object.assign({}, S.lastRunBody, { row_ids: ids });
-  var url = "/api/screener/stream?q=" + encodeURIComponent(JSON.stringify(req));
+  var intervalSec = normalizeLiveStreamInterval(state.liveStreamIntervalSec);
+  var url =
+    "/api/screener/stream?q=" +
+    encodeURIComponent(JSON.stringify(req)) +
+    "&interval_sec=" +
+    encodeURIComponent(String(intervalSec));
   S.resumePending = false;
   S.lastSentIds = ids;
   S.liveNotices = [];
@@ -368,4 +388,22 @@ export async function openInStrategyLab(rowId) {
   await evaluateStrategyRequest({ silent: false });
   var card = document.querySelector('.chart-grid .panel-card[data-panel-id="strategy"]');
   if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("ibkr:live-feed-starting", function (ev) {
+    var detail = ev && ev.detail;
+    if (!detail || detail.source === "screener") return;
+    if (S.es) {
+      S.resumePending = false;
+      closeLive({ remote: false, clearOverlay: true });
+    }
+  });
+  document.addEventListener("ibkr:live-interval-changed", function () {
+    if (S.es) {
+      openLive();
+    } else {
+      updateLiveBadge();
+    }
+  });
 }

@@ -76,6 +76,7 @@ const allPanels = [
   "greeks",
   "corridor",
   "strategy",
+  "portfolio_advisor",
   "trade_ledger",
   "backtest",
   "best_option",
@@ -202,6 +203,7 @@ def test_workspace_modes_and_sticky_controls() -> None:
         assert.equal(isPanelInWorkspace("best_option", "desk"), false);
         assert.equal(isPanelInWorkspace("trade_ledger", "desk"), false);
         assert.equal(workspaceForPanel("best_option"), "screener");
+        assert.equal(workspaceForPanel("portfolio_advisor"), "portfolio");
         assert.equal(workspaceForPanel("trade_ledger"), "portfolio");
         assert.equal(workspaceForPanel("backtest"), "backtest");
         assert.equal(workspaceForPanel("strategy"), "desk");
@@ -229,6 +231,7 @@ def test_workspace_modes_and_sticky_controls() -> None:
         applyWorkspaceMode("portfolio", { persist: true, skipRender: true });
         assert.equal(store[WORKSPACE_MODE_KEY], "portfolio");
         assert.equal(htmlEl.getAttribute("data-workspace-mode"), "portfolio");
+        assert.equal(isPanelVisible("portfolio_advisor"), true);
         assert.equal(isPanelVisible("trade_ledger"), true);
         assert.equal(isPanelVisible("best_option"), false);
 
@@ -254,6 +257,7 @@ def test_workspace_modes_and_sticky_controls() -> None:
         applyWorkspaceMode("all", { persist: true, skipRender: true });
         assert.equal(state.workspaceMode, "all");
         assert.equal(workspaceTabs.querySelector('[data-workspace-tab="all"]').hidden, false);
+        assert.equal(isPanelVisible("portfolio_advisor"), true);
         assert.equal(isPanelVisible("trade_ledger"), true);
         assert.equal(isPanelVisible("backtest"), true);
         assert.equal(isPanelVisible("best_option"), true);

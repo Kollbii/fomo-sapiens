@@ -23,6 +23,9 @@ def test_security_guard_passes_on_repo_src() -> None:
         "ib.reqExecutions()",
         "await ib.reqExecutionsAsync(filt)",
         "ib.reqAccountSummary()",
+        "ib.accountSummary()",
+        "await ib.accountSummaryAsync()",
+        "ib.accountValues()",
         "ib.reqAccountUpdates(True, 'U123')",
         "ib.reqPnL(1, 'U123', '')",
         "ib.managedAccounts()",
@@ -40,6 +43,7 @@ def test_security_guard_passes_on_repo_src() -> None:
         "fn = ib.placeOrder",
         "getattr(ib, 'placeOrder')(c, o)",
         "getattr(ib, 'reqAccountSummary')()",
+        "getattr(ib, 'accountSummaryAsync')()",
     ],
 )
 def test_security_guard_flags_forbidden_patterns(tmp_path: Path, line: str) -> None:
@@ -71,6 +75,7 @@ def test_security_guard_scoped_allowlist_only_for_ledger_sync(tmp_path: Path) ->
     ledger_sync.write_text(
         "await broker.ib.reqExecutionsAsync(filt)\n"
         "await broker.ib.reqPositionsAsync()\n"
+        "await broker.ib.accountSummaryAsync()\n"
         "getattr(broker.ib, 'reqExecutionsAsync')\n",
         encoding="utf-8",
     )
@@ -81,11 +86,12 @@ def test_security_guard_scoped_allowlist_only_for_ledger_sync(tmp_path: Path) ->
     other_file.write_text(
         "await ib.reqExecutionsAsync(filt)\n"
         "await ib.reqPositionsAsync()\n"
+        "await ib.accountSummaryAsync()\n"
         "getattr(ib, 'reqExecutionsAsync')\n",
         encoding="utf-8",
     )
     hits_other = security_guard.scan(tmp_path / "src", root=tmp_path)
-    assert len(hits_other) == 3
+    assert len(hits_other) == 4
 
     # Even inside ledger_sync.py, sync variants, order APIs, account APIs, sleep, pandas fail
     other_file.unlink()
@@ -94,9 +100,11 @@ def test_security_guard_scoped_allowlist_only_for_ledger_sync(tmp_path: Path) ->
         "broker.ib.reqPositions()\n"
         "broker.ib.reqExecutions()\n"
         "broker.ib.reqAccountSummary()\n"
+        "broker.ib.accountSummary()\n"
+        "broker.ib.accountValues()\n"
         "time.sleep(0.5)\n"
         "import pandas\n",
         encoding="utf-8",
     )
     hits_sync = security_guard.scan(tmp_path / "src", root=tmp_path)
-    assert len(hits_sync) == 6
+    assert len(hits_sync) == 8

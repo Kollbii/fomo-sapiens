@@ -14,10 +14,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 EXEMPT: frozenset[str] = frozenset({"src/core/security.py"})
 
-# Strict scoped allow-list: ONLY `src/broker/ledger_sync.py` may reference read-only
-# async execution/position queries; sync variants and all other account/order APIs stay blocked.
+# Strict scoped allow-list: ONLY `src/broker/ledger_sync.py` may reference read-only async
+# execution/position/account-summary queries; sync variants and all other APIs stay blocked.
 SCOPED_ALLOWLIST: dict[str, frozenset[str]] = {
-    "src/broker/ledger_sync.py": frozenset({"reqExecutionsAsync", "reqPositionsAsync"}),
+    "src/broker/ledger_sync.py": frozenset(
+        {"reqExecutionsAsync", "reqPositionsAsync", "accountSummaryAsync"}
+    ),
 }
 
 BLOCKED_ORDER_ATTRS: frozenset[str] = frozenset(
@@ -30,7 +32,9 @@ BLOCKED_ORDER_ATTRS: frozenset[str] = frozenset(
         "whatIfOrderAsync",
     }
 )
-ACCOUNT_POSITION_EXACT: frozenset[str] = frozenset({"managedAccounts"})
+ACCOUNT_POSITION_EXACT: frozenset[str] = frozenset(
+    {"managedAccounts", "accountSummary", "accountSummaryAsync", "accountValues"}
+)
 ACCOUNT_POSITION_PREFIXES: tuple[str, ...] = (
     "reqAccountSummary",
     "reqAccountUpdates",

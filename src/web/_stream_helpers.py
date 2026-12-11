@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Final, ParamSpec, TypeVar
@@ -11,6 +12,8 @@ from fastapi.responses import StreamingResponse
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+
+SSE_HEARTBEAT_INTERVAL_SEC: Final[float] = 5.0
 
 SSE_RESPONSE_HEADERS: Final[dict[str, str]] = {
     "Cache-Control": "no-cache",
@@ -44,6 +47,52 @@ def format_sse_event(event: str, payload: dict[str, Any]) -> str:
 def format_sse_error(code: str, status: int, message: str) -> str:
     """Serialize a standard SSE `error` event frame."""
     return format_sse_event("error", {"error_code": code, "status": status, "message": message})
+
+
+async def _next_sse_chunk(it: AsyncIterator[str]) -> str:
+    return await anext(it)
+
+
+async def iter_with_sse_heartbeats(
+    stream: AsyncIterator[str],
+    *,
+    heartbeat_sec: float = SSE_HEARTBEAT_INTERVAL_SEC,
+) -> AsyncIterator[str]:
+    """Yield SSE chunks from `stream`, emitting `: heartbeat\\n\\n` while idle."""
+    it = stream.__aiter__()
+    if heartbeat_sec <= 0.0:
+        try:
+            async for chunk in it:
+                yield chunk
+        finally:
+            aclose = getattr(it, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        return
+
+    pending: asyncio.Task[str] | None = None
+    try:
+        pending = asyncio.create_task(_next_sse_chunk(it))
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=heartbeat_sec)
+            if not done:
+                yield ": heartbeat\n\n"
+                continue
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                pending = None
+                break
+            yield chunk
+            pending = asyncio.create_task(_next_sse_chunk(it))
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                await pending
+        aclose = getattr(it, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 def build_sse_response(stream: AsyncIterator[str]) -> ClosingStreamingResponse:

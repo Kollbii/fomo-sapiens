@@ -48,6 +48,8 @@ from src.services.corridor import CorridorQuoteCache, make_bsm_greeks_fallback
 from src.services.ledger import LedgerService
 from src.services.logos import LogoService
 from src.services.paper_trades import PaperTradeService
+from src.services.portfolio import PortfolioService
+from src.services.portfolio_live import PortfolioLiveService
 from src.services.refresh_coordinator import (
     LiveFeedsStopped as LiveFeedsStopped,
 )
@@ -101,6 +103,7 @@ class AnalyzerService:
         watchlist_service: WatchlistService | None = None,
         logo_service: LogoService | None = None,
         runner: BlockingRunner | None = None,
+        portfolio_service: PortfolioService | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.runner: BlockingRunner = runner or default_blocking_runner
@@ -131,6 +134,7 @@ class AnalyzerService:
             runner=self.runner,
             corridor_stopper=self._stop_corridor_for_ledger,
             screener_stopper=self._stop_screener_for_ledger,
+            portfolio_live_stopper=self._stop_portfolio_for_ledger,
             refresh_acquire=self.acquire_refresh,
             refresh_release=self.release_refresh,
             refresh_owner_getter=lambda: self.refresh_owner,
@@ -167,6 +171,7 @@ class AnalyzerService:
             paper_trades=self.paper_trades,
             ledger=self.ledger,
             screener_live_getter=lambda: getattr(self, "screener_live", None),
+            portfolio_live_getter=lambda: getattr(self, "portfolio_live", None),
             broker_client=self.broker_client,
             runner=self.runner,
         )
@@ -200,6 +205,41 @@ class AnalyzerService:
             is_busy=self.refresh_lock.locked,
             busy_error=self._busy_error,
             stop_corridor=self._stop_corridor_for_screener,
+            stop_portfolio=self._stop_portfolio_for_screener,
+            runner=self.runner,
+        )
+        self.portfolio = portfolio_service or PortfolioService(
+            self.settings,
+            ledger=self.ledger,
+            csv_repo=self.repo,
+            broker_client=self.broker_client,
+            now_fn=self.fetcher.clock,
+            sleep=self.fetcher.sleep,
+            runner=self.runner,
+            corridor_stopper=self._stop_corridor_for_ledger,
+            screener_stopper=self._stop_screener_for_ledger,
+            portfolio_live_stopper=self._stop_portfolio_for_sync,
+            refresh_acquire=self.acquire_refresh,
+            refresh_release=self.release_refresh,
+            refresh_owner_getter=lambda: self.refresh_owner,
+        )
+        self.portfolio_live_legs = LiveLegQuoteService(
+            self.broker_client,
+            self.settings,
+            clock=self.fetcher.clock,
+            sleep=self.fetcher.sleep,
+            greeks_fallback=make_bsm_greeks_fallback(self.settings.analytics.risk_free_rate),
+        )
+        self.portfolio_live = PortfolioLiveService(
+            self.portfolio,
+            self.portfolio_live_legs,
+            settings=self.settings,
+            clock=self.fetcher.clock,
+            is_busy=self.refresh_lock.locked,
+            busy_error=self._busy_error,
+            stop_corridor=self._stop_corridor_for_portfolio,
+            stop_screener=self._stop_screener_for_portfolio,
+            runner=self.runner,
         )
 
     @property
@@ -275,6 +315,21 @@ class AnalyzerService:
 
     async def _stop_corridor_for_screener(self) -> int:
         return await self._stop_corridor_feed(reason="screener_stream")
+
+    async def _stop_portfolio_for_ledger(self) -> int:
+        return self.refresh_coordinator.stop_portfolio_feed(reason="ledger")
+
+    async def _stop_portfolio_for_sync(self) -> int:
+        return self.refresh_coordinator.stop_portfolio_feed(reason="portfolio_sync")
+
+    async def _stop_portfolio_for_screener(self) -> int:
+        return self.refresh_coordinator.stop_portfolio_feed(reason="screener_stream")
+
+    async def _stop_corridor_for_portfolio(self) -> int:
+        return await self._stop_corridor_feed(reason="portfolio_stream")
+
+    async def _stop_screener_for_portfolio(self) -> int:
+        return self._stop_screener_feed(reason="portfolio_stream")
 
     def _on_corridor_stream_register(self) -> list[str]:
         return self.refresh_coordinator.on_corridor_stream_register()
@@ -480,6 +535,7 @@ class AnalyzerService:
         window_strikes: int = DEFAULT_WINDOW_STRIKES,
         max_contracts: int = DEFAULT_CORRIDOR_MAX_CONTRACTS,
         priority_legs: Sequence[CorridorLegRef] = (),
+        poll_interval_sec: float | None = None,
         is_disconnected: Callable[[], bool | Awaitable[bool]] | None = None,
         max_frames: int | None = None,
     ) -> AsyncGenerator[CorridorQuoteFrame, None]:
@@ -506,6 +562,7 @@ class AnalyzerService:
         return self.corridor.stream_corridor_quotes(
             selection,
             snapshot_id=snap_id,
+            poll_interval_sec=poll_interval_sec,
             is_disconnected=is_disconnected,
             max_frames=max_frames,
             on_frame=self.corridor_cache.record,

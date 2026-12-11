@@ -5,6 +5,7 @@ import {
 } from "./state.js";
 import {
   loadUiSettings,
+  normalizeLiveStreamInterval,
 } from "./settings_store.js";
 import {
   applyMdTypeBadge,
@@ -58,6 +59,9 @@ import {
 import {
   initSettingsDrawer,
 } from "./settings_drawer.js";
+import {
+  initPortfolioAdvisor,
+} from "./portfolio_advisor.js";
 
 // ------------------------------------------------------------------ Init
 function init() {
@@ -65,6 +69,7 @@ function init() {
   state.showKpiStrip = uiSettings.showKpiStrip === true;
   state.showAllTab = uiSettings.showAllTab === true;
   state.aiPromptLanguage = uiSettings.aiPromptLanguage === "pl" ? "pl" : "en";
+  state.liveStreamIntervalSec = normalizeLiveStreamInterval(uiSettings.liveStreamIntervalSec);
 
   updateThemeToggleLabel();
   restoreWallsPreferences();
@@ -92,6 +97,7 @@ function init() {
   initSettingsDrawer();
   fetchStatus();
   loadChain(state.ticker, "");
+  initPortfolioAdvisor();
   loadLedger();
   initBacktestPanel();
   initWatchlist();

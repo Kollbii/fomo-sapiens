@@ -32,6 +32,7 @@ from src.storage.ledger_schema import (
     LEDGER_POSITION_COLUMNS,
     LEDGER_POSITION_NON_NULLABLE,
     LEDGER_POSITION_POLARS_SCHEMA,
+    AccountSummarySnapshot,
     LedgerExecutionRow,
     LedgerPositionRow,
     normalize_utc_timestamp,
@@ -441,6 +442,8 @@ class LedgerSyncState(BaseModel):
 
     last_sync_at: str | None = None
     last_sync_mode: str | None = None
+    last_account_sync_at: str | None = None
+    account_summary_source: str | None = None
     source_counts: dict[str, int] = Field(default_factory=dict)
     total_executions: int = 0
     open_positions_count: int = 0
@@ -448,7 +451,7 @@ class LedgerSyncState(BaseModel):
 
 
 class LedgerRepository:
-    """Thread-safe, atomic CSV + JSON storage for `executions.csv` and `open_positions.csv`."""
+    """Thread-safe, atomic CSV + JSON storage for executions, positions, and account summary."""
 
     def __init__(self, ledger_dir: str | Path = "data/ledger", root: Path | None = None) -> None:
         base_root = Path(root) if root is not None else PROJECT_ROOT
@@ -457,13 +460,18 @@ class LedgerRepository:
         self.imports_dir = self.ledger_dir / "imports"
         self.executions_path = self.ledger_dir / "executions.csv"
         self.positions_path = self.ledger_dir / "open_positions.csv"
+        self.account_summary_path = self.ledger_dir / "account_summary.json"
         self.sync_state_path = self.ledger_dir / "sync_state.json"
         self._lock = threading.RLock()
         self._exec_cache_sig: StatSig | None = None
         self._exec_cache_df: pl.DataFrame | None = None
         self._pos_cache_sig: StatSig | None = None
         self._pos_cache_df: pl.DataFrame | None = None
-        self._sync_cache_sig: tuple[StatSig | None, StatSig | None, StatSig | None] | None = None
+        self._acct_cache_sig: StatSig | None = None
+        self._acct_cache_data: AccountSummarySnapshot | None = None
+        self._sync_cache_sig: (
+            tuple[StatSig | None, StatSig | None, StatSig | None, StatSig | None] | None
+        ) = None
         self._sync_cache_data: dict[str, Any] | None = None
 
     def ensure_layout(self) -> None:
@@ -666,6 +674,46 @@ class LedgerRepository:
             self._sync_cache_data = None
         return len(ordered)
 
+    # ------------------------------------------------------------------ account summary
+    def load_account_summary(self) -> AccountSummarySnapshot | None:
+        """Load `account_summary.json`, returning `None` if absent or corrupt."""
+        with self._lock:
+            sig = path_stat_sig(self.account_summary_path)
+            if sig is None:
+                self._acct_cache_sig = None
+                self._acct_cache_data = None
+                return None
+            if sig == self._acct_cache_sig and self._acct_cache_data is not None:
+                return self._acct_cache_data.model_copy()
+            try:
+                raw = json.loads(self.account_summary_path.read_text(encoding="utf-8"))
+                parsed = AccountSummarySnapshot.model_validate(raw)
+            except (ValueError, ValidationError, OSError) as exc:
+                logger.warning("ledger account_summary.json corrupt (%s); ignoring", exc)
+                self._acct_cache_sig = None
+                self._acct_cache_data = None
+                return None
+            self._acct_cache_sig = sig
+            self._acct_cache_data = parsed
+            return parsed.model_copy()
+
+    def save_account_summary(self, snapshot: AccountSummarySnapshot) -> AccountSummarySnapshot:
+        """Atomically persist `account_summary.json` (zero account IDs)."""
+        validated = AccountSummarySnapshot.model_validate(snapshot)
+        payload = validated.model_dump()
+        with self._lock:
+            self.ensure_layout()
+            atomic_write_bytes(
+                self.account_summary_path,
+                json.dumps(payload, indent=2).encode("utf-8"),
+            )
+            sig = path_stat_sig(self.account_summary_path)
+            self._acct_cache_sig = sig
+            self._acct_cache_data = validated if sig is not None else None
+            self._sync_cache_sig = None
+            self._sync_cache_data = None
+            return validated.model_copy()
+
     # ------------------------------------------------------------------ sync state
     def _compute_source_counts(self, exec_df: pl.DataFrame) -> dict[str, int]:
         if exec_df.height == 0:
@@ -673,14 +721,30 @@ class LedgerRepository:
         grouped = exec_df.group_by("source").len().sort("source")
         return {str(row["source"]): int(row["len"]) for row in grouped.to_dicts()}
 
+    def _read_sync_state_model_locked(self) -> LedgerSyncState | None:
+        if not self.sync_state_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.sync_state_path.read_text(encoding="utf-8"))
+            return LedgerSyncState.model_validate(raw)
+        except (ValueError, ValidationError, OSError) as exc:
+            logger.warning("ledger sync_state.json corrupt (%s); using computed state", exc)
+            return None
+
+    def _sync_state_stat_sig_locked(
+        self,
+    ) -> tuple[StatSig | None, StatSig | None, StatSig | None, StatSig | None]:
+        return (
+            path_stat_sig(self.executions_path),
+            path_stat_sig(self.positions_path),
+            path_stat_sig(self.sync_state_path),
+            path_stat_sig(self.account_summary_path),
+        )
+
     def load_sync_state(self) -> dict[str, Any]:
         """Load `sync_state.json` or return computed defaults when missing/corrupt."""
         with self._lock:
-            combined_sig = (
-                path_stat_sig(self.executions_path),
-                path_stat_sig(self.positions_path),
-                path_stat_sig(self.sync_state_path),
-            )
+            combined_sig = self._sync_state_stat_sig_locked()
             if combined_sig == self._sync_cache_sig and self._sync_cache_data is not None:
                 return {
                     **self._sync_cache_data,
@@ -688,33 +752,29 @@ class LedgerRepository:
                 }
             exec_df = self.load_executions()
             pos_df = self.load_positions()
+            acct = self.load_account_summary()
             source_counts = self._compute_source_counts(exec_df)
             recommended: Literal["full", "monthly"] = "monthly" if exec_df.height > 0 else "full"
-            data: dict[str, Any] | None = None
-            if self.sync_state_path.is_file():
-                try:
-                    raw = json.loads(self.sync_state_path.read_text(encoding="utf-8"))
-                    parsed = LedgerSyncState.model_validate(raw)
-                    data = parsed.model_dump()
-                    data["source_counts"] = source_counts or parsed.source_counts
-                    data["total_executions"] = exec_df.height
-                    data["open_positions_count"] = pos_df.height
-                    data["recommended_incremental_mode"] = recommended
-                except (ValueError, ValidationError, OSError) as exc:
-                    logger.warning("ledger sync_state.json corrupt (%s); using computed state", exc)
-            if data is None:
+            parsed = self._read_sync_state_model_locked()
+            if parsed is not None:
+                data = parsed.model_dump()
+                data["source_counts"] = source_counts or parsed.source_counts
+                data["total_executions"] = exec_df.height
+                data["open_positions_count"] = pos_df.height
+                data["recommended_incremental_mode"] = recommended
+            else:
                 data = LedgerSyncState(
                     source_counts=source_counts,
                     total_executions=exec_df.height,
                     open_positions_count=pos_df.height,
                     recommended_incremental_mode=recommended,
                 ).model_dump()
-            final_sig = (
-                path_stat_sig(self.executions_path),
-                path_stat_sig(self.positions_path),
-                path_stat_sig(self.sync_state_path),
-            )
-            self._sync_cache_sig = final_sig
+            if acct is not None:
+                if data.get("last_account_sync_at") is None:
+                    data["last_account_sync_at"] = acct.updated_at
+                if data.get("account_summary_source") is None:
+                    data["account_summary_source"] = acct.source
+            self._sync_cache_sig = self._sync_state_stat_sig_locked()
             self._sync_cache_data = {
                 **data,
                 "source_counts": dict(data.get("source_counts", {})),
@@ -726,6 +786,8 @@ class LedgerRepository:
         *,
         last_sync_at: str | None = None,
         last_sync_mode: str | None = None,
+        last_account_sync_at: str | None = None,
+        account_summary_source: str | None = None,
     ) -> dict[str, Any]:
         """Persist `sync_state.json` atomically using current execution/position counts."""
         with self._lock:
@@ -734,9 +796,30 @@ class LedgerRepository:
             pos_df = self.load_positions()
             source_counts = self._compute_source_counts(exec_df)
             recommended: Literal["full", "monthly"] = "monthly" if exec_df.height > 0 else "full"
+
+            resolved_acct_sync_at = last_account_sync_at
+            resolved_acct_source = account_summary_source
+            if resolved_acct_sync_at is None or resolved_acct_source is None:
+                acct = self.load_account_summary()
+                prior = self._read_sync_state_model_locked()
+                if resolved_acct_sync_at is None:
+                    resolved_acct_sync_at = (
+                        acct.updated_at
+                        if acct is not None
+                        else (prior.last_account_sync_at if prior is not None else None)
+                    )
+                if resolved_acct_source is None:
+                    resolved_acct_source = (
+                        acct.source
+                        if acct is not None
+                        else (prior.account_summary_source if prior is not None else None)
+                    )
+
             state = LedgerSyncState(
                 last_sync_at=last_sync_at or _utc_now_iso(),
                 last_sync_mode=last_sync_mode,
+                last_account_sync_at=resolved_acct_sync_at,
+                account_summary_source=resolved_acct_source,
                 source_counts=source_counts,
                 total_executions=exec_df.height,
                 open_positions_count=pos_df.height,
@@ -747,11 +830,7 @@ class LedgerRepository:
                 self.sync_state_path,
                 json.dumps(payload, indent=2).encode("utf-8"),
             )
-            self._sync_cache_sig = (
-                path_stat_sig(self.executions_path),
-                path_stat_sig(self.positions_path),
-                path_stat_sig(self.sync_state_path),
-            )
+            self._sync_cache_sig = self._sync_state_stat_sig_locked()
             self._sync_cache_data = {
                 **payload,
                 "source_counts": dict(payload["source_counts"]),

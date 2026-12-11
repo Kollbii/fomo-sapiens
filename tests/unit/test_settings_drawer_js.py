@@ -102,6 +102,8 @@ const btComm = makeEl("input", "backtest-commission");
 btComm.value = "0.65";
 
 const sAiLang = makeEl("select", "setting-ai-prompt-lang");
+const sLiveInt = makeEl("select", "setting-live-interval");
+sLiveInt.value = "3";
 drawer.appendChild(sRange);
 drawer.appendChild(sStep);
 drawer.appendChild(sDte);
@@ -118,6 +120,7 @@ drawer.appendChild(sBtComm);
 drawer.appendChild(sBtBasis);
 drawer.appendChild(sBtClose);
 drawer.appendChild(sAiLang);
+drawer.appendChild(sLiveInt);
 
 makeEl("button", "theme-toggle");
 const pullSummary = makeEl("span", "pull-scope-summary");
@@ -171,6 +174,7 @@ def test_settings_store_defaults_and_legacy_migration() -> None:
         assert.equal(defs.showKpiStrip, false);
         assert.equal(defs.showAllTab, false);
         assert.equal(defs.aiPromptLanguage, "en");
+        assert.equal(defs.liveStreamIntervalSec, 3);
 
         // Legacy migration preserves showKpiStrip/showAllTab OFF and clamps legacy "all"
         store[UI_THEME_KEY] = "terminal";
@@ -277,12 +281,26 @@ def test_settings_drawer_all_five_groups_and_resets() -> None:
         assert.ok(plPrompt.includes("ROLA: Jeste"));
         assert.ok(plPrompt.includes("=== SEKCJA 1: KONTEKST OG"));
 
-        // Reset All Defaults restores screener/false/en/print
+        // Live Stream Interval setting persistence & event dispatch
+        const intervalEvents = [];
+        document.addEventListener("ibkr:live-interval-changed", (ev) => {
+          intervalEvents.push(ev.detail.intervalSec);
+        });
+        sLiveInt.value = "10";
+        sLiveInt.dispatchEvent({ type: "change" });
+        assert.equal(state.liveStreamIntervalSec, 10);
+        assert.equal(loadUiSettings().liveStreamIntervalSec, 10);
+        assert.deepEqual(intervalEvents, [10]);
+
+        // Reset All Defaults restores screener/false/en/print/3s
         resetAllBtn.dispatchEvent({ type: "click" });
         const afterReset = JSON.parse(store[UI_SETTINGS_KEY]);
         assert.equal(afterReset.showKpiStrip, false);
         assert.equal(afterReset.showAllTab, false);
         assert.equal(afterReset.aiPromptLanguage, "en");
+        assert.equal(afterReset.liveStreamIntervalSec, 3);
+        assert.equal(state.liveStreamIntervalSec, 3);
+        assert.equal(sLiveInt.value, "3");
         assert.equal(afterReset.workspaceMode, "screener");
         assert.equal(htmlEl.getAttribute("data-theme"), "print");
         assert.equal(htmlEl.getAttribute("data-show-kpi-strip"), "false");

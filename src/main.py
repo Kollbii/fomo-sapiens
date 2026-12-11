@@ -139,6 +139,10 @@ def create_app(
                     await service.screener_live.stop_live_streams(reason="shutdown")
                 except Exception:  # pragma: no cover - defensive shutdown
                     logger.exception("error stopping live screener streams during shutdown")
+                try:
+                    await service.portfolio_live.stop_live_streams(reason="shutdown")
+                except Exception:  # pragma: no cover - defensive shutdown
+                    logger.exception("error stopping live portfolio streams during shutdown")
             finally:
                 # Runs even when shutdown is cancelled (CancelledError still propagates).
                 # Synchronous backstop: runs even when an earlier step was cancelled.
@@ -146,6 +150,10 @@ def create_app(
                     service.screener_live.stop_now(reason="shutdown")
                 except Exception:  # pragma: no cover - defensive shutdown
                     logger.exception("error force-stopping live screener during shutdown")
+                try:
+                    service.portfolio_live.stop_now(reason="shutdown")
+                except Exception:  # pragma: no cover - defensive shutdown
+                    logger.exception("error force-stopping live portfolio during shutdown")
                 service.broker_client.disconnect()
                 _close_analyzer_log_handlers()
 

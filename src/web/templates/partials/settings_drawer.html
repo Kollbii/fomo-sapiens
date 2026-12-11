@@ -205,6 +205,18 @@
           </select>
         </label>
 
+        <label class="settings-field" for="setting-live-interval">
+          <span class="settings-row__label">Live Stream Interval</span>
+          <span class="settings-row__hint">Applies to Portfolio, Wall Corridor, and Screener live streams.</span>
+          <select id="setting-live-interval" class="select-control">
+            <option value="1">1s (Fast)</option>
+            <option value="3" selected>3s (Default)</option>
+            <option value="5">5s</option>
+            <option value="10">10s</option>
+            <option value="60">60s (Calm)</option>
+          </select>
+        </label>
+
         <div class="settings-subsection">
           <span class="settings-subsection__label">Backtest Execution Defaults</span>
           <div class="settings-grid-2">
@@ -242,6 +254,7 @@
       <div class="settings-list">
         <label class="settings-field" for="setting-ai-prompt-lang">
           <span class="settings-row__label">AI Analysis Prompt Language</span>
+          <span class="settings-row__hint">Applies to Put/Call Walls &amp; Portfolio Advisor AI prompts.</span>
           <select id="setting-ai-prompt-lang" class="select-control">
             <option value="en" selected>English (Default)</option>
             <option value="pl">Polski (Polish)</option>

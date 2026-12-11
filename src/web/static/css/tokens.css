@@ -76,6 +76,7 @@ html[data-theme="print"] {
   --alert-pulse-ring: rgba(217, 119, 6, 0.35);
   --alert-pulse-ring-end: rgba(217, 119, 6, 0);
   --hover-tint-subtle: rgba(128, 128, 128, 0.14);
+  --portfolio-gauge-track: rgba(17, 17, 17, 0.10);
 }
 
 html[data-theme="terminal"] {
@@ -130,6 +131,7 @@ html[data-theme="terminal"] {
   --alert-pulse-ring: rgba(245, 158, 11, 0.35);
   --alert-pulse-ring-end: rgba(245, 158, 11, 0);
   --hover-tint-subtle: rgba(148, 163, 184, 0.16);
+  --portfolio-gauge-track: rgba(160, 170, 184, 0.18);
 }
 
 *,

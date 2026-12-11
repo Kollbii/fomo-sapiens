@@ -624,6 +624,9 @@ export async function syncLedgerFromUI() {
       await loadLedger();
       await fetchStatus();
       await loadPaperTrades();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ledger-updated"));
+      }
       return;
     }
     var errTone = res.status === 503 || res.status === 422 ? "warn" : "error";
@@ -686,6 +689,9 @@ export async function importLedgerFile(file) {
       await loadLedger();
       await fetchStatus();
       await loadPaperTrades();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ledger-updated"));
+      }
       return;
     }
     var errMsg = extractApiErrorMessage(res.body, res.textSnippet || "Ledger file import failed.");
@@ -735,6 +741,9 @@ export async function refreshOpenLedgerMtm() {
       });
       await loadLedger();
       await fetchStatus();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("ibkr:ledger-updated"));
+      }
       return;
     }
     var errTone = res.status === 503 ? "warn" : "error";

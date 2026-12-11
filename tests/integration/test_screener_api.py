@@ -502,3 +502,22 @@ def test_sse_response_closes_stream_when_send_is_cancelled(tmp_path: Path) -> No
 
     run_virtual_loop(_scenario())
     assert stream.closed >= 1
+
+
+def test_screener_stream_interval_sec_validation_and_forwarding(tmp_path: Path) -> None:
+    app, svc = _app(tmp_path)
+    stream = _FakeStream([_frame(1)])
+    seen = _install_stream(svc, stream)
+
+    async def _scenario(c: httpx.AsyncClient) -> None:
+        assert (
+            await c.get("/api/screener/stream", params={**_q(), "interval_sec": "0.5"})
+        ).status_code == 422
+        assert (
+            await c.get("/api/screener/stream", params={**_q(), "interval_sec": "61"})
+        ).status_code == 422
+        ok = await c.get("/api/screener/stream", params={**_q(), "interval_sec": "10"})
+        assert ok.status_code == 200
+        assert seen[0]["interval_sec"] == 10.0
+
+    _run(app, _scenario)

@@ -1,4 +1,4 @@
-"""Unit tests for all 23 domain HTTP error handlers and `_DOMAIN_CODES` parity."""
+"""Unit tests for all 24 domain HTTP error handlers and `_DOMAIN_CODES` parity."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from src.core.exceptions import (
     PacingViolationError,
     PaperTradeCapError,
     PaperTradeStateError,
+    PortfolioLiveBusyError,
     RefreshBusyError,
     ScreenerLiveBusyError,
     SecurityViolationError,
@@ -64,6 +65,7 @@ _EXPECTED_CASES: tuple[tuple[type[AnalyzerError], int, str, AnalyzerError], ...]
     ),
     (CorridorBusyError, 409, "REFRESH_BUSY", CorridorBusyError("corridor busy")),
     (ScreenerLiveBusyError, 409, "REFRESH_BUSY", ScreenerLiveBusyError("screener busy")),
+    (PortfolioLiveBusyError, 409, "REFRESH_BUSY", PortfolioLiveBusyError("portfolio busy")),
     (OptionChainFetchError, 502, "OPTION_CHAIN_FETCH_ERROR", OptionChainFetchError("chain err")),
     (PacingViolationError, 429, "PACING_VIOLATION", PacingViolationError("pacing")),
     (StorageSchemaError, 422, "STORAGE_SCHEMA_ERROR", StorageSchemaError("schema")),
@@ -93,8 +95,8 @@ def _all_concrete_analyzer_subclasses() -> set[type[AnalyzerError]]:
 
 def test_domain_codes_and_web_handlers_cover_every_analyzer_error_1_to_1() -> None:
     all_subclasses = _all_concrete_analyzer_subclasses()
-    assert len(all_subclasses) == 23
-    assert len(_EXPECTED_CASES) == 23
+    assert len(all_subclasses) == 24
+    assert len(_EXPECTED_CASES) == 24
 
     expected_types = {cls for cls, _, _, _ in _EXPECTED_CASES}
     domain_types = {cls for cls, _ in _DOMAIN_CODES}

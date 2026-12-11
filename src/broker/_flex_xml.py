@@ -13,6 +13,8 @@ from src.broker._flex_client import _tag_text
 from src.core.exceptions import FlexServiceError, StorageSchemaError
 from src.core.redaction import redact_flex_secrets
 from src.storage.ledger_schema import (
+    AccountSummarySnapshot,
+    AccountSummarySource,
     LedgerAssetClass,
     LedgerEventCode,
     LedgerExecutionRow,
@@ -712,3 +714,132 @@ def parse_flex_xml(
         ) from exc
 
     return executions, positions
+
+
+def _latest_elem_by_date(elems: list[ET.Element], *date_keys: str) -> dict[str, str] | None:
+    if not elems:
+        return None
+    best_attrs: dict[str, str] | None = None
+    best_key: tuple[str, int] = ("", -1)
+    for idx, elem in enumerate(elems):
+        attrs = _strip_account_attrs(elem.attrib)
+        raw_date = _extract_attr(attrs, *date_keys)
+        ts_key = normalize_utc_timestamp(raw_date) if raw_date else ""
+        key = (ts_key, idx)
+        if key > best_key:
+            best_key = key
+            best_attrs = attrs
+    return best_attrs
+
+
+def _extract_statement_account_summary(
+    stmt: ET.Element,
+    *,
+    now_utc: str,
+) -> dict[str, Any] | None:
+    nav_attrs = _latest_elem_by_date(
+        list(stmt.iter("EquitySummaryByReportDateInBase")), "reportDate", "toDate"
+    )
+    cash_elems = [
+        elem
+        for elem in stmt.iter("CashReportCurrency")
+        if (_extract_attr(_strip_account_attrs(elem.attrib), "currency") or "").upper()
+        == "BASE_SUMMARY"
+    ]
+    cash_attrs = _latest_elem_by_date(cash_elems, "toDate", "reportDate")
+
+    if nav_attrs is None and cash_attrs is None:
+        return None
+
+    nav_total = sanitize_signed_float(_extract_attr(nav_attrs, "total")) if nav_attrs else None
+    nav_cash = sanitize_signed_float(_extract_attr(nav_attrs, "cash")) if nav_attrs else None
+    nav_stock = sanitize_signed_float(_extract_attr(nav_attrs, "stock")) if nav_attrs else None
+    nav_options = sanitize_signed_float(_extract_attr(nav_attrs, "options")) if nav_attrs else None
+    nav_currency = _extract_attr(nav_attrs, "currency") if nav_attrs else None
+    nav_date = _extract_attr(nav_attrs, "reportDate", "toDate") if nav_attrs else None
+
+    ending_cash = (
+        sanitize_signed_float(_extract_attr(cash_attrs, "endingCash")) if cash_attrs else None
+    )
+    ending_settled_cash = (
+        sanitize_signed_float(_extract_attr(cash_attrs, "endingSettledCash"))
+        if cash_attrs
+        else None
+    )
+    cash_date = _extract_attr(cash_attrs, "toDate", "reportDate") if cash_attrs else None
+
+    if all(
+        val is None
+        for val in (
+            nav_total,
+            nav_cash,
+            nav_stock,
+            nav_options,
+            ending_cash,
+            ending_settled_cash,
+        )
+    ):
+        return None
+
+    gross_pos = (
+        abs(nav_stock or 0.0) + abs(nav_options or 0.0)
+        if (nav_stock is not None or nav_options is not None)
+        else None
+    )
+    total_cash = nav_cash if nav_cash is not None else ending_cash
+    currency = (
+        nav_currency.upper()
+        if nav_currency and nav_currency.upper() not in {"BASE_SUMMARY", "BASE"}
+        else "USD"
+    )
+    stmt_attrs = _strip_account_attrs(stmt.attrib)
+    raw_ts = nav_date or cash_date or _extract_attr(stmt_attrs, "toDate", "reportDate") or now_utc
+    return {
+        "currency": currency,
+        "net_liquidation": nav_total,
+        "total_cash_value": total_cash,
+        "settled_cash": ending_settled_cash,
+        "gross_position_value": gross_pos,
+        "updated_at": normalize_utc_timestamp(raw_ts),
+    }
+
+
+def parse_flex_xml_account_summary(
+    xml_bytes: bytes | str,
+    *,
+    default_source: AccountSummarySource = "FLEX_NAV",
+) -> AccountSummarySnapshot | None:
+    """Parse latest NAV & Base Cash summary from Flex XML (`AccountSummarySnapshot` or `None`)."""
+    root = _parse_xml_root(xml_bytes)
+    statements = root.findall(".//FlexStatement") or [root]
+    now_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        summaries = [
+            s
+            for stmt in statements
+            if (s := _extract_statement_account_summary(stmt, now_utc=now_utc)) is not None
+        ]
+        if not summaries:
+            return None
+
+        def _sum_opt(key: str) -> float | None:
+            vals = [s[key] for s in summaries if s[key] is not None]
+            return round(sum(vals), 10) if vals else None
+
+        return AccountSummarySnapshot(
+            source=default_source,
+            currency=summaries[0]["currency"],
+            account_count=len(summaries),
+            net_liquidation=_sum_opt("net_liquidation"),
+            total_cash_value=_sum_opt("total_cash_value"),
+            settled_cash=_sum_opt("settled_cash"),
+            gross_position_value=_sum_opt("gross_position_value"),
+            updated_at=max(s["updated_at"] for s in summaries),
+        )
+    except (StorageSchemaError, FlexServiceError):
+        raise
+    except ValueError as exc:
+        raise StorageSchemaError(
+            redact_flex_secrets(f"Malformed ledger row/payload: {exc}")
+        ) from exc

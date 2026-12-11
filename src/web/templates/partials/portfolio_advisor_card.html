@@ -1,0 +1,259 @@
+<!-- Account Standing, Risk Radar & AI Portfolio Advisor -->
+<article
+  id="portfolio-advisor-card"
+  class="panel-card panel-card--span-12 panel-card--portfolio"
+  data-panel-id="portfolio_advisor"
+  data-default-span="12"
+>
+  <header class="panel-header panel-header--portfolio">
+    <div class="panel-title-stack">
+      <h2 class="panel-title">Account Standing &amp; AI Portfolio Advisor</h2>
+      <span id="portfolio-status-badge" class="panel-meta">ACCOUNT STANDING IDLE &bull; LOCAL CACHE</span>
+    </div>
+    <div class="panel-controls portfolio-action-bar">
+      <span
+        id="portfolio-subs-badge"
+        class="badge badge--info"
+        title="Active IBKR reqMktData subscriptions in Portfolio Live Stream (cap: 90 lines)"
+        hidden
+      >
+        0 / 90 SUBS
+      </span>
+      <span id="portfolio-live-badge" class="badge badge--muted" hidden>LIVE &bull; 3s</span>
+      <label
+        class="corridor-stream-switch corridor-stream-switch--network"
+        title="Opt-in Live Portfolio Streaming via IBKR Network (&le; 90 subscriptions; auto-cancels on toggle off or navigation)"
+      >
+        <input
+          id="portfolio-stream-toggle"
+          type="checkbox"
+          role="switch"
+          aria-label="Enable Portfolio Live Stream"
+        />
+        <span class="corridor-switch-track" aria-hidden="true"></span>
+        <span class="scope-dot scope-dot--network" aria-hidden="true"></span>
+        <span class="corridor-switch-text">Live Stream</span>
+      </label>
+      <button
+        id="btn-portfolio-sync"
+        type="button"
+        class="btn btn-primary btn--network btn-xs"
+        data-action-scope="network"
+        title="Sync account standing, open positions, and live option marks from IBKR Gateway"
+      >
+        Sync Account &amp; Positions
+      </button>
+      <button
+        id="btn-portfolio-refresh-marks"
+        type="button"
+        class="btn btn--network btn-xs"
+        data-action-scope="network"
+        title="Refresh live open-position marks from IBKR Gateway"
+      >
+        Refresh Marks
+      </button>
+      <button
+        id="portfolio-collapse-btn"
+        type="button"
+        class="btn btn-xs"
+        aria-expanded="true"
+        aria-controls="portfolio-advisor-body"
+      >
+        Collapse
+      </button>
+    </div>
+  </header>
+
+  <div id="portfolio-advisor-body" class="portfolio-advisor-body">
+    <!-- Tier 1: Account Standing KPIs + Risk Radar -->
+    <div id="portfolio-kpi-strip" class="portfolio-kpi-strip" aria-label="Account Standing KPIs">
+      <div class="ledger-kpi-card portfolio-kpi-card">
+        <span class="ledger-kpi-label">Net Liquidation</span>
+        <strong id="portfolio-kpi-nav" class="ledger-kpi-value">&mdash;</strong>
+        <span id="portfolio-kpi-nav-sub" class="ledger-kpi-sub">Sync account to populate</span>
+      </div>
+      <div class="ledger-kpi-card portfolio-kpi-card">
+        <span class="ledger-kpi-label">Cash &amp; Settled</span>
+        <strong id="portfolio-kpi-cash" class="ledger-kpi-value">&mdash;</strong>
+        <span id="portfolio-kpi-cash-sub" class="ledger-kpi-sub">&mdash;</span>
+      </div>
+      <div class="ledger-kpi-card portfolio-kpi-card">
+        <span class="ledger-kpi-label">Buying Power</span>
+        <strong id="portfolio-kpi-bp" class="ledger-kpi-value">&mdash;</strong>
+        <span id="portfolio-kpi-bp-sub" class="ledger-kpi-sub">Available: &mdash;</span>
+      </div>
+      <div class="ledger-kpi-card portfolio-kpi-card">
+        <span class="ledger-kpi-label">Margin Req (Maint / Init)</span>
+        <strong id="portfolio-kpi-margin" class="ledger-kpi-value">&mdash;</strong>
+        <span id="portfolio-kpi-margin-sub" class="ledger-kpi-sub">&mdash;</span>
+      </div>
+      <div id="portfolio-kpi-cushion-card" class="ledger-kpi-card portfolio-kpi-card">
+        <span class="ledger-kpi-label">Excess Liquidity &amp; Cushion</span>
+        <strong id="portfolio-kpi-cushion" class="ledger-kpi-value">&mdash;</strong>
+        <div
+          id="portfolio-cushion-bar"
+          class="portfolio-cushion-bar"
+          role="progressbar"
+          aria-label="Margin cushion percentage"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <div id="portfolio-cushion-fill" class="portfolio-cushion-fill"></div>
+        </div>
+        <span id="portfolio-kpi-cushion-sub" class="ledger-kpi-sub">UNKNOWN</span>
+      </div>
+      <div class="ledger-kpi-card portfolio-kpi-card">
+        <span class="ledger-kpi-label">Gross Exposure &amp; Greeks</span>
+        <strong id="portfolio-kpi-exposure" class="ledger-kpi-value">&mdash;</strong>
+        <span id="portfolio-kpi-exposure-sub" class="ledger-kpi-sub">Net &Delta;$: &mdash; &bull; &Theta;/d: &mdash;</span>
+      </div>
+    </div>
+
+    <div id="portfolio-risk-radar" class="portfolio-risk-radar" aria-label="Portfolio Risk Radar">
+      <span class="portfolio-risk-label">Risk Radar</span>
+      <span class="portfolio-risk-pill">Waiting for local positions or account sync</span>
+    </div>
+
+    <!-- Tier 2 & 3: Grouped Holdings Matrix | AI Portfolio Advisor -->
+    <div id="portfolio-advisor-split" class="portfolio-advisor-split">
+      <section id="portfolio-holdings-pane" class="portfolio-holdings-pane" aria-label="Open Holdings by Underlying">
+        <div class="portfolio-holdings-toolbar">
+          <input
+            id="portfolio-search-input"
+            class="input-control portfolio-search-input"
+            type="search"
+            placeholder="Filter ticker, strategy, strike..."
+            aria-label="Filter open portfolio holdings"
+          />
+          <div id="portfolio-filter-group" class="ledger-seg-group" role="group" aria-label="Filter holdings by risk or asset class">
+            <button type="button" class="ledger-seg-btn active" data-portfolio-filter="ALL" aria-pressed="true">All</button>
+            <button type="button" class="ledger-seg-btn" data-portfolio-filter="STK" aria-pressed="false">STK</button>
+            <button type="button" class="ledger-seg-btn" data-portfolio-filter="OPT" aria-pressed="false">OPT</button>
+            <button type="button" class="ledger-seg-btn" data-portfolio-filter="ITM_RISK" aria-pressed="false">ITM Risk</button>
+            <button type="button" class="ledger-seg-btn" data-portfolio-filter="NEAR_DTE" aria-pressed="false">Near DTE</button>
+          </div>
+          <button
+            id="portfolio-expand-all-btn"
+            type="button"
+            class="btn btn-xs"
+            title="Expand or collapse all underlying leg rows"
+          >
+            Expand All
+          </button>
+        </div>
+
+        <div class="portfolio-table-wrap">
+          <table id="portfolio-holdings-table" class="portfolio-holdings-table">
+            <thead id="portfolio-holdings-head">
+              <tr>
+                <th class="text-left">Underlying</th>
+                <th class="num">Spot</th>
+                <th class="num">Shares</th>
+                <th class="num">Opt Net</th>
+                <th class="num">Mkt Value</th>
+                <th class="num">Net Liq %</th>
+                <th class="num">Unrl P&amp;L</th>
+                <th class="num">Net &Delta; / &Theta;</th>
+                <th class="text-left">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="portfolio-holdings-body">
+              <tr>
+                <td colspan="9" class="portfolio-table-empty">Loading account standing...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div
+        id="portfolio-advisor-splitter"
+        class="portfolio-advisor-splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Open Holdings and AI Portfolio Advisor panes"
+        aria-valuemin="35"
+        aria-valuemax="72"
+        aria-valuenow="58"
+        tabindex="0"
+        title="Drag to resize panes (double-click to reset)"
+      >
+        <span class="portfolio-advisor-splitter__grip" aria-hidden="true"></span>
+      </div>
+
+      <section id="portfolio-prompt-pane" class="portfolio-prompt-pane" aria-label="AI Portfolio Advisor Prompt Builder">
+        <div id="portfolio-prompt-focus-bar" class="portfolio-prompt-focus-bar">
+          <span class="portfolio-prompt-heading">AI Portfolio Advisor</span>
+          <span id="portfolio-prompt-focus-pill" class="ledger-pill">All Portfolio</span>
+          <button id="portfolio-prompt-focus-clear" type="button" class="btn btn-xs" hidden>Clear Focus</button>
+        </div>
+
+        <div id="portfolio-scenario-chips" class="portfolio-scenario-chips" role="group" aria-label="Quick-start AI question presets">
+          <button type="button" class="btn btn-xs portfolio-scenario-chip" data-portfolio-scenario="health" aria-pressed="false">
+            Portfolio Health
+          </button>
+          <button type="button" class="btn btn-xs portfolio-scenario-chip" data-portfolio-scenario="covered_call_close" aria-pressed="false">
+            Close ITM Covered Call + Stock
+          </button>
+          <button type="button" class="btn btn-xs portfolio-scenario-chip" data-portfolio-scenario="roll_vs_assign" aria-pressed="false">
+            Roll vs Assignment
+          </button>
+          <button type="button" class="btn btn-xs portfolio-scenario-chip" data-portfolio-scenario="margin_stress" aria-pressed="false">
+            Margin Stress Test
+          </button>
+        </div>
+
+        <div class="portfolio-question-wrap">
+          <label for="portfolio-prompt-question" class="field-label">Question / Scenario</label>
+          <textarea
+            id="portfolio-prompt-question"
+            class="input-control portfolio-prompt-question"
+            rows="3"
+            placeholder="e.g. Should I sell 100 shares of XYZ and buy back the ITM covered call? Analyze standalone trade math vs whole-portfolio margin &amp; risk impact."
+          ></textarea>
+        </div>
+
+        <div class="portfolio-ctx-checks" aria-label="Prompt context scope">
+          <label class="portfolio-ctx-check">
+            <input id="portfolio-ctx-positions" type="checkbox" checked />
+            <span>Positions &amp; Greeks</span>
+          </label>
+          <label class="portfolio-ctx-check">
+            <input id="portfolio-ctx-campaigns" type="checkbox" checked />
+            <span>Open Roll Campaigns</span>
+          </label>
+          <label class="portfolio-ctx-check">
+            <input id="portfolio-ctx-chain" type="checkbox" checked />
+            <span>Cached Chain Walls / IV</span>
+          </label>
+        </div>
+
+        <details id="portfolio-prompt-preview-wrap" class="portfolio-prompt-preview-wrap">
+          <summary class="portfolio-prompt-preview-summary">Live AI Prompt Preview</summary>
+          <div class="portfolio-prompt-preview-bar">
+            <span id="portfolio-prompt-stale-badge" class="badge badge--warn" hidden>LIVE DATA UPDATED</span>
+            <span id="portfolio-prompt-edit-hint" class="portfolio-prompt-edit-hint" hidden>Manual edit active</span>
+            <button id="portfolio-prompt-reset-edit" type="button" class="btn btn-xs" hidden>Re-sync Preview</button>
+          </div>
+          <textarea
+            id="portfolio-prompt-preview"
+            class="input-control portfolio-prompt-preview"
+            rows="10"
+            aria-label="Live AI Prompt Preview"
+          ></textarea>
+        </details>
+
+        <div class="portfolio-prompt-footer">
+          <span id="portfolio-prompt-stats" class="portfolio-prompt-stats">~0 words &bull; ~0 tokens &bull; EN</span>
+          <div class="portfolio-prompt-actions">
+            <button id="btn-portfolio-prompt-reset" type="button" class="btn btn-xs">Reset</button>
+            <button id="btn-portfolio-copy-prompt" type="button" class="btn btn-primary btn-xs portfolio-prompt-copy-btn">
+              Copy AI Prompt
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</article>

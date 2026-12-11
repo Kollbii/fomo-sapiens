@@ -180,6 +180,8 @@ ScreenerLiveStopReason = Literal[
     "superseded",
     "corridor_stream",
     "corridor_snapshot",
+    "portfolio_stream",
+    "portfolio_sync",
     "refresh_chain",
     "batch_refresh",
     "ledger",
